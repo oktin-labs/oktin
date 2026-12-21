@@ -6,7 +6,7 @@ license.workspace = true
 description = "Lightweight interactive TUI client for Oktin communicating over oktin.sock"
 
 [dependencies]
-crossterm = "0.28"
+crossterm = "0.29"
 ratatui = "0.30.2"
 oktin-ctx = { path = "../oktin-ctx" }
 oktin-hw = { path = "../oktin-hw" }
