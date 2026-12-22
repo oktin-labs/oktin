@@ -1,0 +1,11 @@
+{
+  "description": "Deterministic KV quantization drift fixtures verifying Oktin Q8 and Q4 roundtrip bounds against F32 reference.",
+  "values": [
+    -1.25, -0.75, -0.32, -0.1, 0.0, 0.14, 0.48, 0.91,
+    1.27, -0.64, 0.33, -0.18, 0.55, 0.02, -1.05, 0.88
+  ],
+  "q8_max_abs_err": 0.01,
+  "q8_min_cosine": 0.9999,
+  "q4_max_abs_err": 0.12,
+  "q4_min_cosine": 0.99
+}

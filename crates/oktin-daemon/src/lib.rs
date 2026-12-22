@@ -30,6 +30,7 @@ pub struct DaemonState {
     pub draft_cuda_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
     #[cfg(feature = "cuda")]
     pub speculative_k: std::sync::atomic::AtomicUsize,
+    pub json_mode: AtomicBool,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
@@ -48,7 +49,12 @@ impl DaemonState {
         let cold_dir = oktin_ipc::default_socket_path()
             .parent()
             .map(|p| p.join("oktin_cold_kv"));
-        let engine = TransformerEngine::from_loader_profile(&profile, model.as_deref(), cold_dir);
+        let mut engine =
+            TransformerEngine::from_loader_profile(&profile, model.as_deref(), cold_dir);
+        let restored = engine.kv_cache_mut().restore_from_disk();
+        if restored > 0 {
+            eprintln!("[kv] restored {restored} persisted prefix block(s) from disk");
+        }
 
         Self {
             profile,
@@ -63,6 +69,7 @@ impl DaemonState {
             draft_cuda_engine: Mutex::new(None),
             #[cfg(feature = "cuda")]
             speculative_k: std::sync::atomic::AtomicUsize::new(4),
+            json_mode: AtomicBool::new(false),
             active_requests: Mutex::new(HashMap::new()),
         }
     }
@@ -206,6 +213,25 @@ fn tokenize_words(text: &str) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(feature = "cuda")]
+fn emit_delta_checked(
+    writer: &Arc<Mutex<UnixStream>>,
+    req_id: &str,
+    piece: &str,
+    json_constraint: &mut Option<oktin_core::grammar::JsonConstraint>,
+) -> bool {
+    if let Some(ref mut jc) = json_constraint {
+        if !jc.advance_str(piece) {
+            return false;
+        }
+        if write_ndjson_line(writer, &format_delta(req_id, piece)).is_err() {
+            return false;
+        }
+        return !jc.is_complete();
+    }
+    write_ndjson_line(writer, &format_delta(req_id, piece)).is_ok()
+}
+
 fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixStream>>) {
     match req.method {
         Method::Ping => {
@@ -236,6 +262,10 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
             #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             let mut reclaimed_bytes = 0usize;
             if let Ok(mut engine_guard) = state.engine.lock() {
+                let saved = engine_guard.kv_cache_mut().persist_hot_blocks();
+                if saved > 0 {
+                    eprintln!("[kv] persisted {saved} prefix block(s) to disk before trim");
+                }
                 engine_guard.clear_session_kv();
             }
             if let Ok(mut cq) = state.cpu_q4_engine.lock() {
@@ -260,6 +290,7 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
         }
         Method::SessionConfig => {
             let mut cfg = oktin_core::cpu_engine::SamplingConfig::default();
+            let mut req_json_mode: Option<bool> = None;
             if let Some(spec) = req.prompt.as_deref() {
                 for pair in spec.split(';') {
                     if let Some((k, v)) = pair.split_once('=') {
@@ -294,10 +325,16 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
                                     cfg.max_tokens = m.clamp(1, 2048);
                                 }
                             }
+                            "json_mode" => {
+                                req_json_mode = Some(matches!(v.trim(), "1" | "true"));
+                            }
                             _ => {}
                         }
                     }
                 }
+            }
+            if let Some(jm) = req_json_mode {
+                state.json_mode.store(jm, Ordering::SeqCst);
             }
             if let Ok(mut cq) = state.cpu_q4_engine.lock() {
                 if let Some(ref mut ce) = *cq {
@@ -361,6 +398,13 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
             };
 
             if let Some(loader) = &state.model {
+                // Consume json_mode once per InferStream across both CPU and CUDA paths
+                // so a CPU-only build never leaves the flag stuck on.
+                #[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
+                let mut json_constraint = state
+                    .json_mode
+                    .swap(false, Ordering::SeqCst)
+                    .then(oktin_core::grammar::JsonConstraint::object);
                 let eos_id = state
                     .tokenizer
                     .as_ref()
@@ -412,8 +456,12 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
                                         } else {
                                             format!("<tok{tok_id}> ")
                                         };
-                                        write_ndjson_line(writer, &format_delta(&req.id, &piece))
-                                            .is_ok()
+                                        emit_delta_checked(
+                                            writer,
+                                            &req.id,
+                                            &piece,
+                                            &mut json_constraint,
+                                        )
                                     },
                                 )
                                 .map(|(c, p, o, stats)| {
@@ -449,8 +497,12 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
                                         } else {
                                             format!("<tok{tok_id}> ")
                                         };
-                                        write_ndjson_line(writer, &format_delta(&req.id, &piece))
-                                            .is_ok()
+                                        emit_delta_checked(
+                                            writer,
+                                            &req.id,
+                                            &piece,
+                                            &mut json_constraint,
+                                        )
                                     },
                                 )
                             };

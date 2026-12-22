@@ -59,19 +59,22 @@ impl CudaDeviceInfo {
                         .as_ref()
                         .map(|s| s.3.clone())
                         .unwrap_or_else(|| "unknown".to_string()),
-                    compute_cap: "sm_86".to_string(),
+                    compute_cap: smi
+                        .as_ref()
+                        .map(|s| s.4.clone())
+                        .unwrap_or_else(|| "unknown".to_string()),
                 };
             }
         }
 
-        if let Some((name, total_mb, free_mb, driver)) = query_nvidia_smi() {
+        if let Some((name, total_mb, free_mb, driver, compute_cap)) = query_nvidia_smi() {
             Self {
                 available: true,
                 name,
                 total_vram_mb: total_mb,
                 free_vram_mb: free_mb,
                 driver_version: driver,
-                compute_cap: "sm_86".to_string(),
+                compute_cap,
             }
         } else {
             Self {
@@ -86,10 +89,27 @@ impl CudaDeviceInfo {
     }
 }
 
-fn query_nvidia_smi() -> Option<(String, u64, u64, String)> {
+fn format_compute_cap(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((major, minor)) = trimmed.split_once('.') {
+        if !major.is_empty()
+            && !minor.is_empty()
+            && major.chars().all(|c| c.is_ascii_digit())
+            && minor.chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("sm_{major}{minor}");
+        }
+    }
+    if trimmed.starts_with("sm_") {
+        return trimmed.to_string();
+    }
+    "unknown".to_string()
+}
+
+fn query_nvidia_smi() -> Option<(String, u64, u64, String, String)> {
     let out = Command::new("nvidia-smi")
         .args([
-            "--query-gpu=name,memory.total,memory.free,driver_version",
+            "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap",
             "--format=csv,noheader,nounits",
         ])
         .output()
@@ -107,7 +127,11 @@ fn query_nvidia_smi() -> Option<(String, u64, u64, String)> {
     let total_mb = cols[1].parse::<u64>().unwrap_or(0);
     let free_mb = cols[2].parse::<u64>().unwrap_or(0);
     let driver = cols[3].to_string();
-    Some((name, total_mb, free_mb, driver))
+    let compute_cap = cols
+        .get(4)
+        .map(|s| format_compute_cap(s))
+        .unwrap_or_else(|| "unknown".to_string());
+    Some((name, total_mb, free_mb, driver, compute_cap))
 }
 
 #[derive(Debug, Clone)]

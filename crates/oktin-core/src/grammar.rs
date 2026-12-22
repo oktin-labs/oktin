@@ -1,0 +1,423 @@
+//! Minimal, zero-dependency streaming JSON grammar constraint for structured outputs.
+//!
+//! Tracks valid next UTF-8 bytes for a JSON object (`{ ... }`) or any JSON value so
+//! callers can mask disallowed vocabulary tokens during greedy/sampled decoding.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    ObjectExpectKeyOrEnd,
+    ObjectExpectColon,
+    ObjectExpectValue,
+    ObjectExpectCommaOrEnd,
+    ArrayExpectValueOrEnd,
+    ArrayExpectCommaOrEnd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mode {
+    Value,
+    InString {
+        escaped: bool,
+        unicode_rem: u8,
+        for_key: bool,
+    },
+    InNumber {
+        seen_dot: bool,
+        seen_exp: bool,
+        need_digit: bool,
+    },
+    InLiteral {
+        target: &'static [u8],
+        pos: usize,
+    },
+    Done,
+}
+
+/// Finite-state streaming JSON grammar validator and token-logits mask.
+#[derive(Debug, Clone)]
+pub struct JsonConstraint {
+    stack: Vec<Container>,
+    mode: Mode,
+    require_object: bool,
+}
+
+impl JsonConstraint {
+    /// Creates a constraint accepting any valid JSON value.
+    pub fn any_value() -> Self {
+        Self {
+            stack: Vec::new(),
+            mode: Mode::Value,
+            require_object: false,
+        }
+    }
+
+    /// Creates a constraint requiring a top-level JSON object (`{ ... }`).
+    pub fn object() -> Self {
+        Self {
+            stack: Vec::new(),
+            mode: Mode::Value,
+            require_object: true,
+        }
+    }
+
+    /// Returns true when the stream so far forms a complete, valid JSON value/object.
+    pub fn is_complete(&self) -> bool {
+        self.mode == Mode::Done && self.stack.is_empty()
+    }
+
+    /// Returns true if `b` is allowed as the next byte without breaking JSON validity.
+    pub fn is_allowed_next_byte(&self, b: u8) -> bool {
+        let mut copy = self.clone();
+        copy.push_byte(b)
+    }
+
+    /// Advances the constraint by one byte; returns `false` if invalid (leaving state unchanged).
+    pub fn push_byte(&mut self, b: u8) -> bool {
+        let prev = self.clone();
+        if self.step_byte(b) {
+            true
+        } else {
+            *self = prev;
+            false
+        }
+    }
+
+    /// Advances the constraint by a slice of bytes; returns `false` on the first invalid byte
+    /// (rolling back to the state before the slice).
+    pub fn advance_str(&mut self, s: &str) -> bool {
+        let prev = self.clone();
+        for b in s.bytes() {
+            if !self.step_byte(b) {
+                *self = prev;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Masks disallowed token IDs in `logits` to `-inf` using each token's decoded byte piece.
+    /// Returns the number of tokens left unmasked.
+    pub fn mask_logits(&self, logits: &mut [f32], token_pieces: &[&str]) -> usize {
+        let mut allowed = 0usize;
+        let limit = logits.len().min(token_pieces.len());
+        for (i, &piece) in token_pieces.iter().take(limit).enumerate() {
+            if !piece.is_empty() && self.clone().advance_str(piece) {
+                allowed += 1;
+            } else {
+                logits[i] = f32::NEG_INFINITY;
+            }
+        }
+        allowed
+    }
+
+    fn finish_value(&mut self) {
+        self.mode = match self.stack.last() {
+            Some(Container::ObjectExpectValue) => {
+                if let Some(top) = self.stack.last_mut() {
+                    *top = Container::ObjectExpectCommaOrEnd;
+                }
+                Mode::Value
+            }
+            Some(Container::ArrayExpectValueOrEnd) => {
+                if let Some(top) = self.stack.last_mut() {
+                    *top = Container::ArrayExpectCommaOrEnd;
+                }
+                Mode::Value
+            }
+            None => Mode::Done,
+            _ => Mode::Done,
+        };
+    }
+
+    fn is_ws(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+    }
+
+    fn is_delim(b: u8) -> bool {
+        Self::is_ws(b) || matches!(b, b',' | b'}' | b']')
+    }
+
+    fn step_byte(&mut self, b: u8) -> bool {
+        match self.mode.clone() {
+            Mode::Done => Self::is_ws(b),
+            Mode::InString {
+                escaped,
+                unicode_rem,
+                for_key,
+            } => {
+                if unicode_rem > 0 {
+                    if b.is_ascii_hexdigit() {
+                        self.mode = Mode::InString {
+                            escaped: false,
+                            unicode_rem: unicode_rem - 1,
+                            for_key,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                } else if escaped {
+                    match b {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.mode = Mode::InString {
+                                escaped: false,
+                                unicode_rem: 0,
+                                for_key,
+                            };
+                            true
+                        }
+                        b'u' => {
+                            self.mode = Mode::InString {
+                                escaped: false,
+                                unicode_rem: 4,
+                                for_key,
+                            };
+                            true
+                        }
+                        _ => false,
+                    }
+                } else if b == b'\\' {
+                    self.mode = Mode::InString {
+                        escaped: true,
+                        unicode_rem: 0,
+                        for_key,
+                    };
+                    true
+                } else if b == b'"' {
+                    if for_key {
+                        if let Some(top) = self.stack.last_mut() {
+                            *top = Container::ObjectExpectColon;
+                        }
+                        self.mode = Mode::Value;
+                    } else {
+                        self.finish_value();
+                    }
+                    true
+                } else {
+                    b >= 0x20
+                }
+            }
+            Mode::InNumber {
+                seen_dot,
+                seen_exp,
+                need_digit,
+            } => {
+                if b.is_ascii_digit() {
+                    self.mode = Mode::InNumber {
+                        seen_dot,
+                        seen_exp,
+                        need_digit: false,
+                    };
+                    true
+                } else if b == b'.' && !seen_dot && !seen_exp && !need_digit {
+                    self.mode = Mode::InNumber {
+                        seen_dot: true,
+                        seen_exp: false,
+                        need_digit: true,
+                    };
+                    true
+                } else if (matches!(b, b'e' | b'E') && !seen_exp && !need_digit)
+                    || (matches!(b, b'+' | b'-') && seen_exp && need_digit)
+                {
+                    self.mode = Mode::InNumber {
+                        seen_dot,
+                        seen_exp: true,
+                        need_digit: true,
+                    };
+                    true
+                } else if !need_digit && Self::is_delim(b) {
+                    self.finish_value();
+                    self.step_byte(b)
+                } else {
+                    false
+                }
+            }
+            Mode::InLiteral { target, pos } => {
+                if target.get(pos) == Some(&b) {
+                    if pos + 1 == target.len() {
+                        self.finish_value();
+                    } else {
+                        self.mode = Mode::InLiteral {
+                            target,
+                            pos: pos + 1,
+                        };
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Mode::Value => {
+                if Self::is_ws(b) {
+                    return true;
+                }
+                if let Some(&top) = self.stack.last() {
+                    match top {
+                        Container::ObjectExpectKeyOrEnd => {
+                            if b == b'"' {
+                                self.mode = Mode::InString {
+                                    escaped: false,
+                                    unicode_rem: 0,
+                                    for_key: true,
+                                };
+                                return true;
+                            }
+                            if b == b'}' {
+                                self.stack.pop();
+                                self.finish_value();
+                                return true;
+                            }
+                            return false;
+                        }
+                        Container::ObjectExpectColon => {
+                            if b == b':' {
+                                if let Some(last) = self.stack.last_mut() {
+                                    *last = Container::ObjectExpectValue;
+                                }
+                                return true;
+                            }
+                            return false;
+                        }
+                        Container::ObjectExpectCommaOrEnd => {
+                            if b == b',' {
+                                if let Some(last) = self.stack.last_mut() {
+                                    *last = Container::ObjectExpectKeyOrEnd;
+                                }
+                                return true;
+                            }
+                            if b == b'}' {
+                                self.stack.pop();
+                                self.finish_value();
+                                return true;
+                            }
+                            return false;
+                        }
+                        Container::ArrayExpectCommaOrEnd => {
+                            if b == b',' {
+                                if let Some(last) = self.stack.last_mut() {
+                                    *last = Container::ArrayExpectValueOrEnd;
+                                }
+                                return true;
+                            }
+                            if b == b']' {
+                                self.stack.pop();
+                                self.finish_value();
+                                return true;
+                            }
+                            return false;
+                        }
+                        Container::ArrayExpectValueOrEnd if b == b']' => {
+                            self.stack.pop();
+                            self.finish_value();
+                            return true;
+                        }
+                        _ => {}
+                    }
+                } else if self.require_object && b != b'{' {
+                    return false;
+                }
+
+                match b {
+                    b'{' => {
+                        self.stack.push(Container::ObjectExpectKeyOrEnd);
+                        true
+                    }
+                    b'[' => {
+                        self.stack.push(Container::ArrayExpectValueOrEnd);
+                        true
+                    }
+                    b'"' => {
+                        self.mode = Mode::InString {
+                            escaped: false,
+                            unicode_rem: 0,
+                            for_key: false,
+                        };
+                        true
+                    }
+                    b'-' => {
+                        self.mode = Mode::InNumber {
+                            seen_dot: false,
+                            seen_exp: false,
+                            need_digit: true,
+                        };
+                        true
+                    }
+                    b'0'..=b'9' => {
+                        self.mode = Mode::InNumber {
+                            seen_dot: false,
+                            seen_exp: false,
+                            need_digit: false,
+                        };
+                        true
+                    }
+                    b't' => {
+                        self.mode = Mode::InLiteral {
+                            target: b"true",
+                            pos: 1,
+                        };
+                        true
+                    }
+                    b'f' => {
+                        self.mode = Mode::InLiteral {
+                            target: b"false",
+                            pos: 1,
+                        };
+                        true
+                    }
+                    b'n' => {
+                        self.mode = Mode::InLiteral {
+                            target: b"null",
+                            pos: 1,
+                        };
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_json_objects_and_nested_values() {
+        for sample in [
+            "{}",
+            r#"{"ok":true,"n":42,"x":-3.14e+2,"empty":null}"#,
+            r#"{"arr":[1,"two\nline",{"u":"\u0041"}]}"#,
+        ] {
+            let mut g = JsonConstraint::object();
+            assert!(g.advance_str(sample), "failed on valid sample: {sample}");
+            assert!(g.is_complete(), "incomplete on valid sample: {sample}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_invalid_json_and_masks_logits() {
+        let mut g = JsonConstraint::object();
+        assert!(!g.is_allowed_next_byte(b'['));
+        assert!(!g.is_allowed_next_byte(b'"'));
+        assert!(g.advance_str(r#"{"a":"#));
+
+        let mut logits = [1.0f32, 2.0, 3.0, 4.0];
+        let pieces = ["true", "hello", "123", "}"];
+        let kept = g.mask_logits(&mut logits, &pieces);
+        assert_eq!(kept, 2);
+        assert!(logits[0].is_finite());
+        assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
+        assert!(logits[2].is_finite());
+        assert!(logits[3].is_infinite() && logits[3].is_sign_negative());
+    }
+
+    #[test]
+    fn test_rollback_on_bad_chunk() {
+        let mut g = JsonConstraint::object();
+        assert!(g.advance_str(r#"{"k":"#));
+        assert!(!g.advance_str("trux"));
+        assert!(g.advance_str("true}"));
+        assert!(g.is_complete());
+    }
+}

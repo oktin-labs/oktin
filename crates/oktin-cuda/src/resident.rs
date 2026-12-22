@@ -2307,7 +2307,7 @@ impl ResidentCudaEngine {
         start_pos: usize,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<u32>, CudaError> {
-        const PREFILL_CHUNK: usize = 32;
+        const PREFILL_CHUNK: usize = 64;
         let chk = |rc: i32| {
             if rc == 0 {
                 Ok(())
@@ -2356,12 +2356,13 @@ impl ResidentCudaEngine {
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);
         let can_dp4a_inter = cfg.inter_dim.is_multiple_of(64);
 
+        let chunk_size = if total <= 64 { 64 } else { 32 };
         let mut offset = 0usize;
         while offset < total {
             if is_cancelled() {
                 return Ok(None);
             }
-            let m = (total - offset).min(PREFILL_CHUNK);
+            let m = (total - offset).min(chunk_size);
             let cur_pos = start_pos + offset;
             let chunk = &tokens[offset..offset + m];
 

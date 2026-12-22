@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod cpu_engine;
+pub mod grammar;
 pub mod quant;
 pub mod speculative;
 pub mod tokenizer;

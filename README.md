@@ -80,10 +80,10 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 | **Persistent `.oktin` Q4 Cache** (`mmap`) | 3B Engine Load / Socket | `5536 ms` / `7475 ms` | **`1992 ms`** / **`2357 ms`** | **2.78× load / 3.17× startup** (`1563 MiB` file) |
 | **Speculative Decode** (`--draft-model 0.5B`, `K=4`, opt-in) | 3B Code / Prose / VRAM | `91.09` / `91.61 tok/s` / `1864 MiB` | `66.80` / `53.52 tok/s` / `2288 MiB` | Exact parity (`35%`/`22%` accept); slower than graph default |
 | **Auto-Hybrid 7B** (`Qwen2.5-7B-Instruct`, 4 shards, `--kv-quant q8`) | `20/8` Auto / `22/6` Manual | — | **`13.43 tok/s`** (`3346 MiB`, `1.2 GB` RSS) / **`15.74 tok/s`** (`3616 MiB`) | Fits 14.2 GiB BF16 7B on 4 GB GPU; `.oktin` HIT load `39.3s → 14.6s` (**2.69×**) |
-| **`cp.async` Prefill** (`>= sm_80`, `M_TILE=8`) | 3B Cold TTFT (`bf16`/`q8`/`k8v4`) | `267.1 ms` | **`103.5` / `105.0` / `102.6 ms`** | **2.54×–2.60× faster** (within `0.2 ms` of `llama-server`'s `102.4 ms`) |
-| **`cp.async` Prefill** (`>= sm_80`, `M_TILE=8`) | 1.5B Cold TTFT (`bf16`) | `140.5 ms` | **`62.7 ms`** | **2.24× faster** vs `v0.1.0` (`160.55 tok/s` median, `1.09×–1.10×` jitter) |
-| **Hybrid `k8v4` KV Cache** (`--kv-quant k8v4`, `ctx=2048`) | 3B KV VRAM / Total / Decode | `72.0 MiB` / `1864 MiB` / `90.06 tok/s` | **`28.1 MiB`** / **`1818–1828 MiB`** / **`90.19 tok/s`** | **-61.0% KV VRAM** (`89.95–90.30`, jitter `1.06×–1.07×`), 500-req soak `0` err / `+0.00%` RSS drift, sanity `'144'` |
-| **Mid-Prefill Cancel Recovery** (`oktin-edge` watcher + `PREFILL_CHUNK=32`) | 3B `k8v4` abort @ `200 ms` | `5761.2 ms` | **`298.2 ms`** | **19.3× faster** (includes follow-up RTT + prefill + 8-tok decode, `'144'`) |
+| **`cp.async` Prefill** (`>= sm_80`, `M_TILE=8`, adaptive chunk) | 3B Cold TTFT (`bf16`/`q8`/`k8v4`) | `267.1 ms` | **`104.3` / `105.0` / `104.4 ms`** | **2.54×–2.56× faster**, `90.30–90.37 tok/s`, **SLO 100%** |
+| **`cp.async` Prefill** (`>= sm_80`, `M_TILE=8`, adaptive chunk) | 1.5B Cold TTFT (`bf16`) | `140.5 ms` | **`60.5 ms`** | **2.32× faster** vs `v0.1.0`, **`162.13 tok/s`** median, jitter `1.09×`, **SLO 100%** |
+| **Hybrid `k8v4` KV Cache** (`--kv-quant k8v4`, `ctx=2048`) | 3B KV VRAM / Total / Decode | `72.0 MiB` / `1864 MiB` / `90.06 tok/s` | **`28.1 MiB`** / **`1818–1828 MiB`** / **`90.30 tok/s`** | **-61.0% KV VRAM** (`90.26–90.35`, jitter `1.06×–1.07×`), 500-req soak `0` err / `+0.00%` RSS drift, sanity `'144'` |
+| **Mid-Prefill Cancel Recovery** (`oktin-edge` watcher + adaptive chunk) | 3B `k8v4` abort @ `200 ms` | `5761.2 ms` | **`288.7 ms`** | **20.0× faster** (includes follow-up RTT + prefill + 8-tok decode, `'144'`) |
 
 </details>
 
@@ -92,7 +92,10 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 ## Quick Start
 
 ```bash
-# Build from source (CPU)
+# One-command install (auto-detects NVIDIA GPU support, no sudo/Python/Docker):
+./install.sh
+
+# Or build manually from source (CPU)
 cargo build --release -p oktin-daemon
 cargo build --release -p oktin-edge
 

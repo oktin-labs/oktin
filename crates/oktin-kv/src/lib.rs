@@ -1,3 +1,5 @@
+pub mod radix;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -458,6 +460,105 @@ impl KvCacheManager {
             .is_some_and(|p| matches!(p, QuantizedPayload::Q4 { .. }))
     }
 
+    /// Persists all in-memory (HotVram / WarmRam) KV prefix blocks plus a manifest file
+    /// to `cold_dir` so multi-turn coding sessions survive daemon restarts.
+    pub fn persist_hot_blocks(&self) -> usize {
+        let Some(ref dir) = self.cold_dir else {
+            return 0;
+        };
+        if fs::create_dir_all(dir).is_err() {
+            return 0;
+        }
+        let mut manifest = String::new();
+        let mut saved = 0usize;
+        for b in self.blocks.values() {
+            let role_code = match b.role {
+                KvBlockRole::Anchor => 'A',
+                KvBlockRole::History => 'H',
+            };
+            let wrote = if let Some(ref payload) = b.payload {
+                let bytes = payload.to_bytes();
+                let tmp = dir.join(format!("{:016x}.kv.tmp", b.hash));
+                let dst = dir.join(format!("{:016x}.kv", b.hash));
+                if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &dst).is_ok() {
+                    true
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    false
+                }
+            } else {
+                // Already spilled to ColdNvme on disk.
+                dir.join(format!("{:016x}.kv", b.hash)).exists()
+            };
+            if wrote {
+                manifest.push_str(&format!(
+                    "{:016x},{},{},{}\n",
+                    b.hash, b.token_count, role_code, b.byte_size
+                ));
+                saved += 1;
+            }
+        }
+        let manifest_tmp = dir.join("manifest.txt.tmp");
+        let manifest_dst = dir.join("manifest.txt");
+        if fs::write(&manifest_tmp, manifest.as_bytes()).is_ok() {
+            let _ = fs::rename(&manifest_tmp, &manifest_dst);
+        } else {
+            let _ = fs::remove_file(&manifest_tmp);
+        }
+        saved
+    }
+
+    /// Restores previously persisted KV prefix blocks from `cold_dir/manifest.txt`.
+    /// Entries are registered in `ColdNvme` and promoted lazily on `lookup_prefix`.
+    pub fn restore_from_disk(&mut self) -> usize {
+        let Some(ref dir) = self.cold_dir else {
+            return 0;
+        };
+        let Ok(contents) = fs::read_to_string(dir.join("manifest.txt")) else {
+            return 0;
+        };
+        let mut restored = 0usize;
+        for line in contents.lines() {
+            let mut parts = line.split(',');
+            let (Some(h_str), Some(tok_str), Some(role_str), Some(sz_str)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (Ok(hash), Ok(token_count), Ok(byte_size)) = (
+                u64::from_str_radix(h_str, 16),
+                tok_str.parse::<usize>(),
+                sz_str.parse::<usize>(),
+            ) else {
+                continue;
+            };
+            if self.blocks.contains_key(&hash) || !dir.join(format!("{hash:016x}.kv")).exists() {
+                continue;
+            }
+            let role = if role_str == "A" {
+                KvBlockRole::Anchor
+            } else {
+                KvBlockRole::History
+            };
+            self.seq = self.seq.wrapping_add(1);
+            self.blocks.insert(
+                hash,
+                KvBlock {
+                    hash,
+                    token_count,
+                    byte_size,
+                    tier: CacheTier::ColdNvme,
+                    role,
+                    access_count: 1,
+                    last_access_seq: self.seq,
+                    payload: None,
+                },
+            );
+            restored += 1;
+        }
+        restored
+    }
+
     fn enforce_budgets(&mut self) {
         // MiKV step 1: Before demoting/evicting blocks, compress History blocks to Q4.
         if self.tier_bytes(CacheTier::HotVram) > self.hot_budget_bytes {
@@ -765,5 +866,89 @@ mod tests {
         assert!(reclaimed > 0);
         assert!(!kv.is_block_q4(101)); // Anchor stays Q8
         assert!(kv.is_block_q4(102)); // History compressed to Q4
+    }
+
+    #[test]
+    fn test_persist_and_restore_prefix_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin-kv-persist-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let tokens = vec![10u32, 20, 30, 40, 50, 60, 70, 80];
+        let payload = vec![0.5f32; 16];
+        {
+            let mut kv =
+                KvCacheManager::new(4, KvQuantization::Q8, 10_000, 10_000, Some(dir.clone()));
+            let hashes = kv.prefix_block_hashes(None, "qwen2.5-3b-instruct", &tokens);
+            for (h, cnt) in hashes {
+                kv.insert_block_with_role(h, cnt, &payload, KvBlockRole::Anchor);
+            }
+            assert_eq!(kv.persist_hot_blocks(), 2);
+        }
+
+        // Simulate fresh daemon restart
+        let mut kv2 = KvCacheManager::new(4, KvQuantization::Q8, 10_000, 10_000, Some(dir.clone()));
+        assert_eq!(kv2.restore_from_disk(), 2);
+        let (hit_tokens, _) = kv2.lookup_prefix(None, "qwen2.5-3b-instruct", &tokens);
+        assert_eq!(hit_tokens, 8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kv_quant_parity_json_fixture() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/parity/kv_quant_reference.json");
+        let text = fs::read_to_string(&fixture_path).expect("read kv_quant_reference.json");
+
+        let parse_f32_field = |key: &str| -> f32 {
+            let pat = format!("\"{key}\":");
+            let pos = text.find(&pat).expect(key) + pat.len();
+            let s: String = text[pos..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .collect();
+            s.parse::<f32>().expect(key)
+        };
+        let arr_start = text.find("\"values\":").expect("values");
+        let lb = text[arr_start..].find('[').unwrap() + arr_start + 1;
+        let rb = text[lb..].find(']').unwrap() + lb;
+        let values: Vec<f32> = text[lb..rb]
+            .split(',')
+            .filter_map(|t| t.trim().parse::<f32>().ok())
+            .collect();
+        assert_eq!(values.len(), 16);
+
+        let check = |q: KvQuantization, max_err: f32, min_cos: f32| {
+            let recon = QuantizedPayload::from_f32(&values, q).to_f32();
+            let err = values
+                .iter()
+                .zip(&recon)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let dot: f32 = values.iter().zip(&recon).map(|(a, b)| a * b).sum();
+            let na = values.iter().map(|a| a * a).sum::<f32>().sqrt();
+            let nb = recon.iter().map(|b| b * b).sum::<f32>().sqrt();
+            let cos = dot / (na * nb);
+            assert!(err <= max_err, "{q:?} max_err={err} > {max_err}");
+            assert!(cos >= min_cos, "{q:?} cosine={cos} < {min_cos}");
+        };
+
+        check(
+            KvQuantization::Q8,
+            parse_f32_field("q8_max_abs_err"),
+            parse_f32_field("q8_min_cosine"),
+        );
+        check(
+            KvQuantization::Q4,
+            parse_f32_field("q4_max_abs_err"),
+            parse_f32_field("q4_min_cosine"),
+        );
     }
 }

@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+const DEFAULT_MODEL_NAME: &str = "oktin-default";
+
 #[derive(Debug, Clone)]
 pub struct TenantProfile {
     pub tenant_id: String,
@@ -475,6 +477,9 @@ fn handle_http_connection(
                 samp_parts.push(format!("{key}={v}"));
             }
         }
+        if wants_json_response_format(&body_str) {
+            samp_parts.push("json_mode=1".to_string());
+        }
         if !samp_parts.is_empty() {
             let _ = ipc.send_request(&Request {
                 id: format!("{req_id}-cfg"),
@@ -514,7 +519,8 @@ fn handle_http_connection(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let model_escaped = oktin_ipc::escape_json(model.as_deref().unwrap_or("oktin-default"));
+            let model_escaped =
+                oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
@@ -666,7 +672,7 @@ fn handle_http_connection(
                 "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                 req_id,
                 now,
-                oktin_ipc::escape_json(model.as_deref().unwrap_or("oktin-default")),
+                oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME)),
                 oktin_ipc::escape_json(&full_text),
                 prompt_tok,
                 cached_tok,
@@ -734,6 +740,53 @@ fn extract_prompt_from_messages(json: &str) -> String {
         .unwrap_or_default()
 }
 
+fn wants_json_response_format(json: &str) -> bool {
+    let key = "\"response_format\"";
+    let mut search = json;
+    while let Some(pos) = search.find(key) {
+        let after_key = &search[pos + key.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let obj_start = after_colon.trim_start();
+            if obj_start.starts_with('{') {
+                // Walk balanced braces while skipping string literals.
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut esc = false;
+                for (idx, ch) in obj_start.char_indices() {
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if ch == '\\' {
+                            esc = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' => in_str = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let rf_obj = &obj_start[..=idx];
+                                return matches!(
+                                    extract_json_string(rf_obj, "type").as_deref(),
+                                    Some("json_object") | Some("json_schema")
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        search = after_key;
+    }
+    false
+}
+
 fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
     let pattern = format!("\"{key}\":");
     let pos = json.find(&pattern)?;
@@ -768,6 +821,22 @@ fn now_nanos() -> u128 {
 mod tests {
     use super::*;
     use oktin_ipc::default_socket_path;
+
+    #[test]
+    fn test_wants_json_response_format_ignores_prompt_text() {
+        let prose_prompt = r#"{"messages":[{"role":"user","content":"compare \"json_object\" vs \"json_schema\""}]}"#;
+        assert!(!wants_json_response_format(prose_prompt));
+
+        let text_mode =
+            r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"text"}}"#;
+        assert!(!wants_json_response_format(text_mode));
+
+        let json_obj = r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#;
+        assert!(wants_json_response_format(json_obj));
+
+        let json_schema = r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"out"}}}"#;
+        assert!(wants_json_response_format(json_schema));
+    }
 
     #[test]
     fn test_auth_and_metering_calculation() {

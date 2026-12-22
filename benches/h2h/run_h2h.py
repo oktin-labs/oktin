@@ -119,6 +119,8 @@ def main():
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--vram", default="")
     p.add_argument("--rss", default="")
+    p.add_argument("--slo-ttft-ms", type=float, default=100.0)
+    p.add_argument("--slo-itl-p99-ms", type=float, default=20.0)
     p.add_argument("--out", default="docs/benchmarks/h2h_raw.csv")
     args = p.parse_args()
 
@@ -127,13 +129,16 @@ def main():
     print(f"[{args.label}] warm-up: {len(warm_times)} tok, first-request TTFT {cold_ttft:.1f} ms")
 
     new_file = not os.path.exists(args.out)
+    slo_pass = 0
+    slo_total = 0
     with open(args.out, "a", newline="") as f:
         w = csv.writer(f)
         if new_file:
             w.writerow(
                 ["label", "engine", "device", "quant", "run", "tokens", "ttft_ms",
                  "decode_tps", "first_request_ttft_ms", "vram_mib", "rss_mb",
-                 "itl_p50_ms", "itl_p95_ms", "itl_p99_ms", "jitter_p99_p50"]
+                 "itl_p50_ms", "itl_p95_ms", "itl_p99_ms", "jitter_p99_p50",
+                 "slo_ttft_ok", "slo_itl_ok"]
             )
         for run in range(1, args.runs + 1):
             t0, times = measure(args)
@@ -148,14 +153,26 @@ def main():
                 return deltas[idx]
             p50, p95, p99 = pct(50), pct(95), pct(99)
             jitter = (p99 / p50) if p50 > 0 else float("nan")
+            slo_ttft_ok = ttft <= args.slo_ttft_ms
+            slo_itl_ok = p99 <= args.slo_itl_p99_ms
+            slo_total += 1
+            if slo_ttft_ok and slo_itl_ok:
+                slo_pass += 1
             print(
                 f"[{args.label}] run {run}: {len(times)} tok, TTFT {ttft:.1f} ms, "
                 f"decode {tps:.2f} tok/s, ITL p50/p95/p99 {p50:.2f}/{p95:.2f}/{p99:.2f} ms "
-                f"(jitter {jitter:.2f}x)"
+                f"(jitter {jitter:.2f}x, SLO {'PASS' if (slo_ttft_ok and slo_itl_ok) else 'FAIL'})"
             )
             w.writerow([args.label, args.engine, args.device, args.quant, run, len(times),
                         f"{ttft:.1f}", f"{tps:.2f}", f"{cold_ttft:.1f}", args.vram, args.rss,
-                        f"{p50:.2f}", f"{p95:.2f}", f"{p99:.2f}", f"{jitter:.2f}"])
+                        f"{p50:.2f}", f"{p95:.2f}", f"{p99:.2f}", f"{jitter:.2f}",
+                        int(slo_ttft_ok), int(slo_itl_ok)])
+    if slo_total > 0:
+        pct_ok = (slo_pass / slo_total) * 100.0
+        print(
+            f"[{args.label}] SLO compliance: {slo_pass}/{slo_total} runs ({pct_ok:.1f}%) "
+            f"met TTFT<={args.slo_ttft_ms:.1f}ms & ITL_p99<={args.slo_itl_p99_ms:.1f}ms"
+        )
 
 
 if __name__ == "__main__":
