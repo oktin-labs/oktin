@@ -3,7 +3,9 @@ pub mod json_min;
 pub mod q4_cache;
 
 use json_min::{parse_json, JsonValue};
-use memmap2::{Advice, Mmap, MmapOptions, UncheckedAdvice};
+#[cfg(unix)]
+use memmap2::{Advice, UncheckedAdvice};
+use memmap2::{Mmap, MmapOptions};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
@@ -109,15 +111,25 @@ fn apply_mmap_advice(mmap: &Mmap, offset: usize, len: usize, hint: AdviceHint) -
     if offset >= mmap.len() || len == 0 {
         return Ok(());
     }
-    let clamped_len = len.min(mmap.len() - offset);
-    match hint {
-        AdviceHint::Sequential => mmap.advise_range(Advice::Sequential, offset, clamped_len),
-        AdviceHint::WillNeed => mmap.advise_range(Advice::WillNeed, offset, clamped_len),
-        AdviceHint::DontNeed => {
-            // SAFETY: The mapping is strictly read-only and file-backed; MADV_DONTNEED only hints
-            // the kernel to reclaim page cache pages for already-processed layers.
-            unsafe { mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, offset, clamped_len) }
+    #[cfg(unix)]
+    {
+        let clamped_len = len.min(mmap.len() - offset);
+        match hint {
+            AdviceHint::Sequential => mmap.advise_range(Advice::Sequential, offset, clamped_len),
+            AdviceHint::WillNeed => mmap.advise_range(Advice::WillNeed, offset, clamped_len),
+            AdviceHint::DontNeed => {
+                // SAFETY: The mapping is strictly read-only and file-backed; MADV_DONTNEED only hints
+                // the kernel to reclaim page cache pages for already-processed layers.
+                unsafe {
+                    mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, offset, clamped_len)
+                }
+            }
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = hint;
+        Ok(())
     }
 }
 

@@ -99,6 +99,17 @@ impl Q4Matrix {
 /// Computes the dot product between one `Q4_G64` row and an `f32` activation vector.
 #[inline]
 pub fn dot_q4_g64_row(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON is runtime-verified and all slices are bounds-checked below.
+            if packed_row.len() >= scales_row.len() * 32
+                && x.len() >= scales_row.len() * Q4_GROUP_SIZE
+            {
+                return unsafe { dot_q4_g64_row_neon(packed_row, scales_row, x) };
+            }
+        }
+    }
     let mut total = 0.0f32;
     for (g, &scale) in scales_row.iter().enumerate() {
         let p_base = g * 32;
@@ -111,6 +122,33 @@ pub fn dot_q4_g64_row(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
             gsum += q0 * x[x_base + pair * 2] + q1 * x[x_base + pair * 2 + 1];
         }
         total += gsum * scale;
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q4_g64_row_neon(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
+    use std::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
+
+    let mut total = 0.0f32;
+    let mut w_buf = [0.0f32; 4];
+    for (g, &scale) in scales_row.iter().enumerate() {
+        let p_base = g * 32;
+        let x_base = g * Q4_GROUP_SIZE;
+        let mut acc = vdupq_n_f32(0.0);
+        for chunk in 0..16 {
+            let b0 = *packed_row.get_unchecked(p_base + chunk * 2);
+            let b1 = *packed_row.get_unchecked(p_base + chunk * 2 + 1);
+            w_buf[0] = ((b0 & 0x0F) as i32 - 8) as f32;
+            w_buf[1] = (((b0 >> 4) & 0x0F) as i32 - 8) as f32;
+            w_buf[2] = ((b1 & 0x0F) as i32 - 8) as f32;
+            w_buf[3] = (((b1 >> 4) & 0x0F) as i32 - 8) as f32;
+            let wv = vld1q_f32(w_buf.as_ptr());
+            let xv = vld1q_f32(x.as_ptr().add(x_base + chunk * 4));
+            acc = vfmaq_f32(acc, wv, xv);
+        }
+        total += vaddvq_f32(acc) * scale;
     }
     total
 }

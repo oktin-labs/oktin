@@ -5,17 +5,17 @@ use oktin_core::{BpeTokenizer, EngineError, TransformerEngine};
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{
     format_cancelled, format_delta, format_done, format_error, format_models_list, format_pong,
-    format_preflight_rejected, IpcError, IpcServer, Method, ModelDescriptor, Request, TokenUsage,
+    format_preflight_rejected, IpcError, IpcServer, IpcStream, Method, ModelDescriptor, Request,
+    TokenUsage,
 };
 use oktin_loader::{open_model_auto, MappedModel, ModelFormatLoader};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct DaemonState {
     pub profile: HardwareProfile,
@@ -31,6 +31,10 @@ pub struct DaemonState {
     #[cfg(feature = "cuda")]
     pub speculative_k: std::sync::atomic::AtomicUsize,
     pub json_mode: AtomicBool,
+    pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
+    pub live_prefill_chunk: AtomicUsize,
+    pub live_yield_ms: AtomicU64,
+    pub live_trim_level: AtomicU8,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
@@ -70,8 +74,73 @@ impl DaemonState {
             #[cfg(feature = "cuda")]
             speculative_k: std::sync::atomic::AtomicUsize::new(4),
             json_mode: AtomicBool::new(false),
+            governor_mode: Mutex::new(oktin_hw::governor::GovernorMode::Auto),
+            live_prefill_chunk: AtomicUsize::new(32),
+            live_yield_ms: AtomicU64::new(0),
+            live_trim_level: AtomicU8::new(0),
             active_requests: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn set_governor_mode(&self, mode: oktin_hw::governor::GovernorMode) {
+        if let Ok(mut gm) = self.governor_mode.lock() {
+            *gm = mode;
+        }
+        oktin_hw::governor::apply_os_qos(mode);
+        let plan = oktin_hw::governor::sample_live_plan(mode, self.profile.memory.total_mb);
+        self.live_prefill_chunk
+            .store(plan.prefill_chunk, Ordering::Relaxed);
+        self.live_yield_ms.store(plan.yield_ms, Ordering::Relaxed);
+        self.live_trim_level
+            .store(plan.trim_level.as_u8(), Ordering::Relaxed);
+    }
+
+    /// Spawns a lightweight background Elastic Resource Governor monitor thread (<0.1% CPU)
+    /// that samples Linux PSI, MemAvailable, and thermal sensors every 500 ms, updates live
+    /// prefill/yield hints, and auto-trims KV/scratch memory when pressure reaches High/Critical.
+    pub fn start_governor_monitor(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        thread::spawn(move || {
+            let mut last_auto_trim = Instant::now() - Duration::from_secs(60);
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                let mode = state
+                    .governor_mode
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
+                let plan =
+                    oktin_hw::governor::sample_live_plan(mode, state.profile.memory.total_mb);
+                state
+                    .live_prefill_chunk
+                    .store(plan.prefill_chunk, Ordering::Relaxed);
+                state.live_yield_ms.store(plan.yield_ms, Ordering::Relaxed);
+                state
+                    .live_trim_level
+                    .store(plan.trim_level.as_u8(), Ordering::Relaxed);
+
+                if plan.trim_level >= oktin_hw::governor::TrimLevel::High
+                    && last_auto_trim.elapsed() >= Duration::from_secs(5)
+                {
+                    last_auto_trim = Instant::now();
+                    #[cfg(feature = "cuda")]
+                    if let Ok(mut cg) = state.cuda_engine.try_lock() {
+                        if let Some(ref mut ce) = *cg {
+                            let freed = ce.trim_memory();
+                            if freed > 0 {
+                                eprintln!(
+                                    "[governor] level={} auto-trimmed {:.1} MiB KV/scratch (psi_some={:.1}%, thermal={:?})",
+                                    plan.trim_level.as_str(),
+                                    freed as f64 / (1024.0 * 1024.0),
+                                    plan.psi_mem_some,
+                                    plan.thermal_c
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub fn set_cpu_q4_engine(&self, engine: oktin_core::CpuResidentEngine) {
@@ -160,7 +229,7 @@ pub fn serve_server(server: IpcServer, state: Arc<DaemonState>) -> Result<(), Ip
     }
 }
 
-pub fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
+pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
@@ -215,7 +284,7 @@ fn tokenize_words(text: &str) -> Vec<u32> {
 
 #[cfg(feature = "cuda")]
 fn emit_delta_checked(
-    writer: &Arc<Mutex<UnixStream>>,
+    writer: &Arc<Mutex<IpcStream>>,
     req_id: &str,
     piece: &str,
     json_constraint: &mut Option<oktin_core::grammar::JsonConstraint>,
@@ -232,7 +301,7 @@ fn emit_delta_checked(
     write_ndjson_line(writer, &format_delta(req_id, piece)).is_ok()
 }
 
-fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixStream>>) {
+fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStream>>) {
     match req.method {
         Method::Ping => {
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
@@ -287,6 +356,57 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
                 }
             }
             let _ = write_ndjson_line(writer, &oktin_ipc::format_trimmed(&req.id, reclaimed_bytes));
+        }
+        Method::ModeSet => {
+            let mode_str = req.prompt.as_deref().unwrap_or("");
+            let Some(new_mode) = oktin_hw::governor::GovernorMode::parse(mode_str) else {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(
+                        &req.id,
+                        "invalid_mode",
+                        "Expected mode: auto | shared | dedicated",
+                    ),
+                );
+                return;
+            };
+            if let Ok(mut gm) = state.governor_mode.lock() {
+                *gm = new_mode;
+            }
+            let plan =
+                oktin_hw::governor::sample_live_plan(new_mode, state.profile.memory.total_mb);
+            let _ = write_ndjson_line(
+                writer,
+                &oktin_ipc::format_governor_status(
+                    &req.id,
+                    plan.mode.as_str(),
+                    plan.trim_level.as_str(),
+                    plan.prefill_chunk,
+                    plan.yield_ms,
+                    plan.psi_mem_some,
+                    plan.thermal_c,
+                ),
+            );
+        }
+        Method::GovernorStatus => {
+            let mode = state
+                .governor_mode
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
+            let plan = oktin_hw::governor::sample_live_plan(mode, state.profile.memory.total_mb);
+            let _ = write_ndjson_line(
+                writer,
+                &oktin_ipc::format_governor_status(
+                    &req.id,
+                    plan.mode.as_str(),
+                    plan.trim_level.as_str(),
+                    plan.prefill_chunk,
+                    plan.yield_ms,
+                    plan.psi_mem_some,
+                    plan.thermal_c,
+                ),
+            );
         }
         Method::SessionConfig => {
             let mut cfg = oktin_core::cpu_engine::SamplingConfig::default();
@@ -423,6 +543,10 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
                                     freed as f64 / (1024.0 * 1024.0)
                                 );
                             }
+                            ce.set_governor_hints(
+                                state.live_prefill_chunk.load(Ordering::Relaxed),
+                                state.live_yield_ms.load(Ordering::Relaxed),
+                            );
                             let mut ttft_ms: u64 = 0;
                             let mut first = true;
                             let mut cancelled = false;
@@ -702,7 +826,7 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
     }
 }
 
-fn write_ndjson_line(writer: &Arc<Mutex<UnixStream>>, line: &str) -> std::io::Result<()> {
+fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> std::io::Result<()> {
     let mut guard = writer
         .lock()
         .map_err(|_| std::io::Error::other("writer mutex poisoned"))?;

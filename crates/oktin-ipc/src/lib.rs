@@ -1,9 +1,18 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+#[cfg(not(unix))]
+use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+pub type IpcStream = UnixStream;
+#[cfg(not(unix))]
+pub type IpcStream = TcpStream;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
@@ -14,6 +23,8 @@ pub enum Method {
     SessionClear,
     SessionConfig,
     Trim,
+    ModeSet,
+    GovernorStatus,
     Unknown(String),
 }
 
@@ -27,6 +38,8 @@ impl Method {
             "session.clear" => Method::SessionClear,
             "session.config" => Method::SessionConfig,
             "trim" => Method::Trim,
+            "mode.set" => Method::ModeSet,
+            "governor.status" => Method::GovernorStatus,
             other => Method::Unknown(other.to_string()),
         }
     }
@@ -40,6 +53,8 @@ impl Method {
             Method::SessionClear => "session.clear",
             Method::SessionConfig => "session.config",
             Method::Trim => "trim",
+            Method::ModeSet => "mode.set",
+            Method::GovernorStatus => "governor.status",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -204,13 +219,51 @@ pub fn format_error(id: &str, code: &str, message: &str) -> String {
     )
 }
 
+pub fn format_governor_status(
+    id: &str,
+    mode: &str,
+    trim_level: &str,
+    prefill_chunk: usize,
+    yield_ms: u64,
+    psi_mem_some: f32,
+    thermal_c: Option<f32>,
+) -> String {
+    let thermal = thermal_c
+        .map(|t| format!("{t:.1}"))
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"governor\",\"mode\":\"{}\",\"trim_level\":\"{}\",\"prefill_chunk\":{},\"yield_ms\":{},\"psi_mem_some\":{:.2},\"thermal_c\":{}}}",
+        escape_json(id),
+        escape_json(mode),
+        escape_json(trim_level),
+        prefill_chunk,
+        yield_ms,
+        psi_mem_some,
+        thermal
+    )
+}
+
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !runtime_dir.trim().is_empty() {
-            return PathBuf::from(runtime_dir).join("oktin.sock");
+    #[cfg(unix)]
+    {
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            if !runtime_dir.trim().is_empty() {
+                return PathBuf::from(runtime_dir).join("oktin.sock");
+            }
         }
+        PathBuf::from("/tmp/oktin.sock")
     }
-    PathBuf::from("/tmp/oktin.sock")
+    #[cfg(not(unix))]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            if !local_app_data.trim().is_empty() {
+                return PathBuf::from(local_app_data)
+                    .join("oktin")
+                    .join("oktin.sock");
+            }
+        }
+        std::env::temp_dir().join("oktin.sock")
+    }
 }
 
 #[derive(Debug)]
@@ -244,7 +297,10 @@ impl From<io::Error> for IpcError {
 }
 
 pub struct IpcServer {
+    #[cfg(unix)]
     listener: UnixListener,
+    #[cfg(not(unix))]
+    listener: TcpListener,
     path: PathBuf,
 }
 
@@ -264,8 +320,19 @@ impl IpcServer {
             fs::remove_file(&path)?;
         }
 
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        #[cfg(unix)]
+        let listener = {
+            let l = UnixListener::bind(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            l
+        };
+        #[cfg(not(unix))]
+        let listener = {
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            let port = l.local_addr()?.port();
+            fs::write(&path, format!("{port}"))?;
+            l
+        };
 
         Ok(Self { listener, path })
     }
@@ -274,7 +341,7 @@ impl IpcServer {
         &self.path
     }
 
-    pub fn accept(&self) -> Result<UnixStream, IpcError> {
+    pub fn accept(&self) -> Result<IpcStream, IpcError> {
         let (stream, _) = self.listener.accept()?;
         Ok(stream)
     }
@@ -287,8 +354,8 @@ impl Drop for IpcServer {
 }
 
 pub struct IpcClient {
-    writer: UnixStream,
-    reader: BufReader<UnixStream>,
+    writer: IpcStream,
+    reader: BufReader<IpcStream>,
 }
 
 impl IpcClient {
@@ -297,7 +364,17 @@ impl IpcClient {
     }
 
     pub fn connect_at<P: AsRef<Path>>(path: P) -> Result<Self, IpcError> {
+        #[cfg(unix)]
         let stream = UnixStream::connect(path)?;
+        #[cfg(not(unix))]
+        let stream = {
+            let port_str = fs::read_to_string(path)?;
+            let port: u16 = port_str
+                .trim()
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid IPC port file"))?;
+            TcpStream::connect(("127.0.0.1", port))?
+        };
         let timeout_secs: u64 = std::env::var("OKTIN_IPC_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -450,8 +527,11 @@ mod tests {
         let sock = temp_sock_path("ping");
         let server = IpcServer::bind_at(&sock).expect("bind");
 
-        let mode = fs::metadata(&sock).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&sock).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let handle = thread::spawn(move || {
             let mut stream = server.accept().expect("accept");

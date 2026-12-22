@@ -201,14 +201,16 @@ fn test_parallel_clients_streaming_and_cancel() {
 
 #[test]
 fn test_abrupt_client_disconnect_keeps_daemon_healthy() {
-    use std::os::unix::fs::PermissionsExt;
-
     let sock = temp_path("disconnect", "sock");
     let model_path = write_tiny_safetensors("disconnect");
     let loader = open_model_auto(&model_path).expect("open tiny safetensors");
     let server = IpcServer::bind_at(&sock).expect("bind");
-    let mode = std::fs::metadata(&sock).expect("meta").permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     let state = Arc::new(DaemonState::with_loader(
         HardwareProfile::detect(),

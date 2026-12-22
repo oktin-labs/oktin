@@ -32,6 +32,7 @@ pub struct PrefixMatch {
 /// Pure-Rust radix tree mapping token-ID prefixes to KV slot handles.
 pub struct RadixPrefixTree {
     nodes: Vec<RadixNode>,
+    free_list: Vec<usize>,
     clock: u64,
     total_tokens: usize,
 }
@@ -54,8 +55,20 @@ impl RadixPrefixTree {
                 ref_count: 1, // root is always pinned
                 last_access: 0,
             }],
+            free_list: Vec::new(),
             clock: 0,
             total_tokens: 0,
+        }
+    }
+
+    fn alloc_node(&mut self, node: RadixNode) -> usize {
+        if let Some(idx) = self.free_list.pop() {
+            self.nodes[idx] = node;
+            idx
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(node);
+            idx
         }
     }
 
@@ -124,10 +137,9 @@ impl RadixPrefixTree {
         while pos < tokens.len() {
             let first = tokens[pos];
             let Some(&child_id) = self.nodes[cur].children.get(&first) else {
-                let new_id = self.nodes.len();
                 let seg = tokens[pos..].to_vec();
                 self.total_tokens += seg.len();
-                self.nodes.push(RadixNode {
+                let new_id = self.alloc_node(RadixNode {
                     tokens: seg,
                     children: HashMap::new(),
                     parent: Some(cur),
@@ -150,11 +162,10 @@ impl RadixPrefixTree {
                 let old_tokens = std::mem::replace(&mut self.nodes[child_id].tokens, suffix);
                 let parent = self.nodes[child_id].parent;
 
-                let split_id = self.nodes.len();
                 let mut split_children = HashMap::new();
                 split_children.insert(suffix_first, child_id);
                 let ends_here = pos + matched == tokens.len();
-                self.nodes.push(RadixNode {
+                let split_id = self.alloc_node(RadixNode {
                     tokens: old_tokens,
                     children: split_children,
                     parent,
@@ -226,6 +237,8 @@ impl RadixPrefixTree {
             let parent = self.nodes[vid].parent;
             self.nodes[vid].tokens.clear();
             self.nodes[vid].slot_id = None;
+            self.nodes[vid].parent = None;
+            self.free_list.push(vid);
             if let Some(pid) = parent {
                 self.nodes[pid].children.remove(&first);
             }
@@ -269,5 +282,13 @@ mod tests {
         tree.unpin(n1);
         assert_eq!(tree.evict_to_budget(0), 5);
         assert_eq!(tree.cached_tokens(), 0);
+
+        // Verify free_list recycles evicted node slots without unbounded Vec growth.
+        let cap_before = tree.nodes.len();
+        for i in 0..20u32 {
+            tree.insert(&[i + 100, i + 200], i as u64);
+            tree.evict_to_budget(0);
+        }
+        assert_eq!(tree.nodes.len(), cap_before);
     }
 }

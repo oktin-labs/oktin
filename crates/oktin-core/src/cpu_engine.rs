@@ -749,8 +749,10 @@ pub struct CpuLayer {
     pub in_norm: Vec<f32>,
     pub q_w: HostWeight,
     pub q_b: Option<Vec<f32>>,
+    pub q_norm: Option<Vec<f32>>,
     pub k_w: HostWeight,
     pub k_b: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
     pub v_w: HostWeight,
     pub v_b: Option<Vec<f32>>,
     pub o_w: HostWeight,
@@ -802,8 +804,10 @@ impl CpuLayer {
             in_norm: vec_req("input_layernorm.weight")?,
             q_w: weight("self_attn.q_proj.weight")?,
             q_b: vec_opt("self_attn.q_proj.bias")?,
+            q_norm: vec_opt("self_attn.q_norm.weight")?,
             k_w: weight("self_attn.k_proj.weight")?,
             k_b: vec_opt("self_attn.k_proj.bias")?,
+            k_norm: vec_opt("self_attn.k_norm.weight")?,
             v_w: weight("self_attn.v_proj.weight")?,
             v_b: vec_opt("self_attn.v_proj.bias")?,
             o_w: weight("self_attn.o_proj.weight")?,
@@ -910,6 +914,23 @@ impl CpuLayer {
                     for (x, bi) in row.iter_mut().zip(b) {
                         *x += bi;
                     }
+                }
+            }
+        }
+        // Optional per-head QK-Norm (Qwen3, Gemma 3) applied before RoPE.
+        if let Some(ref qn) = self.q_norm {
+            if qn.len() == hd {
+                for head_slice in q.chunks_exact_mut(hd) {
+                    let normed_h = rmsnorm(head_slice, qn, cfg.rms_eps);
+                    head_slice.copy_from_slice(&normed_h);
+                }
+            }
+        }
+        if let Some(ref kn) = self.k_norm {
+            if kn.len() == hd {
+                for head_slice in k.chunks_exact_mut(hd) {
+                    let normed_h = rmsnorm(head_slice, kn, cfg.rms_eps);
+                    head_slice.copy_from_slice(&normed_h);
                 }
             }
         }

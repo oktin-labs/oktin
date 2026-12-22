@@ -873,6 +873,9 @@ impl TransformerEngine {
                     .insert_block_with_role(*hash, *count, &activated, role);
             }
         }
+        if let Some((last_hash, _)) = hashes.last() {
+            let _ = self.kv_cache.radix_insert(tokens, *last_hash);
+        }
 
         // Project activation into logits.
         // In deterministic mode, order is strictly fixed and uses batch-invariant reduction.

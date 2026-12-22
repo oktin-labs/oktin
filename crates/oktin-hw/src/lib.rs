@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod governor;
 
 use std::fmt;
 use std::fs;
@@ -557,6 +558,12 @@ fn detect_simd_features() -> Vec<&'static str> {
         }
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             features.push("dotprod");
+        }
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
+            features.push("i8mm");
+        }
+        if std::arch::is_aarch64_feature_detected!("sve2") {
+            features.push("sve2");
         }
     }
 

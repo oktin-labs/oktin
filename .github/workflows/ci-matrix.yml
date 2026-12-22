@@ -1,0 +1,39 @@
+name: Cross-Platform Matrix
+
+on:
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64 (AVX2/AVX-512)
+            os: ubuntu-latest
+            experimental: false
+          - name: Linux ARM64 (Neoverse N2 NEON/dotprod/SVE2)
+            os: ubuntu-24.04-arm
+            experimental: false
+          - name: macOS Apple Silicon
+            os: macos-latest
+            experimental: false
+          - name: Windows x86_64 (MSVC)
+            os: windows-latest
+            experimental: false
+          - name: Windows ARM64 (MSVC)
+            os: windows-11-arm
+            experimental: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release -p oktin-daemon -p oktin-edge

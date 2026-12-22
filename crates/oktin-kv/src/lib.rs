@@ -217,6 +217,7 @@ pub struct KvCacheManager {
     warm_budget_bytes: usize,
     cold_dir: Option<PathBuf>,
     blocks: HashMap<u64, KvBlock>,
+    radix: radix::RadixPrefixTree,
     seq: u64,
     stats: KvStats,
 }
@@ -258,6 +259,7 @@ impl KvCacheManager {
             warm_budget_bytes,
             cold_dir,
             blocks: HashMap::new(),
+            radix: radix::RadixPrefixTree::new(),
             seq: 0,
             stats: KvStats::default(),
         }
@@ -265,6 +267,21 @@ impl KvCacheManager {
 
     pub fn block_size(&self) -> usize {
         self.block_size
+    }
+
+    /// Indexes a token sequence in the internal radix prefix tree for fine-grained reuse.
+    pub fn radix_insert(&mut self, tokens: &[u32], slot_id: u64) -> usize {
+        self.radix.insert(tokens, slot_id)
+    }
+
+    /// Returns the longest cached token prefix length in the radix prefix tree.
+    pub fn radix_match_len(&mut self, tokens: &[u32]) -> usize {
+        self.radix.longest_match(tokens).matched_tokens
+    }
+
+    /// Evicts unpinned cold radix leaves down to `max_tokens`.
+    pub fn radix_evict_to_budget(&mut self, max_tokens: usize) -> usize {
+        self.radix.evict_to_budget(max_tokens)
     }
 
     pub fn stats(&self) -> KvStats {

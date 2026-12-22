@@ -884,6 +884,8 @@ pub struct ResidentCudaEngine {
     d_argmax_vals: DeviceBuf,
     d_argmax_idxs: DeviceBuf,
     prefill_scratch: Option<PrefillScratch>,
+    governor_prefill_chunk: usize,
+    governor_yield_ms: u64,
     verify_logits: Option<(usize, DeviceBuf)>,
     pinned_hidden: *mut f32,
     pinned_tok_out: *mut u32,
@@ -1048,6 +1050,8 @@ impl ResidentCudaEngine {
             d_argmax_vals: DeviceBuf::alloc(64 * 4)?,
             d_argmax_idxs: DeviceBuf::alloc(64 * 4)?,
             prefill_scratch: Some(PrefillScratch::alloc(&cfg, 64.min(cfg.max_seq.max(1)))?),
+            governor_prefill_chunk: 0,
+            governor_yield_ms: 0,
             verify_logits: None,
             pinned_hidden,
             pinned_tok_out,
@@ -1244,6 +1248,12 @@ impl ResidentCudaEngine {
             sum += c.bytes();
         }
         sum
+    }
+
+    /// Updates live Elastic Resource Governor hints (prefill chunk cap and inter-chunk yield).
+    pub fn set_governor_hints(&mut self, prefill_chunk: usize, yield_ms: u64) {
+        self.governor_prefill_chunk = prefill_chunk;
+        self.governor_yield_ms = yield_ms;
     }
 
     pub fn kv_cache_bytes(&self) -> usize {
@@ -2356,11 +2366,20 @@ impl ResidentCudaEngine {
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);
         let can_dp4a_inter = cfg.inter_dim.is_multiple_of(64);
 
-        let chunk_size = if total <= 64 { 64 } else { 32 };
+        let default_chunk = if total <= 64 { 64 } else { 32 };
+        let chunk_size = if self.governor_prefill_chunk > 0 && self.governor_prefill_chunk < 32 {
+            self.governor_prefill_chunk.clamp(8, PREFILL_CHUNK)
+        } else {
+            default_chunk
+        };
+        let yield_ms = self.governor_yield_ms;
         let mut offset = 0usize;
         while offset < total {
             if is_cancelled() {
                 return Ok(None);
+            }
+            if offset > 0 && yield_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(yield_ms));
             }
             let m = (total - offset).min(chunk_size);
             let cur_pos = start_pos + offset;

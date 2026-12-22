@@ -31,6 +31,7 @@ fn print_usage() {
            stop | unload Stop a running model and release RAM/VRAM\n\
            rm            Remove a model (or --cache to clear .oktin Q4 cache)\n\
            trim          Reclaim daemon KV/scratch memory without unloading weights\n\
+           mode          Hot-switch governor mode (auto | shared | dedicated)\n\
            calibrate     Probe & cache optimal GPU/CPU split and KV settings\n\
            doctor        Check CPU SIMD, RAM, GPU VRAM, and socket health\n\
            profile       Show hardware profile and memory budgets\n\
@@ -113,6 +114,34 @@ fn cmd_doctor() {
     } else {
         println!("[i] GPU Backend        : CPU build (pass --features cuda on NVIDIA systems)");
     }
+    let unified = oktin_hw::backend::is_unified_memory_host();
+    if unified {
+        let ub = oktin_hw::backend::UnifiedMemoryBudget::compute(
+            true,
+            profile.memory.total_mb,
+            profile.budget.reserved_os_mb,
+        );
+        println!(
+            "[✓] Memory Topology    : Unified Memory ({} MB pool, {} MB usable AI budget)",
+            ub.total_pool_mb, ub.usable_ai_pool_mb
+        );
+    } else {
+        println!("[✓] Memory Topology    : Discrete host RAM + device VRAM");
+    }
+    let vk = oktin_hw::backend::VulkanPreflight::detect();
+    if vk.fp64_free_ready {
+        println!(
+            "[✓] Vulkan Preflight   : {} (API {}, FP64-free ready)",
+            vk.device_name, vk.api_version
+        );
+    } else if vk.available {
+        println!(
+            "[i] Vulkan Preflight   : {} (API {} < 1.3)",
+            vk.device_name, vk.api_version
+        );
+    } else {
+        println!("[i] Vulkan Preflight   : Not detected (install vulkan-tools for probe)");
+    }
     if models.is_empty() {
         println!(
             "[WARN] Installed Models: 0 models found in ~/.local/share/oktin/models/\n       Fix: oktin pull Qwen/Qwen2.5-3B-Instruct"
@@ -143,6 +172,10 @@ fn cmd_up(args: &[String]) {
         .unwrap_or(DeviceMode::Cpu);
     let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
     let use_q4 = quant_mode.eq_ignore_ascii_case("q4");
+    let governor_mode = parse_flag_value(args, "--mode")
+        .as_deref()
+        .and_then(oktin_hw::governor::GovernorMode::parse)
+        .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
     #[cfg(feature = "cuda")]
     let use_q4_cache = !args.iter().any(|a| a == "--no-cache");
     #[cfg(feature = "cuda")]
@@ -164,6 +197,15 @@ fn cmd_up(args: &[String]) {
         parse_flag_value(args, "--gpu-layers").and_then(|s| s.parse::<usize>().ok());
 
     let profile = HardwareProfile::detect();
+    #[cfg(feature = "cuda")]
+    if explicit_kv_quant.is_none() && profile.memory.total_mb > 0 && profile.memory.total_mb <= 8192
+    {
+        kv_quant = oktin_cuda::resident::KvQuantMode::K8V4;
+        println!(
+            "SBC/Low-RAM Guard  : {} MB host RAM <= 8 GB -> auto-selecting --kv-quant k8v4",
+            profile.memory.total_mb
+        );
+    }
     println!("{}", profile.format_report());
     if device_mode != DeviceMode::Cpu {
         let gpu = CudaDeviceInfo::detect();
@@ -211,6 +253,9 @@ fn cmd_up(args: &[String]) {
         tokenizer,
         model_name.clone(),
     ));
+    state.set_governor_mode(governor_mode);
+    state.start_governor_monitor();
+    println!("Elastic Governor   : {governor_mode} (background monitor active)");
 
     if device_mode == DeviceMode::Cpu && use_q4 {
         if let Some(ref loader) = state.model {
@@ -440,6 +485,76 @@ fn cmd_status(args: &[String]) {
     });
     if let Ok(Some(line)) = client.read_line() {
         println!("Models : {line}");
+    }
+
+    let _ = client.send_request(&Request {
+        id: "status-gov".to_string(),
+        method: Method::GovernorStatus,
+        model: None,
+        prompt: None,
+        target_id: None,
+    });
+    if let Ok(Some(line)) = client.read_line() {
+        println!("Gov    : {line}");
+    }
+}
+
+fn cmd_mode(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let mut mode_arg: Option<&str> = None;
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--socket" {
+            skip_next = true;
+            continue;
+        }
+        if !a.starts_with('-') {
+            mode_arg = Some(a.as_str());
+            break;
+        }
+    }
+
+    let mut client = match IpcClient::connect_at(&socket_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Daemon offline at {} ({err})", socket_path.display());
+            process::exit(1);
+        }
+    };
+
+    let req = if let Some(m) = mode_arg {
+        Request {
+            id: "mode-set".to_string(),
+            method: Method::ModeSet,
+            model: None,
+            prompt: Some(m.to_string()),
+            target_id: None,
+        }
+    } else {
+        Request {
+            id: "mode-get".to_string(),
+            method: Method::GovernorStatus,
+            model: None,
+            prompt: None,
+            target_id: None,
+        }
+    };
+
+    if let Err(err) = client.send_request(&req) {
+        eprintln!("Failed to send mode request: {err}");
+        process::exit(1);
+    }
+    if let Ok(Some(line)) = client.read_line() {
+        println!("{line}");
+        if line.contains("\"ok\":false") {
+            process::exit(1);
+        }
     }
 }
 
@@ -1270,6 +1385,7 @@ fn main() {
         "show" => cmd_show(&args[1..]),
         "rm" => cmd_rm(&args[1..]),
         "trim" => cmd_trim(&args[1..]),
+        "mode" => cmd_mode(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
         "pull" => cmd_pull(&args[1..]),
         "status" => cmd_status(&args[1..]),

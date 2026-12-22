@@ -21,8 +21,22 @@ import argparse
 import csv
 import json
 import os
+import subprocess
 import time
 import urllib.request
+
+
+def sample_gpu_power_w():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+            text=True,
+        ).strip()
+        return float(out.splitlines()[0].strip())
+    except Exception:
+        return None
 
 PROMPT = (
     "Explain Rust ownership, borrowing and lifetimes in detail, "
@@ -138,10 +152,11 @@ def main():
                 ["label", "engine", "device", "quant", "run", "tokens", "ttft_ms",
                  "decode_tps", "first_request_ttft_ms", "vram_mib", "rss_mb",
                  "itl_p50_ms", "itl_p95_ms", "itl_p99_ms", "jitter_p99_p50",
-                 "slo_ttft_ok", "slo_itl_ok"]
+                 "slo_ttft_ok", "slo_itl_ok", "power_w", "tok_per_s_per_w", "mj_per_mtok"]
             )
         for run in range(1, args.runs + 1):
             t0, times = measure(args)
+            power_w = sample_gpu_power_w()
             if len(times) < 2:
                 print(f"[{args.label}] run {run}: too few tokens ({len(times)})")
                 continue
@@ -158,15 +173,25 @@ def main():
             slo_total += 1
             if slo_ttft_ok and slo_itl_ok:
                 slo_pass += 1
+            tps_per_w = (tps / power_w) if (power_w and power_w > 0) else None
+            mj_per_mtok = (power_w / tps) if (power_w and tps > 0) else None
+            pwr_str = (
+                f", {power_w:.1f}W ({tps_per_w:.2f} tok/s/W, {mj_per_mtok:.2f} MJ/Mtok)"
+                if power_w is not None and tps_per_w is not None and mj_per_mtok is not None
+                else ""
+            )
             print(
                 f"[{args.label}] run {run}: {len(times)} tok, TTFT {ttft:.1f} ms, "
                 f"decode {tps:.2f} tok/s, ITL p50/p95/p99 {p50:.2f}/{p95:.2f}/{p99:.2f} ms "
-                f"(jitter {jitter:.2f}x, SLO {'PASS' if (slo_ttft_ok and slo_itl_ok) else 'FAIL'})"
+                f"(jitter {jitter:.2f}x, SLO {'PASS' if (slo_ttft_ok and slo_itl_ok) else 'FAIL'}{pwr_str})"
             )
             w.writerow([args.label, args.engine, args.device, args.quant, run, len(times),
                         f"{ttft:.1f}", f"{tps:.2f}", f"{cold_ttft:.1f}", args.vram, args.rss,
                         f"{p50:.2f}", f"{p95:.2f}", f"{p99:.2f}", f"{jitter:.2f}",
-                        int(slo_ttft_ok), int(slo_itl_ok)])
+                        int(slo_ttft_ok), int(slo_itl_ok),
+                        f"{power_w:.1f}" if power_w is not None else "",
+                        f"{tps_per_w:.2f}" if tps_per_w is not None else "",
+                        f"{mj_per_mtok:.2f}" if mj_per_mtok is not None else ""])
     if slo_total > 0:
         pct_ok = (slo_pass / slo_total) * 100.0
         print(
