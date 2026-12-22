@@ -820,10 +820,11 @@ fn cmd_run(args: &[String]) {
             1024
         };
 
-        // Single-line runtime status banner.
+        // Explicit single-line startup receipt (no silent context/device defaults).
         if effective_device == "gpu" || effective_device == "hybrid" {
             eprintln!(
-                "[oktin] {model} · {} ({}) · {} · ctx {ctx_len} · {} MB free VRAM",
+                "[oktin v{}] {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM",
+                env!("CARGO_PKG_VERSION"),
                 gpu_info.name,
                 effective_device.to_uppercase(),
                 chosen_quant.to_uppercase(),
@@ -831,7 +832,8 @@ fn cmd_run(args: &[String]) {
             );
         } else {
             eprintln!(
-                "[oktin] {model} · CPU · {} · ctx {ctx_len}",
+                "[oktin v{}] {model} | CPU | {} | ctx={ctx_len}",
+                env!("CARGO_PKG_VERSION"),
                 chosen_quant.to_uppercase()
             );
         }
@@ -1453,14 +1455,27 @@ fn cmd_tune(args: &[String]) {
     };
     let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(mode, cuda_arg);
     let exec_plan = dev_profile.build_execution_plan(None);
+    let exact_fit = if gpu.available {
+        let vram = VramBudget::from_info_with_rounding(&gpu, 512);
+        oktin_core::quant_ladder::plan_exact_fit_bpw(3_090_000_000, vram.usable_vram_mb, 128)
+    } else {
+        oktin_core::quant_ladder::plan_exact_fit_bpw(
+            3_090_000_000,
+            profile.budget.hot_ram_budget_mb,
+            128,
+        )
+    };
     if as_json {
         let model_esc = oktin_ipc::escape_json(model_arg.unwrap_or("auto"));
         let target = if gpu.available { "gpu" } else { "cpu" };
         println!(
-            "{{\"model\":\"{model_esc}\",\"governor_mode\":\"{}\",\"bulk_tier\":\"{}\",\"bpw\":{:.2},\"kv_quant\":\"{}\",\"kv_compressor\":\"{}\",\"prefill_chunk\":{},\"yield_ms\":{},\"page_size\":{},\"sector_size\":{},\"storage_class\":\"{}\",\"device_target\":\"{target}\"}}",
+            "{{\"model\":\"{model_esc}\",\"governor_mode\":\"{}\",\"bulk_tier\":\"{}\",\"bpw\":{:.2},\"exact_fit_tier\":\"{}\",\"effective_bpw\":{:.2},\"fits_budget\":{},\"kv_quant\":\"{}\",\"kv_compressor\":\"{}\",\"prefill_chunk\":{},\"yield_ms\":{},\"page_size\":{},\"sector_size\":{},\"storage_class\":\"{}\",\"device_target\":\"{target}\"}}",
             plan.mode,
             bulk_tier,
             bulk_tier.bits_per_weight(),
+            exact_fit.bulk_tier,
+            exact_fit.effective_bpw,
+            exact_fit.fits_budget,
             plan.recommended_kv_quant,
             exec_plan.kv_compressor,
             plan.prefill_chunk,

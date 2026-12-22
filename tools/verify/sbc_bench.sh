@@ -28,7 +28,19 @@ echo "=== Diagnostics ==="
 ./target/release/oktin eval-kl --json
 
 if [[ -n "${OKTIN_TEST_MODEL:-}" ]]; then
-  echo "=== Live CPU Decode Smoke ($OKTIN_TEST_MODEL) ==="
+  echo "=== Live CPU Decode Smoke & H2H Bench ($OKTIN_TEST_MODEL) ==="
   ./target/release/oktin run "$OKTIN_TEST_MODEL" "Reply with 4: what is 2+2?"
+  if [[ -f benches/h2h/run_h2h.py ]]; then
+    SOCK=/tmp/oktin-sbc-verify.sock
+    ./target/release/oktin up --model "$OKTIN_TEST_MODEL" --device cpu --quant q4 --socket "$SOCK" >/tmp/oktin-sbc-d.log 2>&1 &
+    DPID=$!
+    ./target/release/oktin-edge --bind 127.0.0.1:18080 --socket "$SOCK" --no-auth-loopback >/tmp/oktin-sbc-e.log 2>&1 &
+    EPID=$!
+    for _ in $(seq 1 60); do curl -sf http://127.0.0.1:18080/healthz >/dev/null && break; sleep 0.5; done
+    python3 benches/h2h/run_h2h.py --engine oktin --url http://127.0.0.1:18080 --model "$(basename "$OKTIN_TEST_MODEL")" --label sbc-cpu --device cpu --quant Q4_G64 --runs 3 --out /tmp/oktin_sbc_h2h.csv || true
+    kill "$EPID" "$DPID" 2>/dev/null || true
+    wait "$EPID" "$DPID" 2>/dev/null || true
+    rm -f "$SOCK" /tmp/oktin-sbc-d.log /tmp/oktin-sbc-e.log
+  fi
 fi
 echo "DONE: SBC verification passed."

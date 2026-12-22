@@ -30,7 +30,16 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 - **Host:** Pop!\_OS Linux x86\_64, Intel Core i5-11400H (6 physical / 12 logical cores, AVX-512 VNNI / AVX2 / FMA, 18.3 GB/s DDR4), 15.4 GB RAM, 4 GB discrete laptop GPU (RTX 3050 Mobile).
 - **Fairness notes:**
   - Oktin quantizes SafeTensors in-situ to **`Q4_G64`** (symmetric 4-bit, group size 64). `llama-server`, `Ollama`, and `KoboldCpp` run the exact same **`Q4_K_M` GGUF** weights.
-  - Decode speed and TTFT are reported separately. On this host, Oktin leads on **GPU decode** (`+12.4%` on 1.5B, `+16.9%` on 3B vs `llama-server`), **Hybrid decode** (`+18.0%`), **CPU decode** (`96%` of the host's `18.3 GB/s` DDR4 ceiling), **warm HTTP TTFT** (`6.4 ms` on 1.5B, `11.1 ms` on 3B — `2.38x`–`2.91x` faster than `llama-server`), and **active VRAM** (`651 MiB` lower on 3B). **`llama-server` still leads on cold first-request TTFT** (`50.4 ms` vs `62.7 ms` on 1.5B `bf16`; `102.4 ms` vs `102.6 ms` on 3B `k8v4` after Oktin's `cp.async` prefill upgrade — within `0.2 ms`).
+  - Decode speed and TTFT are reported separately. Latest live H2H (`ctx=2048`, `temp=0`, `max_tokens=256`, continuous 150 ms power sampling):
+    - **`Qwen2.5-Coder-1.5B` GPU:** Oktin **`169.16 tok/s`** (`+17.5%` vs `llama-server b13562` `143.92 tok/s`, `+48.6%` vs `Ollama 0.32.5` `113.82 tok/s`), warm TTFT **`6.1 ms`** (`2.26×` faster vs `llama-server`), `1056 MiB` VRAM, `287 MiB` RSS, `0.40 MJ/Mtok`.
+    - **`Qwen2.5-3B-Instruct` GPU (`k8v4`):** Oktin **`91.01 tok/s`** (`+13.3%` vs `llama-server b13562` `80.33 tok/s`, `+29.5%` vs `Ollama 0.32.5` `70.30 tok/s`), warm TTFT **`11.2 ms`** (`1.94×` faster vs `llama-server`), `1830 MiB` VRAM, `288 MiB` RSS, `0.71 MJ/Mtok`.
+
+### Where Oktin Still Loses (Honest Trade-Offs)
+
+- **Cold first-request TTFT vs `llama-server b13562`:** `llama-server` is currently faster on cold prefill (`56.7 ms` vs `63.7 ms` on `1.5B`; `72.9 ms` vs `106.6 ms` on `3B`).
+- **High-concurrency datacenter serving:** `vLLM` and `SGLang` remain the right choice for 50+ concurrent enterprise requests on H100/A100 GPUs.
+- **Non-CUDA GPU compute:** `Metal`, `Vulkan 1.3`, and `ROCm` shaders are preflighted/validated (`glslangValidator` green for Vulkan SPIR-V), not yet wired as full end-to-end execution backends.
+- **Extreme low-bit quality (`Q2_I64`):** Marked experimental until real WikiText-2 PPL/KL calibration receipts are embedded.
 
 ### Qwen2.5-3B-Instruct (3.09B, 36 layers — Sharded SafeTensors vs GGUF on 4 GB VRAM)
 

@@ -372,6 +372,61 @@ pub fn dequantize_block(tier: QuantTier, block: &[u8]) -> Option<[f32; LADDER_GR
     Some(out)
 }
 
+/// Exact-fit bits-per-weight (`bpw`) budget plan filling available VRAM/RAM safely.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExactFitPlan {
+    pub bulk_tier: QuantTier,
+    pub protected_tier: QuantTier,
+    pub effective_bpw: f32,
+    pub estimated_weight_mb: u64,
+    pub fits_budget: bool,
+}
+
+/// Computes the highest-quality `.oktin` quant tier that fits inside `mem_budget_mb - kv_budget_mb`.
+/// Assumes ~5% of parameters receive +1 tier protection (embed/lm_head/first+last layers/v,o proj).
+pub fn plan_exact_fit_bpw(
+    total_params: u64,
+    mem_budget_mb: u64,
+    kv_budget_mb: u64,
+) -> ExactFitPlan {
+    let available_mb = mem_budget_mb.saturating_sub(kv_budget_mb);
+    let ordered = [
+        QuantTier::Q8G64,
+        QuantTier::Q6G64,
+        QuantTier::Q5G64,
+        QuantTier::Q4G64,
+        QuantTier::Q3I64,
+        QuantTier::Q2I64,
+    ];
+    for bulk in ordered {
+        let protected = bulk.max(QuantTier::Q6G64).max(bulk.upgrade());
+        let effective_bpw = bulk.bits_per_weight() * 0.90 + protected.bits_per_weight() * 0.10;
+        let bytes = (total_params as f64) * (effective_bpw as f64) / 8.0;
+        let est_mb = (bytes / (1024.0 * 1024.0)).ceil() as u64;
+        if est_mb <= available_mb {
+            return ExactFitPlan {
+                bulk_tier: bulk,
+                protected_tier: protected,
+                effective_bpw,
+                estimated_weight_mb: est_mb,
+                fits_budget: true,
+            };
+        }
+    }
+    let fallback = QuantTier::Q2I64;
+    let protected = QuantTier::Q6G64;
+    let effective_bpw = fallback.bits_per_weight() * 0.90 + protected.bits_per_weight() * 0.10;
+    let est_mb =
+        ((total_params as f64) * (effective_bpw as f64) / 8.0 / (1024.0 * 1024.0)).ceil() as u64;
+    ExactFitPlan {
+        bulk_tier: fallback,
+        protected_tier: protected,
+        effective_bpw,
+        estimated_weight_mb: est_mb,
+        fits_budget: false,
+    }
+}
+
 /// Honest KL-divergence and agreement metrics comparing candidate logits vs reference (`BF16`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KlReport {
@@ -555,5 +610,24 @@ mod tests {
         let zblk = quantize_block(QuantTier::Q4G64, &zeros);
         let zrec = dequantize_block(QuantTier::Q4G64, &zblk).expect("dequant zeros");
         assert!(zrec.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn test_exact_fit_bpw_planner() {
+        // 3.09B model on 4 GB GPU (3177 MB usable, 128 MB KV): fits Q6_G64 with protected Q8_G64.
+        let p3b = plan_exact_fit_bpw(3_090_000_000, 3177, 128);
+        assert!(p3b.fits_budget);
+        assert!(p3b.bulk_tier >= QuantTier::Q4G64);
+        assert!(p3b.effective_bpw >= p3b.bulk_tier.bits_per_weight());
+
+        // 3.09B model on 16 GB GPU: should pick Q8_G64 gold tier.
+        let p16g = plan_exact_fit_bpw(3_090_000_000, 14_000, 512);
+        assert!(p16g.fits_budget);
+        assert_eq!(p16g.bulk_tier, QuantTier::Q8G64);
+
+        // 7.6B model on 1.5 GB budget: honestly reports fits_budget = false.
+        let tight = plan_exact_fit_bpw(7_600_000_000, 1500, 128);
+        assert!(!tight.fits_budget);
+        assert_eq!(tight.bulk_tier, QuantTier::Q2I64);
     }
 }

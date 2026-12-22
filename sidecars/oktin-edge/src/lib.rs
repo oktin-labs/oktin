@@ -964,7 +964,7 @@ fn send_ipc_cancel(sock_path: &Path, req_id: &str) {
 fn spawn_sse_cancel_watcher(stream: &TcpStream, sock_path: &Path, req_id: &str) -> Arc<AtomicBool> {
     let stream_done = Arc::new(AtomicBool::new(false));
     if let Ok(watch_stream) = stream.try_clone() {
-        let _ = watch_stream.set_read_timeout(Some(Duration::from_millis(25)));
+        let _ = watch_stream.set_read_timeout(Some(Duration::from_millis(10)));
         let done_flag = Arc::clone(&stream_done);
         let sock_path = sock_path.to_path_buf();
         let watch_req_id = req_id.to_string();
@@ -979,7 +979,7 @@ fn spawn_sse_cancel_watcher(stream: &TcpStream, sock_path: &Path, req_id: &str) 
                         break;
                     }
                     Ok(_) => {
-                        std::thread::sleep(Duration::from_millis(25));
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(ref e)
                         if e.kind() == io::ErrorKind::WouldBlock
@@ -1016,6 +1016,11 @@ fn format_prometheus_metrics(gw: &CommercialGateway) -> String {
             billed += u.billed_usd;
         }
     }
+    let kv_hit_ratio = if prompt_tok > 0 {
+        (cached_tok as f64) / (prompt_tok as f64)
+    } else {
+        0.0
+    };
     format!(
         "# HELP oktin_requests_total Total completed inference requests.\n\
          # TYPE oktin_requests_total counter\n\
@@ -1026,6 +1031,9 @@ fn format_prometheus_metrics(gw: &CommercialGateway) -> String {
          # HELP oktin_cached_tokens_total Total KV-prefix cached tokens reused.\n\
          # TYPE oktin_cached_tokens_total counter\n\
          oktin_cached_tokens_total {cached_tok}\n\
+         # HELP oktin_kv_cache_hit_ratio Ratio of prompt tokens served from KV prefix cache.\n\
+         # TYPE oktin_kv_cache_hit_ratio gauge\n\
+         oktin_kv_cache_hit_ratio {kv_hit_ratio:.4}\n\
          # HELP oktin_output_tokens_total Total output tokens generated.\n\
          # TYPE oktin_output_tokens_total counter\n\
          oktin_output_tokens_total {output_tok}\n\
