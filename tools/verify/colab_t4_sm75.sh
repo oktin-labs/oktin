@@ -16,6 +16,11 @@ cargo build --release -p oktin-edge
 
 echo "=== Doctor & Quant Ladder Self-Eval ==="
 ./target/release/oktin doctor
-./target/release/oktin tune --mode dedicated
-./target/release/oktin eval-kl
+./target/release/oktin tune --mode dedicated --json
+./target/release/oktin eval-kl --json
+
+if [[ -n "${OKTIN_TEST_MODEL:-}" ]]; then
+  echo "=== Live GPU Decode Smoke ($OKTIN_TEST_MODEL) ==="
+  ./target/release/oktin run "$OKTIN_TEST_MODEL" "Reply with 4: what is 2+2?"
+fi
 echo "DONE: Colab T4 (sm_75) verification passed."

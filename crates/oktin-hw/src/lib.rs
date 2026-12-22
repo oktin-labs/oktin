@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod governor;
+pub mod profile;
 
 use std::fmt;
 use std::fs;

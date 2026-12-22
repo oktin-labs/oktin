@@ -167,6 +167,25 @@ fn cmd_doctor() {
     } else {
         println!("[i] ROCm Preflight     : Not detected (install rocminfo for AMD probe)");
     }
+    let cuda_arg = if gpu.available {
+        Some((gpu.name.clone(), gpu.compute_cap.clone()))
+    } else {
+        None
+    };
+    let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(
+        oktin_hw::governor::GovernorMode::Auto,
+        cuda_arg,
+    );
+    let exec_plan = dev_profile.build_execution_plan(None);
+    println!(
+        "[✓] Storage / Page     : {} (page {} B, sector {} B, I/O {:?}, chunk {} KB, KV {})",
+        dev_profile.storage_class.as_str(),
+        dev_profile.page_size,
+        dev_profile.fs_sector_size,
+        exec_plan.io_strategy,
+        exec_plan.io_chunk_bytes / 1024,
+        exec_plan.kv_compressor
+    );
     if models.is_empty() {
         println!(
             "[WARN] Installed Models: 0 models found in ~/.local/share/oktin/models/\n       Fix: oktin pull Qwen/Qwen2.5-3B-Instruct"
@@ -1398,6 +1417,7 @@ fn cmd_calibrate(args: &[String]) {
 }
 
 fn cmd_tune(args: &[String]) {
+    let as_json = args.iter().any(|a| a == "--json");
     let mode = parse_flag_value(args, "--mode")
         .as_deref()
         .and_then(oktin_hw::governor::GovernorMode::parse)
@@ -1426,6 +1446,31 @@ fn cmd_tune(args: &[String]) {
     } else {
         oktin_core::quant_ladder::QuantTier::Q4G64
     };
+    let cuda_arg = if gpu.available {
+        Some((gpu.name.clone(), gpu.compute_cap.clone()))
+    } else {
+        None
+    };
+    let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(mode, cuda_arg);
+    let exec_plan = dev_profile.build_execution_plan(None);
+    if as_json {
+        let model_esc = oktin_ipc::escape_json(model_arg.unwrap_or("auto"));
+        let target = if gpu.available { "gpu" } else { "cpu" };
+        println!(
+            "{{\"model\":\"{model_esc}\",\"governor_mode\":\"{}\",\"bulk_tier\":\"{}\",\"bpw\":{:.2},\"kv_quant\":\"{}\",\"kv_compressor\":\"{}\",\"prefill_chunk\":{},\"yield_ms\":{},\"page_size\":{},\"sector_size\":{},\"storage_class\":\"{}\",\"device_target\":\"{target}\"}}",
+            plan.mode,
+            bulk_tier,
+            bulk_tier.bits_per_weight(),
+            plan.recommended_kv_quant,
+            exec_plan.kv_compressor,
+            plan.prefill_chunk,
+            plan.yield_ms,
+            dev_profile.page_size,
+            dev_profile.fs_sector_size,
+            dev_profile.storage_class.as_str()
+        );
+        return;
+    }
     println!("=== Oktin Tune Recommendation ===");
     println!("Model              : {}", model_arg.unwrap_or("<auto>"));
     println!("Governor Mode      : {}", plan.mode);
@@ -1458,20 +1503,16 @@ fn cmd_tune(args: &[String]) {
     }
 }
 
-fn cmd_eval_kl() {
+fn cmd_eval_kl(args: &[String]) {
     use oktin_core::quant_ladder::{
         dequantize_block, eval_kl_divergence, quantize_block, QuantTier, LADDER_GROUP_SIZE,
     };
+    let as_json = args.iter().any(|a| a == "--json");
     let mut ref_row = [0.0f32; LADDER_GROUP_SIZE];
     for (i, slot) in ref_row.iter_mut().enumerate() {
         *slot = ((i as f32) / 31.5 - 1.0) * 1.25;
     }
-    println!("=== Oktin Quant Ladder Fidelity Self-Eval (G=64, synthetic F32 ramp) ===");
-    println!(
-        "{:<8} {:>8} {:>8} {:>10} {:>10} {:>10}",
-        "Tier", "Bytes", "bpw", "RMSE", "mean_kld", "ppl_ratio"
-    );
-    for tier in [
+    let tiers = [
         QuantTier::Q8G64,
         QuantTier::Q6G64,
         QuantTier::Q5G64,
@@ -1479,7 +1520,42 @@ fn cmd_eval_kl() {
         QuantTier::Q4I64,
         QuantTier::Q3I64,
         QuantTier::Q2I64,
-    ] {
+    ];
+    if as_json {
+        let mut rows = Vec::with_capacity(tiers.len());
+        for tier in tiers {
+            let blk = quantize_block(tier, &ref_row);
+            let rec = dequantize_block(tier, &blk).unwrap_or([0.0; LADDER_GROUP_SIZE]);
+            let mse = ref_row
+                .iter()
+                .zip(rec.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / LADDER_GROUP_SIZE as f32;
+            let kl = eval_kl_divergence(&[&ref_row], &[&rec]);
+            rows.push(format!(
+                "{{\"tier\":\"{}\",\"bytes\":{},\"bpw\":{:.2},\"rmse\":{:.5},\"mean_kld\":{:.6},\"top1_agree\":{:.4},\"ppl_ratio\":{:.5}}}",
+                tier.as_str(),
+                tier.block_bytes(),
+                tier.bits_per_weight(),
+                mse.sqrt(),
+                kl.mean_kld,
+                kl.top1_agree,
+                kl.ppl_ratio
+            ));
+        }
+        println!(
+            "{{\"mode\":\"synthetic_f32_ramp\",\"group_size\":{LADDER_GROUP_SIZE},\"results\":[{}]}}",
+            rows.join(",")
+        );
+        return;
+    }
+    println!("=== Oktin Quant Ladder Fidelity Self-Eval (G=64, synthetic F32 ramp) ===");
+    println!(
+        "{:<8} {:>8} {:>8} {:>10} {:>10} {:>10}",
+        "Tier", "Bytes", "bpw", "RMSE", "mean_kld", "ppl_ratio"
+    );
+    for tier in tiers {
         let blk = quantize_block(tier, &ref_row);
         let rec = dequantize_block(tier, &blk).unwrap_or([0.0; LADDER_GROUP_SIZE]);
         let mse = ref_row
@@ -1570,7 +1646,7 @@ fn main() {
         "trim" => cmd_trim(&args[1..]),
         "mode" => cmd_mode(&args[1..]),
         "tune" => cmd_tune(&args[1..]),
-        "eval-kl" => cmd_eval_kl(),
+        "eval-kl" => cmd_eval_kl(&args[1..]),
         "launch" => cmd_launch(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
         "pull" => cmd_pull(&args[1..]),

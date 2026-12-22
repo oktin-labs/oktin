@@ -18,7 +18,7 @@
 <text class="sec" x="28" y="100">Time To First Token (lower is better)  <tspan class="note">(ms, lower is better)</tspan></text>
 <text class="lbl" x="28" y="133">HTTP API (oktin-edge)</text>
 <rect class="track" x="218" y="121" width="400" height="16" rx="4"/>
-<rect fill="#34d399" fill-opacity="0.95" x="218" y="121" width="320.0" height="16" rx="4"/>
+<rect fill="#F3EFE9" fill-opacity="0.95" x="218" y="121" width="320.0" height="16" rx="4"/>
 <text class="val" x="634" y="133">6.4 ms  <tspan class="note">256 tok prompt</tspan></text>
 <text class="lbl" x="28" y="163">Direct Socket (UDS)</text>
 <rect class="track" x="218" y="151" width="400" height="16" rx="4"/>
@@ -35,7 +35,7 @@
 <text class="val" x="634" y="275">202.2 ms  <tspan class="note">fast-path UDS, zero GPU probe</tspan></text>
 <text class="lbl" x="28" y="305">HTTP API (oktin-edge)</text>
 <rect class="track" x="218" y="293" width="400" height="16" rx="4"/>
-<rect fill="#34d399" fill-opacity="0.72" x="218" y="293" width="397.1" height="16" rx="4"/>
+<rect fill="#F3EFE9" fill-opacity="0.72" x="218" y="293" width="397.1" height="16" rx="4"/>
 <text class="val" x="634" y="305">333.5 ms  <tspan class="note">53 tok @ 159.2 tok/s</tspan></text>
 <text class="lbl" x="28" y="335">Direct Socket (UDS)</text>
 <rect class="track" x="218" y="323" width="400" height="16" rx="4"/>

@@ -2007,9 +2007,9 @@ int oktin_q4_gemv_dp4a(
     int warps_needed = (out_dim + 1) / 2;
     int warps_per_block = 4;
     int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
-    // Dispatch u128 only when all 32 warp lanes stay busy on every iteration
-    // (32 lanes * 32 weights/uint4 = 1024). Keeps hidden=1536 (1.5B) on uint2.
-    if ((in_dim & 1023) == 0 && in_dim >= 1024) {
+    // Dispatch u128 for multiples of 1024, or large inner dims (>= 4096, e.g. down_proj)
+    // where almost every warp iteration is 100% full.
+    if (((in_dim & 1023) == 0 && in_dim >= 1024) || ((in_dim & 63) == 0 && in_dim >= 4096)) {
         kernel_q4_gemv_dp4a_u128<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             d_weight_q4,
             (const __nv_bfloat16*)d_scales_bf16,

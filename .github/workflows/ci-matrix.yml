@@ -1,6 +1,8 @@
 name: Cross-Platform Matrix
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main, dev]
   workflow_dispatch:
@@ -37,3 +39,10 @@ jobs:
         run: cargo test --workspace
       - name: Build release binaries
         run: cargo build --release -p oktin-daemon -p oktin-edge
+      - name: Validate Vulkan SPIR-V shaders (Linux x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
+          glslangValidator -V --target-env vulkan1.3 backends/vulkan/q4_gemv.comp -o /tmp/q4_gemv.spv
+          glslangValidator -V --target-env vulkan1.3 backends/vulkan/rmsnorm.comp -o /tmp/rmsnorm.spv
+          rm -f /tmp/q4_gemv.spv /tmp/rmsnorm.spv

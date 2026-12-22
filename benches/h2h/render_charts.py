@@ -12,7 +12,7 @@ COLORS = {
     "Ollama 0.32.5": "#f59e0b",
     "KoboldCpp 1.126.2": "#64748b",
     "Direct Socket (UDS)": "#38bdf8",
-    "HTTP API (oktin-edge)": "#34d399",
+    "HTTP API (oktin-edge)": "#F3EFE9",
     "Native CLI (oktin run)": "#94a3b8",
 }
 

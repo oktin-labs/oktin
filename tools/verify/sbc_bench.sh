@@ -24,6 +24,11 @@ cargo build --release -p oktin-daemon -p oktin-edge
 
 echo "=== Diagnostics ==="
 ./target/release/oktin doctor
-./target/release/oktin tune --mode auto
-./target/release/oktin eval-kl
+./target/release/oktin tune --mode auto --json
+./target/release/oktin eval-kl --json
+
+if [[ -n "${OKTIN_TEST_MODEL:-}" ]]; then
+  echo "=== Live CPU Decode Smoke ($OKTIN_TEST_MODEL) ==="
+  ./target/release/oktin run "$OKTIN_TEST_MODEL" "Reply with 4: what is 2+2?"
+fi
 echo "DONE: SBC verification passed."

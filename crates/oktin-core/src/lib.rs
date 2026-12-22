@@ -1,6 +1,12 @@
 pub mod batch;
+pub mod bitnet_158;
 pub mod cpu_engine;
+pub mod flash_stream;
 pub mod grammar;
+pub mod hadamard_quant;
+pub mod kv_sink;
+pub mod kv_turbo;
+pub mod moe_cache;
 pub mod quant;
 pub mod quant_ladder;
 pub mod runtime;
