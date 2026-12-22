@@ -129,6 +129,19 @@ fn cmd_up(args: &[String]) {
     let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
     let use_q4 = quant_mode.eq_ignore_ascii_case("q4");
     #[cfg(feature = "cuda")]
+    let use_q4_cache = !args.iter().any(|a| a == "--no-cache");
+    #[cfg(feature = "cuda")]
+    let draft_model_path = parse_flag_value(args, "--draft-model").map(PathBuf::from);
+    #[cfg(feature = "cuda")]
+    let speculative_k = parse_flag_value(args, "--speculative-k")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(4);
+    #[cfg(feature = "cuda")]
+    let kv_quant = parse_flag_value(args, "--kv-quant")
+        .or_else(|| std::env::var("OKTIN_KV_QUANT").ok())
+        .and_then(|s| oktin_cuda::resident::KvQuantMode::parse(&s))
+        .unwrap_or(oktin_cuda::resident::KvQuantMode::Bf16);
+    #[cfg(feature = "cuda")]
     let gpu_layer_override =
         parse_flag_value(args, "--gpu-layers").and_then(|s| s.parse::<usize>().ok());
 
@@ -175,7 +188,10 @@ fn cmd_up(args: &[String]) {
     }
 
     let state = Arc::new(DaemonState::with_loader(
-        profile, model, tokenizer, model_name,
+        profile,
+        model,
+        tokenizer,
+        model_name.clone(),
     ));
 
     if device_mode == DeviceMode::Cpu && use_q4 {
@@ -206,7 +222,9 @@ fn cmd_up(args: &[String]) {
             let label = if use_q4 { "Q4_G64 (in-situ)" } else { "BF16" };
             let total_layers = loader.metadata().layer_count as usize;
             let max_seq = if use_q4 { 2048 } else { 1024 };
-            let gpu_limit = if device_mode == DeviceMode::Hybrid {
+            let gpu_limit = if device_mode == DeviceMode::Hybrid
+                || (device_mode == DeviceMode::Gpu && gpu_layer_override.is_none())
+            {
                 let gpu_info = CudaDeviceInfo::detect();
                 let meta = loader.metadata();
                 let h = meta.hidden_size as u64;
@@ -227,12 +245,34 @@ fn cmd_up(args: &[String]) {
                 let b_per_w_scaled = if use_q4 { 53125u64 } else { 200000u64 }; // /100_000 bytes/weight
                 let weights_per_layer =
                     (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
-                let kv_per_layer = 2 * (max_seq as u64) * kv_dim * 2; // BF16 KV cache
-                let base_embed_mb = ((vocab * h * b_per_w_scaled / 100_000) / (1024 * 1024)) + 128;
-                let vram = VramBudget::from_info(&gpu_info, 512 + base_embed_mb);
+                let kv_bpe = if kv_quant == oktin_cuda::resident::KvQuantMode::Q8 {
+                    1u64
+                } else {
+                    2u64
+                };
+                let kv_per_layer = 2 * (max_seq as u64) * kv_dim * kv_bpe;
+                let has_untied_lm_head = loader
+                    .tensor_entries()
+                    .iter()
+                    .any(|e| e.name == "lm_head.weight");
+                let embed_mult = if has_untied_lm_head { 2u64 } else { 1u64 };
+                let base_embed_mb =
+                    ((embed_mult * vocab * h * b_per_w_scaled / 100_000) / (1024 * 1024)) + 128;
+                let vram = VramBudget::from_info(&gpu_info, 320 + base_embed_mb);
                 let mb_per_layer = ((weights_per_layer + kv_per_layer) / (1024 * 1024)).max(1);
                 let (auto_gpu, _) = vram.plan_layer_offload(total_layers, mb_per_layer);
-                Some(gpu_layer_override.unwrap_or(auto_gpu.min(total_layers)))
+                if device_mode == DeviceMode::Gpu && auto_gpu >= total_layers {
+                    None
+                } else {
+                    if device_mode == DeviceMode::Gpu {
+                        println!(
+                            "Auto-hybrid: full model exceeds usable VRAM ({} MiB); offloading {auto_gpu}/{total_layers} layers to GPU and {} to CPU.",
+                            vram.usable_vram_mb,
+                            total_layers.saturating_sub(auto_gpu)
+                        );
+                    }
+                    Some(gpu_layer_override.unwrap_or(auto_gpu.min(total_layers)))
+                }
             } else {
                 gpu_layer_override
             };
@@ -241,20 +281,70 @@ fn cmd_up(args: &[String]) {
                 device_mode.as_str().to_uppercase(),
                 gpu_limit.unwrap_or(total_layers)
             );
-            match oktin_daemon::cuda_loader::load_resident_cuda(
+            let cache_tag = if use_q4 && use_q4_cache {
+                Some(model_name.as_str())
+            } else {
+                None
+            };
+            let t_load = std::time::Instant::now();
+            match oktin_daemon::cuda_loader::load_resident_cuda_with_options(
                 loader.as_ref(),
                 max_seq,
                 use_q4,
                 gpu_limit,
+                kv_quant,
+                cache_tag,
             ) {
                 Ok(ce) => {
+                    let load_ms = t_load.elapsed().as_millis();
                     let vram_mb = ce.total_vram_bytes() / (1024 * 1024);
+                    let kv_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
                     println!(
-                        "CUDA engine ready: {vram_mb} MiB VRAM ({} GPU / {} CPU layers, {label})",
+                        "CUDA engine ready in {load_ms} ms: {vram_mb} MiB VRAM (KV: {kv_mb:.1} MiB {:?}, {} GPU / {} CPU layers, {label})",
+                        ce.kv_quant,
                         ce.layers.len(),
                         ce.cpu_layers.len()
                     );
                     state.set_cuda_engine(ce);
+                    if let Some(ref dpath) = draft_model_path {
+                        match load_optional_model_auto(Some(dpath)) {
+                            Ok((Some(dloader), _, dname)) => {
+                                let dtag = if use_q4 && use_q4_cache {
+                                    Some(dname.as_str())
+                                } else {
+                                    None
+                                };
+                                match oktin_daemon::cuda_loader::load_resident_cuda_with_options(
+                                    dloader.as_ref(),
+                                    max_seq,
+                                    use_q4,
+                                    None,
+                                    kv_quant,
+                                    dtag,
+                                ) {
+                                    Ok(de) => {
+                                        let dvram = de.total_vram_bytes() / (1024 * 1024);
+                                        println!(
+                                            "Speculative draft ready: '{dname}' ({dvram} MiB VRAM, K={speculative_k})"
+                                        );
+                                        state.set_draft_cuda_engine(de, speculative_k);
+                                    }
+                                    Err(err) => {
+                                        eprintln!("Warning: draft CUDA load failed ({err}); continuing without speculative decoding.");
+                                    }
+                                }
+                            }
+                            Ok((None, _, _)) => {
+                                eprintln!(
+                                    "Warning: draft model not found at '{}'.",
+                                    dpath.display()
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("Warning: failed to open draft model ({err}).");
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
                     eprintln!(
@@ -875,8 +965,21 @@ fn is_safe_hf_repo(repo: &str) -> bool {
 }
 
 fn cmd_rm(args: &[String]) {
+    if args.iter().any(|a| a == "--cache") {
+        match oktin_loader::q4_cache::clear_q4_cache() {
+            Ok(freed) => {
+                let mb = freed as f64 / (1024.0 * 1024.0);
+                println!("Cleared persistent .oktin Q4_G64 cache ({mb:.1} MiB freed).");
+                return;
+            }
+            Err(err) => {
+                eprintln!("Failed to clear Q4 cache: {err}");
+                process::exit(1);
+            }
+        }
+    }
     let Some(target) = args.first() else {
-        eprintln!("Error: model name is required. Example: oktin rm qwen2.5-coder-1.5b");
+        eprintln!("Error: model name is required. Example: oktin rm qwen2.5-coder-1.5b (or oktin rm --cache)");
         process::exit(1);
     };
     if !is_safe_model_name(target) {

@@ -1,4 +1,6 @@
+pub mod arch;
 pub mod json_min;
+pub mod q4_cache;
 
 use json_min::{parse_json, JsonValue};
 use memmap2::{Advice, Mmap, MmapOptions, UncheckedAdvice};

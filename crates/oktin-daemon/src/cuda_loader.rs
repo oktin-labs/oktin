@@ -3,7 +3,71 @@ use oktin_cuda::resident::{
     CpuLayer, DeviceBuf, DeviceWeight, ResidentConfig, ResidentCudaEngine, ResidentLayerWeights,
 };
 #[cfg(feature = "cuda")]
-use oktin_loader::{AdviceHint, ModelFormatLoader};
+use oktin_loader::{AdviceHint, ModelFormatLoader, TensorDtype};
+
+#[cfg(feature = "cuda")]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let mant = (bits & 0x03FF) as u32;
+    let f_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (mant << 13)
+    } else {
+        sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(f_bits)
+}
+
+#[cfg(feature = "cuda")]
+fn to_bf16_bytes<'a>(
+    name: &str,
+    dtype: TensorDtype,
+    raw: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+    match dtype {
+        TensorDtype::BF16 => Ok(std::borrow::Cow::Borrowed(raw)),
+        TensorDtype::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(format!("tensor '{name}' has odd F16 byte length {}", raw.len()));
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            for chunk in raw.as_chunks::<2>().0 {
+                let f = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let bf = (f.to_bits() >> 16) as u16;
+                out.extend_from_slice(&bf.to_le_bytes());
+            }
+            Ok(std::borrow::Cow::Owned(out))
+        }
+        TensorDtype::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(format!("tensor '{name}' has invalid F32 byte length {}", raw.len()));
+            }
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for chunk in raw.as_chunks::<4>().0 {
+                let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let bf = (f.to_bits() >> 16) as u16;
+                out.extend_from_slice(&bf.to_le_bytes());
+            }
+            Ok(std::borrow::Cow::Owned(out))
+        }
+        other => Err(format!(
+            "unsupported tensor dtype '{other:?}' for '{name}' on CUDA backend (expected BF16, F16, or F32)"
+        )),
+    }
+}
 
 #[cfg(feature = "cuda")]
 pub fn load_resident_cuda(
@@ -12,8 +76,63 @@ pub fn load_resident_cuda(
     use_q4: bool,
     gpu_layer_limit: Option<usize>,
 ) -> Result<ResidentCudaEngine, String> {
+    load_resident_cuda_with_kv_quant(
+        loader,
+        max_seq,
+        use_q4,
+        gpu_layer_limit,
+        oktin_cuda::resident::KvQuantMode::Bf16,
+    )
+}
+
+#[cfg(feature = "cuda")]
+pub fn load_resident_cuda_with_kv_quant(
+    loader: &dyn ModelFormatLoader,
+    max_seq: usize,
+    use_q4: bool,
+    gpu_layer_limit: Option<usize>,
+    kv_quant: oktin_cuda::resident::KvQuantMode,
+) -> Result<ResidentCudaEngine, String> {
+    load_resident_cuda_with_options(loader, max_seq, use_q4, gpu_layer_limit, kv_quant, None)
+}
+
+#[cfg(feature = "cuda")]
+pub fn load_resident_cuda_with_options(
+    loader: &dyn ModelFormatLoader,
+    max_seq: usize,
+    use_q4: bool,
+    gpu_layer_limit: Option<usize>,
+    kv_quant: oktin_cuda::resident::KvQuantMode,
+    cache_tag: Option<&str>,
+) -> Result<ResidentCudaEngine, String> {
+    use oktin_loader::q4_cache::{
+        compute_fingerprint, default_q4_cache_dir, save_q4_cache, Q4CacheEntry, Q4CacheMmap,
+    };
+
     let entries = loader.tensor_entries();
     let meta = loader.metadata();
+    let n_layers = meta.layer_count as usize;
+    let gpu_layers = gpu_layer_limit.unwrap_or(n_layers).min(n_layers);
+    let total_tensor_bytes: u64 = entries.iter().map(|e| e.byte_len as u64).sum();
+    let cache_fp = cache_tag.filter(|_| use_q4).map(|tag| {
+        let keyed = format!("{tag}#gpu{gpu_layers}");
+        compute_fingerprint(&keyed, total_tensor_bytes, entries.len() as u32)
+    });
+    let cache_path = cache_fp.map(|fp| default_q4_cache_dir().join(format!("{fp:016x}.oktin")));
+    let q4_cache = match (cache_fp, cache_path.as_ref()) {
+        (Some(fp), Some(path)) if path.is_file() => Q4CacheMmap::open(path, fp).ok(),
+        _ => None,
+    };
+    struct CachedQ4Tensor {
+        name: String,
+        out_dim: usize,
+        in_dim: usize,
+        q4: Vec<u8>,
+        scales: Vec<u8>,
+    }
+    let new_cache_items: std::cell::RefCell<Vec<CachedQ4Tensor>> =
+        std::cell::RefCell::new(Vec::new());
+    let should_save_cache = cache_fp.is_some() && q4_cache.is_none();
 
     let find = |candidates: &[&str]| -> Result<&oktin_loader::TensorEntry, String> {
         for c in candidates {
@@ -29,21 +148,50 @@ pub fn load_resident_cuda(
         let bytes = loader
             .weights_slice(&e.name)
             .map_err(|err| format!("read {}: {err}", e.name))?;
-        let res = DeviceBuf::upload_bytes(bytes).map_err(|err| format!("upload {}: {err}", e.name));
+        let bf16 = to_bf16_bytes(&e.name, e.dtype, bytes)?;
+        let res = DeviceBuf::upload_bytes(&bf16).map_err(|err| format!("upload {}: {err}", e.name));
         let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
         res
     };
 
     let upload_weight = |name_candidates: &[&str]| -> Result<DeviceWeight, String> {
         let e = find(name_candidates)?;
+        if use_q4 && e.shape.len() == 2 {
+            if let Some(ref cache) = q4_cache {
+                if let Some((od, id, q4, scales)) = cache.get(&e.name) {
+                    if od == e.shape[0] && id == e.shape[1] {
+                        return DeviceWeight::upload_q4_raw(q4, scales)
+                            .map_err(|err| format!("upload cached q4 {}: {err}", e.name));
+                    }
+                }
+            }
+        }
         let bytes = loader
             .weights_slice(&e.name)
             .map_err(|err| format!("read {}: {err}", e.name))?;
+        let bf16 = to_bf16_bytes(&e.name, e.dtype, bytes)?;
         let res = if use_q4 && e.shape.len() == 2 {
-            DeviceWeight::upload_q4_from_bf16(bytes, e.shape[0], e.shape[1])
-                .map_err(|err| format!("upload q4 {}: {err}", e.name))
+            if let Some((packed, scales_bf16)) =
+                DeviceWeight::quantize_bf16_to_q4_g64_packed(&bf16, e.shape[0], e.shape[1])
+            {
+                let uploaded = DeviceWeight::upload_q4_raw(&packed, &scales_bf16)
+                    .map_err(|err| format!("upload q4 {}: {err}", e.name));
+                if should_save_cache && uploaded.is_ok() {
+                    new_cache_items.borrow_mut().push(CachedQ4Tensor {
+                        name: e.name.clone(),
+                        out_dim: e.shape[0],
+                        in_dim: e.shape[1],
+                        q4: packed,
+                        scales: scales_bf16,
+                    });
+                }
+                uploaded
+            } else {
+                DeviceWeight::upload_bf16(&bf16)
+                    .map_err(|err| format!("upload bf16 {}: {err}", e.name))
+            }
         } else {
-            DeviceWeight::upload_bf16(bytes).map_err(|err| format!("upload bf16 {}: {err}", e.name))
+            DeviceWeight::upload_bf16(&bf16).map_err(|err| format!("upload bf16 {}: {err}", e.name))
         };
         // Immediately advise OS to drop mmap backing pages so host VmRSS stays low (~500 MB)
         let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
@@ -51,11 +199,12 @@ pub fn load_resident_cuda(
     };
 
     let upload_opt_buf = |name: &str| -> Result<Option<DeviceBuf>, String> {
-        if entries.iter().any(|e| e.name == name) {
+        if let Some(e) = entries.iter().find(|e| e.name == name) {
             let bytes = loader
                 .weights_slice(name)
                 .map_err(|err| format!("read {name}: {err}"))?;
-            let res = DeviceBuf::upload_bytes(bytes).map_err(|err| format!("upload {name}: {err}"));
+            let bf16 = to_bf16_bytes(name, e.dtype, bytes)?;
+            let res = DeviceBuf::upload_bytes(&bf16).map_err(|err| format!("upload {name}: {err}"));
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(Some(res?))
         } else {
@@ -65,8 +214,6 @@ pub fn load_resident_cuda(
 
     let hidden = meta.hidden_size as usize;
     let vocab = meta.vocab_size as usize;
-    let n_layers = meta.layer_count as usize;
-    let gpu_layers = gpu_layer_limit.unwrap_or(n_layers).min(n_layers);
     let rms_eps = if meta.rms_norm_eps > 0.0 {
         meta.rms_norm_eps
     } else {
@@ -142,8 +289,34 @@ pub fn load_resident_cuda(
         max_seq,
     };
 
-    let mut engine = ResidentCudaEngine::new(cfg, embed_w, final_norm_w, lm_head_w, layers)
-        .map_err(|e| format!("ResidentCudaEngine init failed: {e}"))?;
+    if should_save_cache {
+        let items = new_cache_items.into_inner();
+        if !items.is_empty() {
+            if let (Some(fp), Some(path)) = (cache_fp, cache_path.as_ref()) {
+                let refs: Vec<Q4CacheEntry<'_>> = items
+                    .iter()
+                    .map(|t| Q4CacheEntry {
+                        name: t.name.as_str(),
+                        out_dim: t.out_dim,
+                        in_dim: t.in_dim,
+                        q4_data: t.q4.as_slice(),
+                        scales_bf16: t.scales.as_slice(),
+                    })
+                    .collect();
+                let _ = save_q4_cache(path, fp, &refs);
+            }
+        }
+    }
+
+    let mut engine = ResidentCudaEngine::new_with_kv_quant(
+        cfg,
+        embed_w,
+        final_norm_w,
+        lm_head_w,
+        layers,
+        kv_quant,
+    )
+    .map_err(|e| format!("ResidentCudaEngine init failed: {e}"))?;
     if !cpu_layers.is_empty() {
         engine.set_cpu_layers(cpu_layers);
     }

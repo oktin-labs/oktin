@@ -1,0 +1,24 @@
+name: Fuzz Smoke Check
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # Mondays at 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run fuzz_loader (60s smoke)
+        working-directory: fuzz
+        run: cargo +nightly fuzz run fuzz_loader -- -max_total_time=60
+      - name: Run fuzz_tokenizer (60s smoke)
+        working-directory: fuzz
+        run: cargo +nightly fuzz run fuzz_tokenizer -- -max_total_time=60

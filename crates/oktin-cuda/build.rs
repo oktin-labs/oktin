@@ -9,12 +9,71 @@ fn find_nvcc() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("nvcc");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
     for candidate in [
         "/usr/local/cuda-13.2/bin/nvcc",
         "/usr/local/cuda/bin/nvcc",
         "/usr/bin/nvcc",
     ] {
         let p = Path::new(candidate);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn detect_gpu_arch() -> Option<String> {
+    let output = Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut parts = first.split('.');
+    let major = parts.next()?.trim();
+    let minor = parts.next()?.trim();
+    if major.chars().all(|c| c.is_ascii_digit()) && minor.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("sm_{major}{minor}"))
+    } else {
+        None
+    }
+}
+
+fn arch_to_gencode(arch: &str) -> String {
+    let trimmed = arch.trim();
+    let code = trimmed
+        .strip_prefix("sm_")
+        .or_else(|| trimmed.strip_prefix("compute_"))
+        .unwrap_or(trimmed);
+    format!("-gencode=arch=compute_{code},code=sm_{code}")
+}
+
+fn find_cuda_lib_dir(nvcc: &Path) -> Option<PathBuf> {
+    if let Ok(cuda_home) = env::var("CUDA_HOME") {
+        let p = Path::new(&cuda_home).join("lib64");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Some(root) = nvcc.parent().and_then(Path::parent) {
+        let p = root.join("lib64");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for lib_dir in ["/usr/local/cuda-13.2/lib64", "/usr/local/cuda/lib64"] {
+        let p = Path::new(lib_dir);
         if p.exists() {
             return Some(p.to_path_buf());
         }
@@ -32,18 +91,37 @@ fn main() {
     }
 
     let nvcc = find_nvcc().expect(
-        "CUDA feature enabled but nvcc was not found. Set CUDA_HOME or install CUDA toolkit.",
+        "CUDA feature enabled but nvcc was not found. Set CUDA_HOME, add nvcc to PATH, or install CUDA toolkit.",
     );
-    let arch = env::var("OKTIN_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
+
+    let arch_env = env::var("OKTIN_CUDA_ARCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(detect_gpu_arch)
+        .unwrap_or_else(|| "sm_86".to_string());
+
+    let arch_list: Vec<String> = arch_env
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let obj_path = out_dir.join("oktin_kernels.o");
     let lib_path = out_dir.join("liboktin_kernels.a");
 
-    let status = Command::new(&nvcc)
+    let mut cmd = Command::new(&nvcc);
+    cmd.args(["-O3", "--use_fast_math"]);
+    if arch_list.len() == 1 {
+        cmd.arg(format!("-arch={}", arch_list[0]));
+    } else {
+        for arch in &arch_list {
+            cmd.arg(arch_to_gencode(arch));
+        }
+    }
+    let status = cmd
         .args([
-            "-O3",
-            "--use_fast_math",
-            &format!("-arch={arch}"),
             "-Xcompiler",
             "-fPIC",
             "-c",
@@ -72,11 +150,8 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=oktin_kernels");
 
-    for lib_dir in ["/usr/local/cuda-13.2/lib64", "/usr/local/cuda/lib64"] {
-        if Path::new(lib_dir).exists() {
-            println!("cargo:rustc-link-search=native={lib_dir}");
-            break;
-        }
+    if let Some(lib_dir) = find_cuda_lib_dir(&nvcc) {
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
     }
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=stdc++");

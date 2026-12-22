@@ -1,15 +1,25 @@
 # Oktin
 
-Clean-slate local LLM inference runtime written from scratch in Rust and CUDA.
+LLM inference in Rust with minimal setup and minimal memory footprint.
 
-Oktin loads standard Hugging Face `SafeTensors` (single-file and sharded) and native `.oktin` weights directly via zero-copy `mmap`, quantizes in-situ to `Q4_G64` on load, and releases GPU/host memory cleanly when stopped. No `llama.cpp`, Ollama, Python runtime wrapper, or mock fallbacks.
+Oktin loads standard Hugging Face `SafeTensors` (single-file and sharded) and native `.oktin` weights directly via zero-copy `mmap`, quantizes in-situ to `Q4_G64` on load, and runs across CPU (AVX-512 VNNI / AVX2+FMA) and GPU or hybrid CPU+GPU execution modes — with no `llama.cpp`, Ollama, or Python runtime wrapper.
 
 <p>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.100%2B-black?style=flat-square" alt="Rust" height="20" /></a>
-  <a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/CUDA-sm__86%2B-black?style=flat-square" alt="CUDA" height="20" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-black?style=flat-square" alt="Rust" height="20" /></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-black?style=flat-square" alt="License" height="20" /></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-black?style=flat-square" alt="Audit" height="20" /></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-black?style=flat-square" alt="Security Audit" height="20" /></a>
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Format-SafeTensors%20%7C%20.oktin-black?style=flat-square" alt="Format" height="20" /></a>
 </p>
+
+---
+
+## Key Properties
+
+- **Direct SafeTensors & `.oktin` loading:** Zero-copy `mmap` with `MADV_DONTNEED` page reclamation so host RAM stays low even on multi-shard checkpoints.
+- **Native `Q4_G64` quantization:** Quantizes weights on load with optional persistent on-disk `.oktin` cache (`2.78x` faster engine load, `3.17x` faster startup on subsequent runs).
+- **Hardware-aware execution:** Automatic CPU, GPU, and hybrid CPU+GPU layer offloading with explicit VRAM/RAM budgets, untied `lm_head` accounting, and optional `Q8` KV cache (`-48.5%` KV VRAM).
+- **Minimal, local-first security:** Daemon communicates exclusively over a `0600` Unix Domain Socket (no open TCP ports by default). OpenAI-compatible HTTP/SSE access is isolated in the optional `oktin-edge` gateway.
+- **Honest, reproducible benchmarks:** Every number below is measured on real hardware with [`benches/h2h/run_h2h.py`](benches/h2h/run_h2h.py) — no synthetic scores or cherry-picked prompts.
 
 ---
 
@@ -17,10 +27,10 @@ Oktin loads standard Hugging Face `SafeTensors` (single-file and sharded) and na
 
 All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=2048`**, **`temperature=0`**, **`max_tokens=256`**, **1 warm-up + 3 measured runs** using [`benches/h2h/run_h2h.py`](benches/h2h/run_h2h.py).
 
-- **Host:** Pop!\_OS Linux x86\_64, Intel Core i5-11400H (6 physical / 12 logical cores, AVX-512 VNNI/AVX2/FMA, 18.3 GB/s DDR4), 15.4 GB RAM, NVIDIA GeForce RTX 3050 Mobile (4096 MiB GDDR6, `sm_86`, CUDA 13.2.86).
+- **Host:** Pop!\_OS Linux x86\_64, Intel Core i5-11400H (6 physical / 12 logical cores, AVX-512 VNNI / AVX2 / FMA, 18.3 GB/s DDR4), 15.4 GB RAM, 4 GB discrete laptop GPU (RTX 3050 Mobile).
 - **Fairness notes:**
-  - Oktin quantizes SafeTensors in-situ to **`Q4_G64`** (symmetric 4-bit, group size 64, BF16 scales on GPU with INT8 `DP4A` activation quantization / F32 scales on CPU with AVX-512 VNNI). `llama-server`, `Ollama`, and `KoboldCpp` all run the exact same **`Q4_K_M` GGUF** blob.
-  - Decode speed and TTFT are reported separately. Oktin leads on **GPU decode** (`+12.4%` on 1.5B, `+16.9%` on 3B vs `llama-server`), **Hybrid decode** (`+18.0%`), **CPU decode** (hitting `96%` of the host's `18.3 GB/s` DDR4 ceiling), **warm HTTP TTFT** (`6.4 ms` on 1.5B, `11.1 ms` on 3B — `2.38x`–`2.91x` faster than `llama-server`), and **active VRAM** (`651 MiB` lower on 3B). **`llama-server` still leads on cold first-request TTFT** (`50.4 ms` vs `140.5 ms` on 1.5B; `102.4 ms` vs `267.1 ms` on 3B) via cuBLAS/MMQ tensor-core prefill.
+  - Oktin quantizes SafeTensors in-situ to **`Q4_G64`** (symmetric 4-bit, group size 64). `llama-server`, `Ollama`, and `KoboldCpp` run the exact same **`Q4_K_M` GGUF** weights.
+  - Decode speed and TTFT are reported separately. On this host, Oktin leads on **GPU decode** (`+12.4%` on 1.5B, `+16.9%` on 3B vs `llama-server`), **Hybrid decode** (`+18.0%`), **CPU decode** (`96%` of the host's `18.3 GB/s` DDR4 ceiling), **warm HTTP TTFT** (`6.4 ms` on 1.5B, `11.1 ms` on 3B — `2.38x`–`2.91x` faster than `llama-server`), and **active VRAM** (`651 MiB` lower on 3B). **`llama-server` still leads on cold first-request TTFT** (`50.4 ms` vs `80.4 ms` on 1.5B; `102.4 ms` vs `149.9 ms` on 3B after Oktin's `v0.2` prefill upgrade).
 
 ### Qwen2.5-3B-Instruct (3.09B, 36 layers — Sharded SafeTensors vs GGUF on 4 GB VRAM)
 
@@ -35,7 +45,7 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 <p><img src="assets/transport-comparison.svg" width="100%" alt="Oktin Transport Comparison" /></p>
 
 <details>
-<summary>Raw benchmark tables (3B, 1.5B, Socket vs HTTP, and BF16 vs Q4_G64)</summary>
+<summary>Raw benchmark tables (3B, 1.5B, BF16 vs Q4_G64, and v0.1.1/v0.2 upgrades)</summary>
 
 #### Qwen2.5-3B-Instruct — GPU Full Offload (`36/0` layers)
 | Engine | Format / Quant | Cold TTFT | Warm TTFT (Median) | Decode (Median) | Run Range | Active VRAM |
@@ -49,6 +59,7 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 | Profile | Oktin `v0.1.0` (`Q4_G64`) | `llama-server b13562` (`Q4_K_M`) | `Ollama 0.32.5` (`Q4_K_M`) | `KoboldCpp 1.126.2` (`Q4_K_M`) |
 | :--- | :---: | :---: | :---: | :---: |
 | **GPU (`28/0`) Decode** | **`162.07 tok/s`** (`1046 MiB`) | `144.21 tok/s` (`1156 MiB`) | `112.62 tok/s` | `49.08 tok/s` (`1910 MiB`) |
+| **GPU (`28/0`) Cold TTFT** | `140.5 ms` | **`50.4 ms`** | — | — |
 | **GPU (`28/0`) Warm HTTP TTFT** | **`6.4 ms`** *(8.0 ms CLI)* | `15.2 ms` | `174.6 ms` | `523.9 ms` |
 | **Hybrid (`18/10`) Decode** | **`50.86 tok/s`** (`746 MiB`) | `43.09 tok/s` (`840 MiB`) | `39.62 tok/s` | `38.12 tok/s` (`1580 MiB`) |
 | **CPU (`6 cores`) Decode** | **`20.01 tok/s`** (`892 MB RSS`) | `19.06 tok/s` | `18.12 tok/s` | `17.05 tok/s` |
@@ -60,6 +71,16 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 | `Qwen2.5-Coder-1.5B-Instruct` | `53.88 tok/s` / `3000 MiB` | **`162.07 tok/s`** / **`838 MiB`** | `3.01x` |
 | `Qwen2.5-3B-Instruct` (sharded) | *(exceeds 4 GB VRAM)* | **`90.20 tok/s`** / **`1635 MiB`** | fits 4 GB |
 
+#### Measured Upgrades (`v0.1.1` / `v0.2` on same host, `Q4_G64`)
+| Upgrade | Metric | Before (`v0.1.0`) | After | Gain |
+| :--- | :--- | :---: | :---: | :---: |
+| **INT4×INT8 Batched Prefill** (`M_TILE=8`) | 3B Cold TTFT | `267.1 ms` | **`149.9 ms`** | **1.78× faster (-43.9%)** |
+| **INT4×INT8 Batched Prefill** (`M_TILE=8`) | 1.5B Cold TTFT | `140.5 ms` | **`80.4 ms`** | **1.75× faster (-42.8%)** |
+| **Q8 KV Cache** (`--kv-quant q8`, `ctx=2048`) | 3B KV VRAM / Total | `72.0 MiB` / `1864 MiB` | **`37.1 MiB`** / **`1826 MiB`** | **-48.5% KV VRAM**, `90.49 tok/s` |
+| **Persistent `.oktin` Q4 Cache** (`mmap`) | 3B Engine Load / Socket | `5536 ms` / `7475 ms` | **`1992 ms`** / **`2357 ms`** | **2.78× load / 3.17× startup** (`1563 MiB` file) |
+| **Speculative Decode** (`--draft-model 0.5B`, `K=4`, opt-in) | 3B Code / Prose / VRAM | `91.09` / `91.61 tok/s` / `1864 MiB` | `66.80` / `53.52 tok/s` / `2288 MiB` | Exact parity (`35%`/`22%` accept); slower than graph default |
+| **Auto-Hybrid 7B** (`Qwen2.5-7B-Instruct`, 4 shards, `--kv-quant q8`) | `20/8` Auto / `22/6` Manual | — | **`13.43 tok/s`** (`3346 MiB`, `1.2 GB` RSS) / **`15.74 tok/s`** (`3616 MiB`) | Fits 14.2 GiB BF16 7B on 4 GB GPU; `.oktin` HIT load `39.3s → 14.6s` (**2.69×**) |
+
 </details>
 
 ---
@@ -67,62 +88,75 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 ## Quick Start
 
 ```bash
-# Build release binaries (NVIDIA CUDA sm_86+)
-cargo build --release -p oktin-daemon --features cuda
+# Build from source (CPU)
+cargo build --release -p oktin-daemon
 cargo build --release -p oktin-edge
+
+# Optional: enable hardware GPU acceleration on supported NVIDIA systems
+# cargo build --release -p oktin-daemon --features cuda
+
 install -m 755 target/release/oktin ~/.local/bin/oktin
 install -m 755 target/release/oktin-edge ~/.local/bin/oktin-edge
 
-# Check hardware, SIMD, GPU VRAM, and socket health
+# Inspect detected CPU SIMD, RAM, GPU VRAM, and socket health
 oktin doctor
 
 # Pull a SafeTensors model from Hugging Face (single-file or sharded)
 oktin pull Qwen/Qwen2.5-3B-Instruct
 
-# Run one-shot or interactive chat (auto-switches loaded model; defaults to Q4_G64)
+# Run a one-shot prompt (auto-selects best device, defaults to Q4_G64)
 oktin run qwen2.5-3b-instruct "Explain Rust ownership in two concise sentences."
 
-# Launch interactive terminal UI (non-blocking async model switching, 20-turn KV reuse,
-# /model, /load, /set, /show, /save, /clear, /compact, /stats, /ps)
+# Launch the interactive terminal UI
 oktin
 
-# Inspect installed / running models and release memory cleanly
+# Inspect / manage installed and running models
 oktin list
 oktin ps
 oktin stop
+oktin rm --cache   # clear persistent .oktin Q4_G64 cache
 ```
 
-### Local & Multi-Tenant OpenAI-Compatible Gateway (`oktin-edge`)
+### OpenAI-Compatible HTTP Gateway (`oktin-edge`)
 
 ```bash
 # Terminal 1: start daemon on local Unix socket (0600, no TCP ports)
-oktin serve --model qwen2.5-3b-instruct --device gpu --quant q4
+oktin serve --model qwen2.5-3b-instruct --device auto --quant q4
 
-# Terminal 2 (local loopback only, e.g. OpenCode / local tools):
+# Terminal 2 (local loopback only):
 oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 
-# Or with explicit Bearer API key authentication, rate limiting, and token metering:
+# Or with Bearer API key auth, rate limiting, and token metering:
 oktin-edge --bind 127.0.0.1:8080 --key "sk-live-secret:acme-corp:30:1.50"
 ```
 
 ---
 
-## Workspace Structure
+## Architecture
 
 | Crate / Component | Purpose |
 | :--- | :--- |
-| `crates/oktin-hw` | Hardware auto-profiler (physical cores, SIMD, RAM/Swap/VRAM budgets, Linux PSI) |
-| `crates/oktin-loader` | Zero-copy `mmap` loader for single/sharded SafeTensors and `.oktin` with `MADV_DONTNEED` |
-| `crates/oktin-core` | AVX-512 VNNI (`_mm512_dpbusd_epi32`) / AVX2+FMA `Q4_G64` CPU engine, 4-row unrolling, fused QKV & SwiGLU, ternary `I2_S`, `BatchScheduler` (RAII), BPE tokenizer, sampling |
-| `crates/oktin-cuda` | Resident CUDA backend (`sm_86`) with pre-warmed CUDA Graphs, async pipelined decode, `DP4A` Q4×Q8 GEMV, fused `RMSNorm+Q8`, fused `GQA+Q8`, fused `QKV` & `SwiGLU`, batched `M>1` prefill, Hybrid CUDA Graphs |
-| `crates/oktin-kv`, `crates/oktin-ctx`, `crates/oktin-ipc` | KV prefix reuse, context budgeting/compaction, `0600` UDS NDJSON IPC |
-| `crates/oktin-tui`, `crates/oktin-daemon`, `sidecars/oktin-edge` | Non-blocking `ratatui` TUI (async model switching, 20-turn KV reuse, self-healing UDS reconnect), CLI/daemon binary, OpenAI-compatible HTTP/SSE gateway (explicit Bearer `--key` or `--no-auth-loopback`, `16 MiB` body cap, early-disconnect cancel) |
+| `crates/oktin-hw` | Hardware auto-profiler (physical cores, SIMD, RAM/Swap/VRAM budgets, backend discovery, streaming planner) |
+| `crates/oktin-loader` | Zero-copy `mmap` loader for SafeTensors and `.oktin`, architecture detection, persistent `.oktin` `Q4_G64` cache |
+| `crates/oktin-core` | AVX-512 VNNI / AVX2+FMA CPU inference engine, `Q4_G64` / `Q4_G32` / `Q8_0` / `I2_S` quantization, speculative verifier, BPE tokenizer, batch scheduler |
+| `crates/oktin-cuda` | Optional NVIDIA GPU backend with graph replay, fused norms/attention, INT4×INT8 prefill/decode, `Q8` KV cache, and hybrid layer offload |
+| `crates/oktin-kv`, `crates/oktin-ctx`, `crates/oktin-ipc` | KV prefix reuse, context compaction, `0600` Unix Domain Socket NDJSON IPC |
+| `crates/oktin-tui`, `crates/oktin-daemon`, `sidecars/oktin-edge` | Interactive `ratatui` TUI, daemon/CLI binary, OpenAI-compatible HTTP/SSE gateway |
+
+---
+
+## Roadmap & Platform Support
+
+- **Current (verified):** Linux x86\_64 (AVX-512 VNNI / AVX2+FMA) and optional NVIDIA GPU acceleration (auto-detected architecture).
+- **Planned / seeking contributors:**
+  - **Apple Silicon (Metal)** — native unified-memory backend
+  - **AMD / Intel (ROCm / Vulkan)** — cross-vendor GPU acceleration
+  - **Windows** — MSVC build and named-pipe IPC parity
+  - **Additional architectures** — Qwen3 (QK-norm / MoE), Gemma 3, Phi-4-mini, Mistral
 
 ---
 
 ## Contributing & Security
-
-Oktin `v0.1.0` is verified on Linux x86\_64 + NVIDIA CUDA (`cargo fmt`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo audit --deny warnings`, `cargo deny check`). Contributions for **macOS/Apple Silicon (Metal)**, **Windows**, **AMD ROCm/Vulkan**, and **speculative decoding** are welcome.
 
 - Contributing guidelines: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Security policy: [`SECURITY.md`](SECURITY.md)

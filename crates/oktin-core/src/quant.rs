@@ -260,4 +260,167 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_q4_g32_and_q8_0_roundtrip_accuracy() {
+        let out_dim = 2;
+        let in_dim = 128;
+        let weights: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| (((i * 29 + 7) % 100) as f32 - 50.0) * 0.02)
+            .collect();
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.05).cos()).collect();
+
+        let q4_32 = Q4G32Matrix::from_f32(&weights, out_dim, in_dim).expect("q4_g32");
+        let q8 = Q8Matrix::from_f32(&weights, out_dim, in_dim).expect("q8_0");
+        assert!(q4_32.memory_bytes() < q8.memory_bytes());
+
+        let y4 = q4_32.matvec(&x);
+        let y8 = q8.matvec(&x);
+        for r in 0..out_dim {
+            let expected: f32 = weights[r * in_dim..(r + 1) * in_dim]
+                .iter()
+                .zip(x.iter())
+                .map(|(w, v)| w * v)
+                .sum();
+            assert!((y4[r] - expected).abs() < 0.25);
+            assert!((y8[r] - expected).abs() < 0.05);
+        }
+    }
+}
+
+/// Optional symmetric group-32 4-bit quantization (`Q4_G32`) for higher accuracy on small models.
+#[derive(Debug, Clone)]
+pub struct Q4G32Matrix {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub data: Vec<u8>,
+    pub scales: Vec<f32>,
+}
+
+impl Q4G32Matrix {
+    pub const GROUP: usize = 32;
+
+    pub fn from_f32(weights: &[f32], out_dim: usize, in_dim: usize) -> Option<Self> {
+        if !in_dim.is_multiple_of(Self::GROUP) || weights.len() != out_dim * in_dim {
+            return None;
+        }
+        let groups = in_dim / Self::GROUP;
+        let mut data = Vec::with_capacity(out_dim * (in_dim / 2));
+        let mut scales = Vec::with_capacity(out_dim * groups);
+        for r in 0..out_dim {
+            let row = &weights[r * in_dim..(r + 1) * in_dim];
+            for g in 0..groups {
+                let grp = &row[g * Self::GROUP..(g + 1) * Self::GROUP];
+                let max_abs = grp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let scale = max_abs / 7.0;
+                let inv = if max_abs > 0.0 { 7.0 / max_abs } else { 0.0 };
+                scales.push(scale);
+                for pair in grp.as_chunks::<2>().0 {
+                    let q0 = ((pair[0] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                    let q1 = ((pair[1] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                    data.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                }
+            }
+        }
+        Some(Self {
+            out_dim,
+            in_dim,
+            data,
+            scales,
+        })
+    }
+
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        let groups = self.in_dim / Self::GROUP;
+        let row_bytes = self.in_dim / 2;
+        (0..self.out_dim)
+            .map(|r| {
+                let wb = &self.data[r * row_bytes..(r + 1) * row_bytes];
+                let sc = &self.scales[r * groups..(r + 1) * groups];
+                let mut total = 0.0f32;
+                for (g, &s) in sc.iter().enumerate() {
+                    let gb = &wb[g * 16..(g + 1) * 16];
+                    let gx = &x[g * Self::GROUP..(g + 1) * Self::GROUP];
+                    let mut acc = 0.0f32;
+                    for (i, &byte) in gb.iter().enumerate() {
+                        let w0 = ((byte & 0x0F) as i32 - 8) as f32;
+                        let w1 = (((byte >> 4) & 0x0F) as i32 - 8) as f32;
+                        acc += w0 * gx[i * 2] + w1 * gx[i * 2 + 1];
+                    }
+                    total += acc * s;
+                }
+                total
+            })
+            .collect()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.data.len() + self.scales.len() * 4
+    }
+}
+
+/// Optional symmetric group-32 8-bit quantization (`Q8_0`) for near-lossless CPU/mixed-precision use.
+#[derive(Debug, Clone)]
+pub struct Q8Matrix {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub data: Vec<i8>,
+    pub scales: Vec<f32>,
+}
+
+impl Q8Matrix {
+    pub const GROUP: usize = 32;
+
+    pub fn from_f32(weights: &[f32], out_dim: usize, in_dim: usize) -> Option<Self> {
+        if !in_dim.is_multiple_of(Self::GROUP) || weights.len() != out_dim * in_dim {
+            return None;
+        }
+        let groups = in_dim / Self::GROUP;
+        let mut data = Vec::with_capacity(out_dim * in_dim);
+        let mut scales = Vec::with_capacity(out_dim * groups);
+        for r in 0..out_dim {
+            let row = &weights[r * in_dim..(r + 1) * in_dim];
+            for g in 0..groups {
+                let grp = &row[g * Self::GROUP..(g + 1) * Self::GROUP];
+                let max_abs = grp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let scale = max_abs / 127.0;
+                let inv = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+                scales.push(scale);
+                for &v in grp {
+                    data.push((v * inv).round().clamp(-127.0, 127.0) as i8);
+                }
+            }
+        }
+        Some(Self {
+            out_dim,
+            in_dim,
+            data,
+            scales,
+        })
+    }
+
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        let groups = self.in_dim / Self::GROUP;
+        (0..self.out_dim)
+            .map(|r| {
+                let wr = &self.data[r * self.in_dim..(r + 1) * self.in_dim];
+                let sc = &self.scales[r * groups..(r + 1) * groups];
+                let mut total = 0.0f32;
+                for (g, &s) in sc.iter().enumerate() {
+                    let gw = &wr[g * Self::GROUP..(g + 1) * Self::GROUP];
+                    let gx = &x[g * Self::GROUP..(g + 1) * Self::GROUP];
+                    let mut acc = 0.0f32;
+                    for (&w, &xv) in gw.iter().zip(gx.iter()) {
+                        acc += (w as f32) * xv;
+                    }
+                    total += acc * s;
+                }
+                total
+            })
+            .collect()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.data.len() + self.scales.len() * 4
+    }
 }

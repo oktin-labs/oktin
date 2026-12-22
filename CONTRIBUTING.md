@@ -1,10 +1,10 @@
 # Contributing to Oktin
 
-Thank you for helping make local AI inference faster, lighter, and more transparent.
+Thank you for helping make local LLM inference faster, lighter, and more portable.
 
 ## Clean-Room Policy
 
-Oktin is built from scratch in Rust and CUDA without wrapping `llama.cpp`, Ollama, or vLLM.
+Oktin is built from scratch in Rust without wrapping `llama.cpp`, Ollama, or vLLM.
 - Do not copy source code verbatim from GPL/AGPL or external runtimes.
 - Keep all UI, CLI, error messages, and documentation in clear, plain English.
 - Every performance claim must be reproducible and backed by real measurements on real hardware.
@@ -21,16 +21,12 @@ cargo audit --deny warnings
 cargo deny check
 ```
 
-If you have an NVIDIA GPU with CUDA installed, also run:
+If you are working on an optional GPU backend enabled on your system, also run its feature-gated clippy and parity tests before submitting a PR.
 
-```bash
-cargo clippy -p oktin-daemon --features cuda --all-targets -- -D warnings
-cargo test -p oktin-cuda --features cuda
-```
-
-## Areas Looking for Contributors (Hardware & Platform Expansion)
+## Areas Looking for Contributors
 
 - **macOS / Apple Silicon (Metal & Unified Memory)** — native Metal backend and unified-memory KV cache.
-- **Windows (DX12 / CUDA / MSVC)** — native packaging and named-pipe IPC transport.
-- **AMD ROCm / Vulkan** — cross-vendor GPU acceleration.
-- **Speculative Decoding & Multi-Token Prediction** — drafting heads on top of `oktin-core` and `oktin-cuda`.
+- **Windows (MSVC)** — native packaging and named-pipe IPC transport.
+- **AMD / Intel (ROCm / Vulkan)** — cross-vendor GPU acceleration.
+- **Model Architectures** — Qwen3 (QK-norm / MoE), Gemma 3, Phi-4-mini, and Mistral.
+- **Quantization & Performance** — tuned `Q4_G32` / `Q8_0` kernels and graph-captured speculative verification.

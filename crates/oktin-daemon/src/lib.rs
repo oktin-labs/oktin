@@ -25,6 +25,10 @@ pub struct DaemonState {
     pub cpu_q4_engine: Mutex<Option<oktin_core::CpuResidentEngine>>,
     #[cfg(feature = "cuda")]
     pub cuda_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
+    #[cfg(feature = "cuda")]
+    pub draft_cuda_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
+    #[cfg(feature = "cuda")]
+    pub speculative_k: std::sync::atomic::AtomicUsize,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
@@ -54,6 +58,10 @@ impl DaemonState {
             cpu_q4_engine: Mutex::new(None),
             #[cfg(feature = "cuda")]
             cuda_engine: Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            draft_cuda_engine: Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            speculative_k: std::sync::atomic::AtomicUsize::new(4),
             active_requests: Mutex::new(HashMap::new()),
         }
     }
@@ -67,6 +75,19 @@ impl DaemonState {
     #[cfg(feature = "cuda")]
     pub fn set_cuda_engine(&self, engine: oktin_cuda::resident::ResidentCudaEngine) {
         if let Ok(mut g) = self.cuda_engine.lock() {
+            *g = Some(engine);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn set_draft_cuda_engine(
+        &self,
+        engine: oktin_cuda::resident::ResidentCudaEngine,
+        draft_k: usize,
+    ) {
+        self.speculative_k
+            .store(draft_k.clamp(1, 8), Ordering::SeqCst);
+        if let Ok(mut g) = self.draft_cuda_engine.lock() {
             *g = Some(engine);
         }
     }
@@ -327,7 +348,54 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
                             let mut first = true;
                             let mut cancelled = false;
                             let max_new = ce.sampling.max_tokens.clamp(1, 2048);
-                            let gpu_res =
+                            let use_spec = ce.sampling.temperature <= 0.0
+                                && state
+                                    .draft_cuda_engine
+                                    .lock()
+                                    .map(|g| g.is_some())
+                                    .unwrap_or(false);
+                            let gpu_res = if use_spec {
+                                let draft_k = state.speculative_k.load(Ordering::SeqCst);
+                                let mut dg = state.draft_cuda_engine.lock().unwrap();
+                                let draft = dg.as_mut().unwrap();
+                                ce.generate_speculative_stream(
+                                    draft,
+                                    &token_ids,
+                                    max_new,
+                                    eos_id,
+                                    draft_k,
+                                    |tok_id| {
+                                        if cancel_flag.load(Ordering::SeqCst) {
+                                            cancelled = true;
+                                            return false;
+                                        }
+                                        if first {
+                                            ttft_ms = started.elapsed().as_millis() as u64;
+                                            first = false;
+                                        }
+                                        let piece = if let Some(tok) = &state.tokenizer {
+                                            tok.decode(&[tok_id])
+                                        } else {
+                                            format!("<tok{tok_id}> ")
+                                        };
+                                        write_ndjson_line(writer, &format_delta(&req.id, &piece))
+                                            .is_ok()
+                                    },
+                                )
+                                .map(|(c, p, o, stats)| {
+                                    if stats.proposed > 0 {
+                                        eprintln!(
+                                            "[spec] rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
+                                            stats.rounds,
+                                            stats.proposed,
+                                            stats.accepted,
+                                            stats.acceptance_rate() * 100.0,
+                                            stats.avg_tokens_per_round(),
+                                        );
+                                    }
+                                    (c, p, o)
+                                })
+                            } else {
                                 ce.generate_stream(&token_ids, max_new, eos_id, |tok_id| {
                                     if cancel_flag.load(Ordering::SeqCst) {
                                         cancelled = true;
@@ -344,7 +412,8 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
                                     };
                                     write_ndjson_line(writer, &format_delta(&req.id, &piece))
                                         .is_ok()
-                                });
+                                })
+                            };
                             state.unregister_request(&req.id);
                             if cancelled {
                                 let _ =

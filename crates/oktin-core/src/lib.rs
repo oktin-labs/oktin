@@ -1,6 +1,7 @@
 pub mod batch;
 pub mod cpu_engine;
 pub mod quant;
+pub mod speculative;
 pub mod tokenizer;
 
 pub use batch::{ActiveSlotGuard, BatchScheduler, BatchTicket, SchedulerStats};

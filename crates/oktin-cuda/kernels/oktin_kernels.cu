@@ -48,6 +48,10 @@ static inline cudaStream_t decode_stream() {
     return g_decode_stream;
 }
 
+void oktin_cuda_set_active_stream(void* stream) {
+    g_decode_stream = (cudaStream_t)stream;
+}
+
 int oktin_cuda_stream_create(void** out_stream) {
     cudaStream_t s = 0;
     cudaError_t err = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
@@ -843,7 +847,177 @@ int oktin_q4_gemv_fast(
     return (int)cudaGetLastError();
 }
 
-// 12b. q4_gemm_prefill: batched M>1 Q4_G64 GEMM reading each weight row ONCE across M tokens
+// 12b. q4_gemm_prefill: batched M>1 Q4_G64 x Q8_G64 DP4A GEMM (zero FP32 weight dequant,
+// reads each weight uint2 ONCE across 8 prompt tokens simultaneously!)
+__global__ void kernel_quantize_q8_g64_batch(
+    const float* __restrict__ x,          // [batch_m, n]
+    int2* __restrict__ out_pairs,         // [batch_m, n / 8]
+    float* __restrict__ out_scales,       // [batch_m, n / 64]
+    float* __restrict__ out_bias,         // [batch_m, n / 64]
+    int batch_m,
+    int n_groups
+) {
+    int g = blockIdx.x;
+    int m = blockIdx.y;
+    if (g >= n_groups || m >= batch_m) return;
+    int t = threadIdx.x; // 0..63
+    int lane = t & 31;
+    int wid = t >> 5;
+    int n = n_groups * 64;
+
+    float v = x[(size_t)m * n + (size_t)g * 64 + t];
+    float a = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, off));
+    }
+    __shared__ float s_max[2];
+    __shared__ int s_sum[2];
+    __shared__ int8_t s_q[64];
+
+    if (lane == 0) s_max[wid] = a;
+    __syncthreads();
+
+    float max_abs = fmaxf(s_max[0], s_max[1]);
+    float scale = max_abs * (1.0f / 127.0f);
+    float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+
+    int q = __float2int_rn(v * inv_scale);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    s_q[t] = (int8_t)q;
+
+    int qsum = q;
+    for (int off = 16; off > 0; off >>= 1) {
+        qsum += __shfl_xor_sync(0xffffffff, qsum, off);
+    }
+    if (lane == 0) s_sum[wid] = qsum;
+    __syncthreads();
+
+    size_t g_idx = (size_t)m * n_groups + (size_t)g;
+    if (t == 0) {
+        out_scales[g_idx] = scale;
+        out_bias[g_idx] = -8.0f * (float)(s_sum[0] + s_sum[1]) * scale;
+    }
+    if (t < 8) {
+        int b = t * 8;
+        uint32_t xe = ((uint32_t)(uint8_t)s_q[b + 0])
+                    | ((uint32_t)(uint8_t)s_q[b + 2] << 8)
+                    | ((uint32_t)(uint8_t)s_q[b + 4] << 16)
+                    | ((uint32_t)(uint8_t)s_q[b + 6] << 24);
+        uint32_t xo = ((uint32_t)(uint8_t)s_q[b + 1])
+                    | ((uint32_t)(uint8_t)s_q[b + 3] << 8)
+                    | ((uint32_t)(uint8_t)s_q[b + 5] << 16)
+                    | ((uint32_t)(uint8_t)s_q[b + 7] << 24);
+        out_pairs[g_idx * 8 + t] = make_int2((int)xe, (int)xo);
+    }
+}
+
+int oktin_quantize_q8_g64_batch(
+    const float* d_x,
+    void* d_out_pairs,
+    float* d_out_scales,
+    float* d_out_bias,
+    int batch_m,
+    int n
+) {
+    int n_groups = n >> 6;
+    if (n_groups <= 0 || batch_m <= 0) return 0;
+    dim3 grid(n_groups, batch_m);
+    kernel_quantize_q8_g64_batch<<<grid, 64, 0, decode_stream()>>>(
+        d_x, (int2*)d_out_pairs, d_out_scales, d_out_bias, batch_m, n_groups
+    );
+    return (int)cudaGetLastError();
+}
+
+// Fast 2D-tiled DP4A prefill GEMM: grid = (ceil(out_dim/4), ceil(batch_m/8))
+// Each warp loads 1 weight row ONCE per tile of 8 tokens and computes all 8 dots via __dp4a.
+__global__ void kernel_q4_gemm_dp4a_prefill(
+    const uint8_t* __restrict__ weight_q4,    // [out_dim, in_dim / 2]
+    const __nv_bfloat16* __restrict__ scales, // [out_dim, in_dim / 64]
+    const int2* __restrict__ x_pairs,         // [batch_m, in_dim / 8]
+    const float* __restrict__ x_scales,       // [batch_m, in_dim / 64]
+    const float* __restrict__ x_bias,         // [batch_m, in_dim / 64]
+    float* __restrict__ out,                  // [batch_m, out_dim]
+    int batch_m,
+    int out_dim,
+    int in_dim
+) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int m0 = blockIdx.y * 8;
+    if (row >= out_dim || m0 >= batch_m) return;
+    int m_cnt = (batch_m - m0 < 8) ? (batch_m - m0) : 8;
+
+    int packed_u64 = in_dim >> 4; // 8 bytes = 16 Q4 weights per uint2
+    int groups_per_row = in_dim >> 6;
+    const uint2* w_u64 = (const uint2*)(weight_q4 + (size_t)row * (in_dim >> 1));
+    const __nv_bfloat16* s_row = scales + (size_t)row * groups_per_row;
+    const int4* x_i4 = (const int4*)x_pairs;
+    int i4_stride = packed_u64;
+    bool is_group_leader = ((lane & 3) == 0);
+
+    float sums[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int col8 = lane; col8 < packed_u64; col8 += 32) {
+        int g = col8 >> 2;
+        uint2 pw = __ldg(&w_u64[col8]);
+        int w_lo0 = (int)(pw.x & 0x0F0F0F0Fu);
+        int w_hi0 = (int)((pw.x >> 4) & 0x0F0F0F0Fu);
+        int w_lo1 = (int)(pw.y & 0x0F0F0F0Fu);
+        int w_hi1 = (int)((pw.y >> 4) & 0x0F0F0F0Fu);
+        float sw = __bfloat162float(__ldg(&s_row[g]));
+
+        for (int t = 0; t < m_cnt; ++t) {
+            int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
+            int dot = __dp4a(w_lo0, xv.x, 0);
+            dot = __dp4a(w_hi0, xv.y, dot);
+            dot = __dp4a(w_lo1, xv.z, dot);
+            dot = __dp4a(w_hi1, xv.w, dot);
+            size_t xg = (size_t)(m0 + t) * groups_per_row + g;
+            float xs = __ldg(&x_scales[xg]);
+            float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
+            sums[t] = fmaf((float)dot * xs + xb, sw, sums[t]);
+        }
+    }
+
+    for (int t = 0; t < m_cnt; ++t) {
+        float v = sums[t];
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffff, v, off);
+        }
+        if (lane == 0) {
+            out[(size_t)(m0 + t) * out_dim + row] = v;
+        }
+    }
+}
+
+int oktin_q4_gemm_dp4a_prefill(
+    const uint8_t* d_weight_q4,
+    const void* d_scales_bf16,
+    const void* d_x_pairs,
+    const float* d_x_scales,
+    const float* d_x_bias,
+    float* d_out,
+    int batch_m,
+    int out_dim,
+    int in_dim
+) {
+    int warps_per_block = 4;
+    dim3 grid((out_dim + warps_per_block - 1) / warps_per_block, (batch_m + 7) / 8);
+    kernel_q4_gemm_dp4a_prefill<<<grid, warps_per_block * 32, 0, decode_stream()>>>(
+        d_weight_q4,
+        (const __nv_bfloat16*)d_scales_bf16,
+        (const int2*)d_x_pairs,
+        d_x_scales,
+        d_x_bias,
+        d_out,
+        batch_m,
+        out_dim,
+        in_dim
+    );
+    return (int)cudaGetLastError();
+}
+
 __global__ void kernel_q4_gemm_prefill(
     const uint8_t* __restrict__ weight_q4,    // [out_dim, in_dim / 2]
     const __nv_bfloat16* __restrict__ scales, // [out_dim, in_dim / 64]
@@ -2338,6 +2512,554 @@ int oktin_gqa_attention_kv_bf16_batch(
     if (batch_m <= 0) return 0;
     dim3 grid(num_heads, batch_m);
     kernel_gqa_attention_kv_bf16_batch<<<grid, 256, 0, decode_stream()>>>(
+        d_q,
+        (const __nv_bfloat16*)d_k_cache_bf16,
+        (const __nv_bfloat16*)d_v_cache_bf16,
+        d_out, batch_m, start_pos, num_heads, num_kv_heads, head_dim, scale
+    );
+    return (int)cudaGetLastError();
+}
+
+// =============================================================================
+// Phase 2.2: Per-head Q8 KV Cache kernels (~48-50% VRAM reduction vs BF16)
+// =============================================================================
+
+__device__ __forceinline__ float block_reduce_max_abs_kv(float v, float* s_buf, int tid, int half_dim) {
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int n_warps = (half_dim + 31) >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
+    }
+    if (lane == 0) s_buf[wid] = v;
+    __syncthreads();
+    float m = 0.0f;
+    for (int w = 0; w < n_warps; ++w) {
+        m = fmaxf(m, s_buf[w]);
+    }
+    return m;
+}
+
+__global__ void kernel_rope_kv_append_q8_g(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    int8_t* __restrict__ k_cache_q8,
+    int8_t* __restrict__ v_cache_q8,
+    float* __restrict__ k_scales,
+    float* __restrict__ v_scales,
+    const float* __restrict__ inv_freq,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    const int* __restrict__ d_params // [token_id, pos, seq_len]
+) {
+    int pos = d_params[1];
+    int b = blockIdx.x;
+    int idx = threadIdx.x;
+    int half = head_dim >> 1;
+    if (idx >= half) return;
+
+    float angle = (float)pos * __ldg(&inv_freq[idx]);
+    float sin_a, cos_a;
+    __sincosf(angle, &sin_a, &cos_a);
+
+    if (b < num_heads) {
+        float* qh = q + (size_t)b * head_dim;
+        float x0 = qh[idx];
+        float x1 = qh[idx + half];
+        qh[idx] = x0 * cos_a - x1 * sin_a;
+        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+    } else {
+        int kh = b - num_heads;
+        if (kh >= num_kv_heads) return;
+        __shared__ float s_max_k[8];
+        __shared__ float s_max_v[8];
+        int kv_dim = num_kv_heads * head_dim;
+        float* kp = k + (size_t)kh * head_dim;
+        const float* vp = v + (size_t)kh * head_dim;
+        float x0 = kp[idx];
+        float x1 = kp[idx + half];
+        float r0 = x0 * cos_a - x1 * sin_a;
+        float r1 = x1 * cos_a + x0 * sin_a;
+        kp[idx] = r0;
+        kp[idx + half] = r1;
+        float v0 = vp[idx];
+        float v1 = vp[idx + half];
+
+        float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
+        float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
+        float ks = km * (1.0f / 127.0f);
+        float vs = vm * (1.0f / 127.0f);
+        float iks = (km > 0.0f) ? (127.0f / km) : 0.0f;
+        float ivs = (vm > 0.0f) ? (127.0f / vm) : 0.0f;
+
+        size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
+        k_cache_q8[base + idx] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+        k_cache_q8[base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+        v_cache_q8[base + idx] = (int8_t)max(-127, min(127, __float2int_rn(v0 * ivs)));
+        v_cache_q8[base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(v1 * ivs)));
+        if (idx == 0) {
+            size_t s_idx = (size_t)pos * num_kv_heads + (size_t)kh;
+            k_scales[s_idx] = ks;
+            v_scales[s_idx] = vs;
+        }
+    }
+}
+
+int oktin_rope_kv_append_q8_g(
+    float* d_q, float* d_k, const float* d_v,
+    int8_t* d_k_cache_q8, int8_t* d_v_cache_q8,
+    float* d_k_scales, float* d_v_scales,
+    const float* d_inv_freq,
+    int num_heads, int num_kv_heads, int head_dim, const int* d_params
+) {
+    int half = head_dim >> 1;
+    if (half <= 0 || half > 256) return -1;
+    kernel_rope_kv_append_q8_g<<<num_heads + num_kv_heads, half, 0, decode_stream()>>>(
+        d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+        d_inv_freq, num_heads, num_kv_heads, head_dim, d_params
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_rope_kv_append_q8_batch(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    int8_t* __restrict__ k_cache_q8,
+    int8_t* __restrict__ v_cache_q8,
+    float* __restrict__ k_scales,
+    float* __restrict__ v_scales,
+    const float* __restrict__ inv_freq,
+    int batch_m,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim
+) {
+    int b = blockIdx.x;
+    int m = blockIdx.y;
+    int idx = threadIdx.x;
+    int half = head_dim >> 1;
+    if (m >= batch_m || idx >= half) return;
+
+    int pos = start_pos + m;
+    float angle = (float)pos * __ldg(&inv_freq[idx]);
+    float sin_a, cos_a;
+    __sincosf(angle, &sin_a, &cos_a);
+
+    if (b < num_heads) {
+        int q_dim = num_heads * head_dim;
+        float* qh = q + (size_t)m * q_dim + (size_t)b * head_dim;
+        float x0 = qh[idx];
+        float x1 = qh[idx + half];
+        qh[idx] = x0 * cos_a - x1 * sin_a;
+        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+    } else {
+        int kh = b - num_heads;
+        if (kh >= num_kv_heads) return;
+        __shared__ float s_max_k[8];
+        __shared__ float s_max_v[8];
+        int kv_dim = num_kv_heads * head_dim;
+        float* kp = k + (size_t)m * kv_dim + (size_t)kh * head_dim;
+        const float* vp = v + (size_t)m * kv_dim + (size_t)kh * head_dim;
+        float x0 = kp[idx];
+        float x1 = kp[idx + half];
+        float r0 = x0 * cos_a - x1 * sin_a;
+        float r1 = x1 * cos_a + x0 * sin_a;
+        kp[idx] = r0;
+        kp[idx + half] = r1;
+        float v0 = vp[idx];
+        float v1 = vp[idx + half];
+
+        float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
+        float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
+        float ks = km * (1.0f / 127.0f);
+        float vs = vm * (1.0f / 127.0f);
+        float iks = (km > 0.0f) ? (127.0f / km) : 0.0f;
+        float ivs = (vm > 0.0f) ? (127.0f / vm) : 0.0f;
+
+        size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
+        k_cache_q8[base + idx] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+        k_cache_q8[base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+        v_cache_q8[base + idx] = (int8_t)max(-127, min(127, __float2int_rn(v0 * ivs)));
+        v_cache_q8[base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(v1 * ivs)));
+        if (idx == 0) {
+            size_t s_idx = (size_t)pos * num_kv_heads + (size_t)kh;
+            k_scales[s_idx] = ks;
+            v_scales[s_idx] = vs;
+        }
+    }
+}
+
+int oktin_rope_kv_append_q8_batch(
+    float* d_q, float* d_k, const float* d_v,
+    int8_t* d_k_cache_q8, int8_t* d_v_cache_q8,
+    float* d_k_scales, float* d_v_scales,
+    const float* d_inv_freq,
+    int batch_m, int start_pos,
+    int num_heads, int num_kv_heads, int head_dim
+) {
+    int half = head_dim >> 1;
+    if (half <= 0 || batch_m <= 0) return 0;
+    dim3 grid(num_heads + num_kv_heads, batch_m);
+    kernel_rope_kv_append_q8_batch<<<grid, half, 0, decode_stream()>>>(
+        d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+        d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_gqa_attention_kv_q8_g(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache_q8,
+    const int8_t* __restrict__ v_cache_q8,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    const int* __restrict__ d_params, // [token_id, pos, seq_len]
+    float scale
+) {
+    constexpr int NUM_WARPS = 8;
+    constexpr int MAX_ITEMS = 8;
+    int seq_len = d_params[2];
+    int h = blockIdx.x;
+    if (h >= num_heads) return;
+
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int kv_group = num_heads / num_kv_heads;
+    int kv_h = h / (kv_group > 0 ? kv_group : 1);
+    int kv_stride = num_kv_heads * head_dim;
+    const float* q_head = q + (size_t)h * head_dim;
+
+    float q_reg[MAX_ITEMS];
+    float acc[MAX_ITEMS];
+    int n_items = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        q_reg[n_items] = __ldg(&q_head[d]);
+        acc[n_items] = 0.0f;
+        n_items++;
+    }
+
+    float max_w = -1e30f;
+    float sum_w = 0.0f;
+    for (int t = warp_id; t < seq_len; t += NUM_WARPS) {
+        const int8_t* k_head = k_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+        const int8_t* v_head = v_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+        size_t s_idx = (size_t)t * num_kv_heads + (size_t)kv_h;
+        float ks = __ldg(&k_scales[s_idx]);
+        float vs = __ldg(&v_scales[s_idx]);
+
+        float dot = 0.0f;
+        for (int i = 0; i < n_items; ++i) {
+            dot = fmaf(q_reg[i], (float)__ldg(&k_head[lane + i * 32]) * ks, dot);
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float new_max = fmaxf(max_w, score);
+        float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
+        float exp_cur = __expf(score - new_max);
+        for (int i = 0; i < n_items; ++i) {
+            acc[i] = fmaf(exp_cur * vs, (float)__ldg(&v_head[lane + i * 32]), acc[i] * exp_old);
+        }
+        sum_w = fmaf(sum_w, exp_old, exp_cur);
+        max_w = new_max;
+    }
+
+    __shared__ float s_max[NUM_WARPS];
+    __shared__ float s_sum[NUM_WARPS];
+    __shared__ float s_acc[NUM_WARPS][256];
+    if (lane == 0) {
+        s_max[warp_id] = max_w;
+        s_sum[warp_id] = sum_w;
+    }
+    for (int i = 0; i < n_items; ++i) {
+        s_acc[warp_id][lane + i * 32] = acc[i];
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        float g_max = -1e30f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
+        }
+        float g_sum = 0.0f;
+        float g_acc = 0.0f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float alpha = __expf(s_max[w] - g_max);
+                g_sum += s_sum[w] * alpha;
+                g_acc += s_acc[w][tid] * alpha;
+            }
+        }
+        out[(size_t)h * head_dim + tid] = (g_sum > 0.0f) ? (g_acc / g_sum) : 0.0f;
+    }
+}
+
+int oktin_gqa_attention_kv_q8_g(
+    const float* d_q,
+    const int8_t* d_k_cache_q8,
+    const int8_t* d_v_cache_q8,
+    const float* d_k_scales,
+    const float* d_v_scales,
+    float* d_out,
+    int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
+) {
+    kernel_gqa_attention_kv_q8_g<<<num_heads, 256, 0, decode_stream()>>>(
+        d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales, d_out,
+        num_heads, num_kv_heads, head_dim, d_params, scale
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_gqa_attention_kv_q8_batch(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache_q8,
+    const int8_t* __restrict__ v_cache_q8,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int batch_m,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    float scale
+) {
+    constexpr int NUM_WARPS = 8;
+    constexpr int MAX_ITEMS = 8;
+    int h = blockIdx.x;
+    int m = blockIdx.y;
+    if (h >= num_heads || m >= batch_m) return;
+
+    int seq_len = start_pos + m + 1;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int kv_group = num_heads / num_kv_heads;
+    int kv_h = h / (kv_group > 0 ? kv_group : 1);
+    int q_dim = num_heads * head_dim;
+    int kv_stride = num_kv_heads * head_dim;
+    const float* q_head = q + (size_t)m * q_dim + (size_t)h * head_dim;
+
+    float q_reg[MAX_ITEMS];
+    float acc[MAX_ITEMS];
+    int n_items = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        q_reg[n_items] = __ldg(&q_head[d]);
+        acc[n_items] = 0.0f;
+        n_items++;
+    }
+
+    float max_w = -1e30f;
+    float sum_w = 0.0f;
+    for (int t = warp_id; t < seq_len; t += NUM_WARPS) {
+        const int8_t* k_head = k_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+        const int8_t* v_head = v_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+        size_t s_idx = (size_t)t * num_kv_heads + (size_t)kv_h;
+        float ks = __ldg(&k_scales[s_idx]);
+        float vs = __ldg(&v_scales[s_idx]);
+
+        float dot = 0.0f;
+        for (int i = 0; i < n_items; ++i) {
+            dot = fmaf(q_reg[i], (float)__ldg(&k_head[lane + i * 32]) * ks, dot);
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float new_max = fmaxf(max_w, score);
+        float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
+        float exp_cur = __expf(score - new_max);
+        for (int i = 0; i < n_items; ++i) {
+            acc[i] = fmaf(exp_cur * vs, (float)__ldg(&v_head[lane + i * 32]), acc[i] * exp_old);
+        }
+        sum_w = fmaf(sum_w, exp_old, exp_cur);
+        max_w = new_max;
+    }
+
+    __shared__ float s_max[NUM_WARPS];
+    __shared__ float s_sum[NUM_WARPS];
+    __shared__ float s_acc[NUM_WARPS][256];
+    if (lane == 0) {
+        s_max[warp_id] = max_w;
+        s_sum[warp_id] = sum_w;
+    }
+    for (int i = 0; i < n_items; ++i) {
+        s_acc[warp_id][lane + i * 32] = acc[i];
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        float g_max = -1e30f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
+        }
+        float g_sum = 0.0f;
+        float g_acc = 0.0f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float alpha = __expf(s_max[w] - g_max);
+                g_sum += s_sum[w] * alpha;
+                g_acc += s_acc[w][tid] * alpha;
+            }
+        }
+        out[(size_t)m * q_dim + (size_t)h * head_dim + tid] = (g_sum > 0.0f) ? (g_acc / g_sum) : 0.0f;
+    }
+}
+
+int oktin_gqa_attention_kv_q8_batch(
+    const float* d_q,
+    const int8_t* d_k_cache_q8,
+    const int8_t* d_v_cache_q8,
+    const float* d_k_scales,
+    const float* d_v_scales,
+    float* d_out,
+    int batch_m, int start_pos,
+    int num_heads, int num_kv_heads, int head_dim, float scale
+) {
+    if (batch_m <= 0) return 0;
+    dim3 grid(num_heads, batch_m);
+    kernel_gqa_attention_kv_q8_batch<<<grid, 256, 0, decode_stream()>>>(
+        d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+        d_out, batch_m, start_pos, num_heads, num_kv_heads, head_dim, scale
+    );
+    return (int)cudaGetLastError();
+}
+
+// =============================================================================
+// Phase 2.5: Tiled Shared-Memory FlashAttention-style BF16 Prefill
+// Cooperatively stages K/V tiles (TILE_KV=16) in shared memory and reduces via
+// online softmax to keep global memory traffic flat for long prompts.
+// =============================================================================
+
+__global__ void kernel_gqa_attention_kv_bf16_flash_batch(
+    const float* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    float* __restrict__ out,
+    int batch_m,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    float scale
+) {
+    constexpr int TILE_KV = 16;
+    constexpr int NUM_WARPS = 8;
+    constexpr int MAX_ITEMS = 8;
+
+    int h = blockIdx.x;
+    int m = blockIdx.y;
+    if (h >= num_heads || m >= batch_m || head_dim > 256) return;
+
+    int seq_len = start_pos + m + 1;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int kv_group = num_heads / num_kv_heads;
+    int kv_h = h / (kv_group > 0 ? kv_group : 1);
+    int q_dim = num_heads * head_dim;
+    int kv_stride = num_kv_heads * head_dim;
+
+    const float* q_head = q + (size_t)m * q_dim + (size_t)h * head_dim;
+    float q_reg[MAX_ITEMS];
+    float acc[MAX_ITEMS];
+    int n_items = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        q_reg[n_items] = __ldg(&q_head[d]);
+        acc[n_items] = 0.0f;
+        n_items++;
+    }
+
+    __shared__ __nv_bfloat16 s_k[TILE_KV][256];
+    __shared__ __nv_bfloat16 s_v[TILE_KV][256];
+
+    float max_w = -1e30f;
+    float sum_w = 0.0f;
+
+    for (int t0 = 0; t0 < seq_len; t0 += TILE_KV) {
+        int tile_len = min(TILE_KV, seq_len - t0);
+        // Cooperatively load K and V tiles into shared memory
+        for (int idx = tid; idx < tile_len * head_dim; idx += NUM_WARPS * 32) {
+            int row = idx / head_dim;
+            int col = idx % head_dim;
+            size_t base = (size_t)(t0 + row) * kv_stride + (size_t)kv_h * head_dim + col;
+            s_k[row][col] = __ldg(&k_cache[base]);
+            s_v[row][col] = __ldg(&v_cache[base]);
+        }
+        __syncthreads();
+
+        for (int r = warp_id; r < tile_len; r += NUM_WARPS) {
+            float dot = 0.0f;
+            for (int i = 0; i < n_items; ++i) {
+                dot = fmaf(q_reg[i], __bfloat162float(s_k[r][lane + i * 32]), dot);
+            }
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xffffffff, dot, offset);
+            }
+            float score = dot * scale;
+            float new_max = fmaxf(max_w, score);
+            float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
+            float exp_cur = __expf(score - new_max);
+            for (int i = 0; i < n_items; ++i) {
+                acc[i] = fmaf(exp_cur, __bfloat162float(s_v[r][lane + i * 32]), acc[i] * exp_old);
+            }
+            sum_w = fmaf(sum_w, exp_old, exp_cur);
+            max_w = new_max;
+        }
+        __syncthreads();
+    }
+
+    __shared__ float s_max[NUM_WARPS];
+    __shared__ float s_sum[NUM_WARPS];
+    __shared__ float s_acc[NUM_WARPS][256];
+    if (lane == 0) {
+        s_max[warp_id] = max_w;
+        s_sum[warp_id] = sum_w;
+    }
+    for (int i = 0; i < n_items; ++i) {
+        s_acc[warp_id][lane + i * 32] = acc[i];
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        float g_max = -1e30f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
+        }
+        float g_sum = 0.0f;
+        float g_acc = 0.0f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float alpha = __expf(s_max[w] - g_max);
+                g_sum += s_sum[w] * alpha;
+                g_acc += s_acc[w][tid] * alpha;
+            }
+        }
+        out[(size_t)m * q_dim + (size_t)h * head_dim + tid] = (g_sum > 0.0f) ? (g_acc / g_sum) : 0.0f;
+    }
+}
+
+int oktin_gqa_attention_kv_bf16_flash_batch(
+    const float* d_q,
+    const void* d_k_cache_bf16,
+    const void* d_v_cache_bf16,
+    float* d_out,
+    int batch_m, int start_pos,
+    int num_heads, int num_kv_heads, int head_dim, float scale
+) {
+    if (batch_m <= 0) return 0;
+    dim3 grid(num_heads, batch_m);
+    kernel_gqa_attention_kv_bf16_flash_batch<<<grid, 256, 0, decode_stream()>>>(
         d_q,
         (const __nv_bfloat16*)d_k_cache_bf16,
         (const __nv_bfloat16*)d_v_cache_bf16,
