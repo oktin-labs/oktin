@@ -246,14 +246,40 @@ fn handle_http_connection(
         }
     }
 
-    // Health check
-    if method == "GET" && (path == "/healthz" || path == "/ping") {
+    // Health check (/health, /healthz, /ping)
+    if method == "GET" && (path == "/health" || path == "/healthz" || path == "/ping") {
+        let body: &[u8] = if path == "/health" {
+            b"{\"status\":\"ok\",\"service\":\"oktin-edge\"}"
+        } else {
+            b"{\"status\":\"ok\"}"
+        };
+        write_http_response(&mut stream, 200, "OK", "application/json", body)?;
+        return Ok(());
+    }
+
+    // Localhost-only Prometheus metrics endpoint
+    if method == "GET" && path == "/metrics" {
+        let is_local = stream
+            .peer_addr()
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or(false);
+        if !is_local {
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "text/plain",
+                b"metrics endpoint is localhost-only",
+            )?;
+            return Ok(());
+        }
+        let body = format_prometheus_metrics(&gw);
         write_http_response(
             &mut stream,
             200,
             "OK",
-            "application/json",
-            b"{\"status\":\"ok\"}",
+            "text/plain; version=0.0.4",
+            body.as_bytes(),
         )?;
         return Ok(());
     }
@@ -316,6 +342,274 @@ fn handle_http_connection(
         return Ok(());
     }
 
+    // Route: POST /v1/mode (live Elastic Governor hot-switch: auto | shared | dedicated)
+    if method == "POST" && path == "/v1/mode" {
+        const MAX_MODE_BODY: usize = 4096;
+        if content_length > MAX_MODE_BODY {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":\"body too large\"}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let mode_val = extract_json_string(&body_str, "mode").unwrap_or_default();
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        if let Err(e) = ipc.send_request(&Request {
+            id: "edge-mode".to_string(),
+            method: Method::ModeSet,
+            model: None,
+            prompt: Some(mode_val),
+            target_id: None,
+        }) {
+            let body = format!("{{\"error\":{{\"message\":\"IPC mode request failed: {e}\"}}}}");
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
+            "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
+        });
+        let status = if resp_line.contains("\"ok\":false") {
+            400
+        } else {
+            200
+        };
+        let status_text = if status == 200 { "OK" } else { "Bad Request" };
+        write_http_response(
+            &mut stream,
+            status,
+            status_text,
+            "application/json",
+            resp_line.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/messages/count_tokens (Anthropic token-count endpoint)
+    if method == "POST" && path == "/v1/messages/count_tokens" {
+        const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Request body exceeds 16 MiB\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let prompt = extract_prompt_from_messages(&body_str);
+        // Conservative byte-heuristic token estimate (~4 chars/token) without invoking the LLM.
+        let est_tokens = prompt.len().div_ceil(4).max(1);
+        let body = format!("{{\"input_tokens\":{est_tokens}}}");
+        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/messages (Anthropic Messages API compatible bridge)
+    if method == "POST" && path == "/v1/messages" {
+        const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Request body exceeds 16 MiB\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let is_stream =
+            body_str.contains("\"stream\":true") || body_str.contains("\"stream\": true");
+        let system = extract_json_string(&body_str, "system");
+        let user_prompt = extract_prompt_from_messages(&body_str);
+        if user_prompt.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages are required\"}}",
+            )?;
+            return Ok(());
+        }
+        let full_prompt = match system {
+            Some(sys) if !sys.is_empty() => format!("{sys}\n\n{user_prompt}"),
+            _ => user_prompt,
+        };
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let req_id = format!("msg_{}", now_nanos());
+        let samp_parts = build_sampling_config(&body_str, false);
+        if !samp_parts.is_empty() {
+            if let Err(e) = ipc.send_request(&Request {
+                id: format!("{req_id}-cfg"),
+                method: Method::SessionConfig,
+                model: model.clone(),
+                prompt: Some(samp_parts.join(";")),
+                target_id: None,
+            }) {
+                let body = format!("{{\"error\":{{\"message\":\"IPC config failed: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+            let _ = ipc.read_line();
+        }
+        if let Err(e) = ipc.send_request(&Request {
+            id: req_id.clone(),
+            method: Method::InferStream,
+            model: model.clone(),
+            prompt: Some(full_prompt),
+            target_id: None,
+        }) {
+            let body = format!("{{\"error\":{{\"message\":\"IPC request failed: {e}\"}}}}");
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        let model_esc = oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
+        if is_stream {
+            let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+            stream.write_all(sse_hdr.as_bytes())?;
+            let start_ev = format!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[],\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
+            );
+            stream.write_all(start_ev.as_bytes())?;
+            let _ = stream.flush();
+            let stream_done = spawn_sse_cancel_watcher(&stream, gw.oktin_socket(), &req_id);
+            let mut prompt_tok = 0u64;
+            let mut cached_tok = 0u64;
+            let mut output_tok = 0u64;
+            while let Ok(Some(line)) = ipc.read_line() {
+                match extract_json_string(&line, "event").as_deref() {
+                    Some("delta") => {
+                        let text = extract_json_string(&line, "text").unwrap_or_default();
+                        let ev = format!(
+                            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                            oktin_ipc::escape_json(&text)
+                        );
+                        if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                            send_ipc_cancel(gw.oktin_socket(), &req_id);
+                            break;
+                        }
+                    }
+                    Some("done") => {
+                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
+                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        let end_ev = format!(
+                            "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":{output_tok}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                        );
+                        let _ = stream.write_all(end_ev.as_bytes());
+                        let _ = stream.flush();
+                        break;
+                    }
+                    Some("cancelled") => {
+                        let _ = stream.write_all(
+                            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                        );
+                        let _ = stream.flush();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            stream_done.store(true, Ordering::Release);
+            gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
+            return Ok(());
+        } else {
+            let mut full_text = String::new();
+            let mut prompt_tok = 0u64;
+            let mut cached_tok = 0u64;
+            let mut output_tok = 0u64;
+            while let Ok(Some(line)) = ipc.read_line() {
+                match extract_json_string(&line, "event").as_deref() {
+                    Some("delta") => {
+                        if let Some(t) = extract_json_string(&line, "text") {
+                            full_text.push_str(&t);
+                        }
+                    }
+                    Some("done") => {
+                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
+                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
+            let resp_json = format!(
+                "{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok}}}}}",
+                oktin_ipc::escape_json(&full_text)
+            );
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                resp_json.as_bytes(),
+            )?;
+            return Ok(());
+        }
+    }
+
     // Route: POST /v1/trim
     if method == "POST" && path == "/v1/trim" {
         let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
@@ -333,13 +627,23 @@ fn handle_http_connection(
                 return Ok(());
             }
         };
-        let _ = ipc.send_request(&Request {
+        if let Err(e) = ipc.send_request(&Request {
             id: "edge-trim".to_string(),
             method: Method::Trim,
             model: None,
             prompt: None,
             target_id: None,
-        });
+        }) {
+            let body = format!("{{\"error\":{{\"message\":\"IPC trim request failed: {e}\"}}}}");
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
         let resp_line = ipc.read_line().ok().flatten().unwrap_or_default();
         let reclaimed = resp_line
             .split("\"reclaimed_bytes\":")
@@ -463,23 +767,8 @@ fn handle_http_connection(
         };
 
         let req_id = format!("chatcmpl-{}", now_nanos());
-        // Forward sampling parameters (temperature, top_p, top_k, repeat_penalty, seed) if present
-        let mut samp_parts: Vec<String> = Vec::new();
-        for key in [
-            "temperature",
-            "top_p",
-            "top_k",
-            "repeat_penalty",
-            "seed",
-            "max_tokens",
-        ] {
-            if let Some(v) = parse_num_field(&body_str, key) {
-                samp_parts.push(format!("{key}={v}"));
-            }
-        }
-        if wants_json_response_format(&body_str) {
-            samp_parts.push("json_mode=1".to_string());
-        }
+        // Forward sampling parameters (temperature, top_p, top_k, repeat_penalty, seed, max_tokens) if present
+        let samp_parts = build_sampling_config(&body_str, true);
         if !samp_parts.is_empty() {
             let _ = ipc.send_request(&Request {
                 id: format!("{req_id}-cfg"),
@@ -527,59 +816,7 @@ fn handle_http_connection(
 
             // Background disconnect watcher so mid-prefill client aborts send InferCancel
             // immediately instead of waiting until the first token write fails.
-            let stream_done = Arc::new(AtomicBool::new(false));
-            if let Ok(watch_stream) = stream.try_clone() {
-                let _ = watch_stream.set_read_timeout(Some(Duration::from_millis(25)));
-                let done_flag = Arc::clone(&stream_done);
-                let sock_path = gw.oktin_socket().to_path_buf();
-                let watch_req_id = req_id.clone();
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 1];
-                    while !done_flag.load(Ordering::Acquire) {
-                        match watch_stream.peek(&mut buf) {
-                            Ok(0) => {
-                                if !done_flag.load(Ordering::Acquire) {
-                                    if let Ok(mut cancel_ipc) = IpcClient::connect_at(&sock_path) {
-                                        let _ = cancel_ipc.send_request(&Request {
-                                            id: format!("{watch_req_id}-cancel"),
-                                            method: Method::InferCancel,
-                                            model: None,
-                                            prompt: None,
-                                            target_id: Some(watch_req_id),
-                                        });
-                                    }
-                                }
-                                break;
-                            }
-                            Ok(_) => {
-                                // Unexpected inbound bytes on SSE socket; avoid busy-spinning.
-                                std::thread::sleep(Duration::from_millis(25));
-                            }
-                            Err(ref e)
-                                if e.kind() == io::ErrorKind::WouldBlock
-                                    || e.kind() == io::ErrorKind::TimedOut
-                                    || e.kind() == io::ErrorKind::Interrupted =>
-                            {
-                                continue;
-                            }
-                            Err(_) => {
-                                if !done_flag.load(Ordering::Acquire) {
-                                    if let Ok(mut cancel_ipc) = IpcClient::connect_at(&sock_path) {
-                                        let _ = cancel_ipc.send_request(&Request {
-                                            id: format!("{watch_req_id}-cancel"),
-                                            method: Method::InferCancel,
-                                            model: None,
-                                            prompt: None,
-                                            target_id: Some(watch_req_id),
-                                        });
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
+            let stream_done = spawn_sse_cancel_watcher(&stream, gw.oktin_socket(), &req_id);
 
             while let Ok(Some(line)) = ipc.read_line() {
                 match extract_json_string(&line, "event").as_deref() {
@@ -597,15 +834,7 @@ fn handle_http_connection(
                         {
                             // Client disconnected early; cancel the active generation immediately
                             // so the daemon releases its lock for the next request.
-                            if let Ok(mut cancel_ipc) = IpcClient::connect_at(gw.oktin_socket()) {
-                                let _ = cancel_ipc.send_request(&Request {
-                                    id: format!("{req_id}-cancel"),
-                                    method: Method::InferCancel,
-                                    model: None,
-                                    prompt: None,
-                                    target_id: Some(req_id.clone()),
-                                });
-                            }
+                            send_ipc_cancel(gw.oktin_socket(), &req_id);
                             break;
                         }
                     }
@@ -698,6 +927,112 @@ fn handle_http_connection(
         b"{\"error\":\"endpoint not found\"}",
     )?;
     Ok(())
+}
+
+fn build_sampling_config(body_str: &str, check_json_mode: bool) -> Vec<String> {
+    let mut samp_parts: Vec<String> = Vec::new();
+    for key in [
+        "temperature",
+        "top_p",
+        "top_k",
+        "repeat_penalty",
+        "seed",
+        "max_tokens",
+    ] {
+        if let Some(v) = parse_num_field(body_str, key) {
+            samp_parts.push(format!("{key}={v}"));
+        }
+    }
+    if check_json_mode && wants_json_response_format(body_str) {
+        samp_parts.push("json_mode=1".to_string());
+    }
+    samp_parts
+}
+
+fn send_ipc_cancel(sock_path: &Path, req_id: &str) {
+    if let Ok(mut cancel_ipc) = IpcClient::connect_at(sock_path) {
+        let _ = cancel_ipc.send_request(&Request {
+            id: format!("{req_id}-cancel"),
+            method: Method::InferCancel,
+            model: None,
+            prompt: None,
+            target_id: Some(req_id.to_string()),
+        });
+    }
+}
+
+fn spawn_sse_cancel_watcher(stream: &TcpStream, sock_path: &Path, req_id: &str) -> Arc<AtomicBool> {
+    let stream_done = Arc::new(AtomicBool::new(false));
+    if let Ok(watch_stream) = stream.try_clone() {
+        let _ = watch_stream.set_read_timeout(Some(Duration::from_millis(25)));
+        let done_flag = Arc::clone(&stream_done);
+        let sock_path = sock_path.to_path_buf();
+        let watch_req_id = req_id.to_string();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            while !done_flag.load(Ordering::Acquire) {
+                match watch_stream.peek(&mut buf) {
+                    Ok(0) => {
+                        if !done_flag.load(Ordering::Acquire) {
+                            send_ipc_cancel(&sock_path, &watch_req_id);
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(ref e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut
+                            || e.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        if !done_flag.load(Ordering::Acquire) {
+                            send_ipc_cancel(&sock_path, &watch_req_id);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    stream_done
+}
+
+fn format_prometheus_metrics(gw: &CommercialGateway) -> String {
+    let mut total_reqs = 0u64;
+    let mut prompt_tok = 0u64;
+    let mut cached_tok = 0u64;
+    let mut output_tok = 0u64;
+    let mut billed = 0.0f64;
+    if let Ok(map) = gw.metering.lock() {
+        for u in map.values() {
+            total_reqs += u.total_requests;
+            prompt_tok += u.prompt_tokens;
+            cached_tok += u.cached_tokens;
+            output_tok += u.output_tokens;
+            billed += u.billed_usd;
+        }
+    }
+    format!(
+        "# HELP oktin_requests_total Total completed inference requests.\n\
+         # TYPE oktin_requests_total counter\n\
+         oktin_requests_total {total_reqs}\n\
+         # HELP oktin_prompt_tokens_total Total prompt tokens processed.\n\
+         # TYPE oktin_prompt_tokens_total counter\n\
+         oktin_prompt_tokens_total {prompt_tok}\n\
+         # HELP oktin_cached_tokens_total Total KV-prefix cached tokens reused.\n\
+         # TYPE oktin_cached_tokens_total counter\n\
+         oktin_cached_tokens_total {cached_tok}\n\
+         # HELP oktin_output_tokens_total Total output tokens generated.\n\
+         # TYPE oktin_output_tokens_total counter\n\
+         oktin_output_tokens_total {output_tok}\n\
+         # HELP oktin_billed_usd_total Total metered cost in USD.\n\
+         # TYPE oktin_billed_usd_total counter\n\
+         oktin_billed_usd_total {billed:.6}\n"
+    )
 }
 
 fn write_http_response(

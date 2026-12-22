@@ -1,0 +1,74 @@
+#version 450
+// Oktin Q4_G64 matrix-vector compute shader (Vulkan 1.3, strictly FP64-free).
+// Consumes Oktin's in-memory Q4Matrix buffer layout (packed nibbles + f32 per-group scales, G=64).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint out_dim;
+    uint in_dim;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsQ4 {
+    uint w_packed[];
+};
+
+layout(std430, binding = 1) readonly buffer WeightScales {
+    float scales[];
+};
+
+layout(std430, binding = 2) readonly buffer InputVec {
+    float x[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutputVec {
+    float out_y[];
+};
+
+shared float s_partial[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.out_dim) return;
+
+    uint groups = pc.in_dim >> 6;
+    if (groups == 0u) {
+        if (lane == 0u) out_y[row] = 0.0;
+        return;
+    }
+    uint row_u32 = row * (pc.in_dim >> 3); // 8 weights per u32
+    uint scale_base = row * groups;
+
+    float sum = 0.0;
+    for (uint g = lane; g < groups; g += 32u) {
+        float sc = scales[scale_base + g];
+        uint w_base = row_u32 + (g << 3);
+        uint x_base = g << 6;
+        float gsum = 0.0;
+        for (uint u = 0u; u < 8u; ++u) {
+            uint word = w_packed[w_base + u];
+            for (uint j = 0u; j < 4u; ++j) {
+                uint byte = (word >> (j * 8u)) & 0xFFu;
+                float q0 = float(int(byte & 0x0Fu) - 8);
+                float q1 = float(int((byte >> 4u) & 0x0Fu) - 8);
+                uint xi = x_base + u * 8u + j * 2u;
+                gsum = fma(q0, x[xi], gsum);
+                gsum = fma(q1, x[xi + 1u], gsum);
+            }
+        }
+        sum = fma(gsum, sc, sum);
+    }
+
+    s_partial[lane] = sum;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            s_partial[lane] += s_partial[lane + stride];
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        out_y[row] = s_partial[0];
+    }
+}

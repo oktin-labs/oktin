@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 fn print_usage() {
     println!(
-        "Large language model runner — clean-slate, non-GGUF, zero-bloat (Oktin v0.1.0)\n\n\
+        "Large language model runner — clean-slate, non-GGUF, zero-bloat (Oktin v{})\n\n\
          Usage:\n\
            oktin [command]\n\n\
          Available Commands:\n\
@@ -32,6 +32,9 @@ fn print_usage() {
            rm            Remove a model (or --cache to clear .oktin Q4 cache)\n\
            trim          Reclaim daemon KV/scratch memory without unloading weights\n\
            mode          Hot-switch governor mode (auto | shared | dedicated)\n\
+           tune          Recommend quant tier, KV mode, and layer split for this host\n\
+           eval-kl       Report per-tier quantization RMSE/KL drift on the ladder\n\
+           launch        Print local agent config (opencode|claude|pi|hermes|openclaw)\n\
            calibrate     Probe & cache optimal GPU/CPU split and KV settings\n\
            doctor        Check CPU SIMD, RAM, GPU VRAM, and socket health\n\
            profile       Show hardware profile and memory budgets\n\
@@ -39,7 +42,8 @@ fn print_usage() {
            chat          Send a single prompt to the running daemon\n\
            help          Help about any command\n\n\
          Flags:\n\
-           -v, --version Show version for oktin"
+           -v, --version Show version for oktin",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -61,7 +65,10 @@ fn cmd_doctor() {
     let daemon_online = IpcClient::connect_at(&sock).is_ok();
     let cuda_compiled = cfg!(feature = "cuda");
 
-    println!("=== Oktin Doctor Diagnostic Report (v0.1.0) ===");
+    println!(
+        "=== Oktin Doctor Diagnostic Report (v{}) ===",
+        env!("CARGO_PKG_VERSION")
+    );
     println!(
         "[✓] OS / Arch          : {} / {}",
         std::env::consts::OS,
@@ -142,6 +149,24 @@ fn cmd_doctor() {
     } else {
         println!("[i] Vulkan Preflight   : Not detected (install vulkan-tools for probe)");
     }
+    let metal = oktin_hw::backend::MetalPreflight::detect();
+    if metal.available {
+        println!(
+            "[✓] Metal Preflight    : {} ({}, unified={}; experimental shader)",
+            metal.device_name, metal.metal_family, metal.unified_memory
+        );
+    } else if cfg!(target_os = "macos") {
+        println!("[i] Metal Preflight    : Not detected");
+    }
+    let rocm = oktin_hw::backend::RocmPreflight::detect();
+    if rocm.available {
+        println!(
+            "[✓] ROCm Preflight     : {} ({}; experimental HIP kernel)",
+            rocm.device_name, rocm.gfx_arch
+        );
+    } else {
+        println!("[i] ROCm Preflight     : Not detected (install rocminfo for AMD probe)");
+    }
     if models.is_empty() {
         println!(
             "[WARN] Installed Models: 0 models found in ~/.local/share/oktin/models/\n       Fix: oktin pull Qwen/Qwen2.5-3B-Instruct"
@@ -172,6 +197,10 @@ fn cmd_up(args: &[String]) {
         .unwrap_or(DeviceMode::Cpu);
     let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
     let use_q4 = quant_mode.eq_ignore_ascii_case("q4");
+    let parallel_slots: usize = parse_flag_value(args, "--parallel")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 16);
     let governor_mode = parse_flag_value(args, "--mode")
         .as_deref()
         .and_then(oktin_hw::governor::GovernorMode::parse)
@@ -256,6 +285,7 @@ fn cmd_up(args: &[String]) {
     state.set_governor_mode(governor_mode);
     state.start_governor_monitor();
     println!("Elastic Governor   : {governor_mode} (background monitor active)");
+    println!("Parallel Slots     : {parallel_slots} (configured; single-active-slot in v0.1)");
 
     if device_mode == DeviceMode::Cpu && use_q4 {
         if let Some(ref loader) = state.model {
@@ -771,7 +801,7 @@ fn cmd_run(args: &[String]) {
             1024
         };
 
-        // First-line transparency banner (Checklist Section 6: UX 1 Perintah)
+        // Single-line runtime status banner.
         if effective_device == "gpu" || effective_device == "hybrid" {
             eprintln!(
                 "[oktin] {model} · {} ({}) · {} · ctx {ctx_len} · {} MB free VRAM",
@@ -1367,6 +1397,159 @@ fn cmd_calibrate(args: &[String]) {
     }
 }
 
+fn cmd_tune(args: &[String]) {
+    let mode = parse_flag_value(args, "--mode")
+        .as_deref()
+        .and_then(oktin_hw::governor::GovernorMode::parse)
+        .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
+    let mut model_arg: Option<&str> = None;
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--mode" {
+            skip_next = true;
+            continue;
+        }
+        if !a.starts_with('-') {
+            model_arg = Some(a.as_str());
+            break;
+        }
+    }
+    let profile = HardwareProfile::detect();
+    let gpu = CudaDeviceInfo::detect();
+    let plan = oktin_hw::governor::sample_live_plan(mode, profile.memory.total_mb);
+    let bulk_tier = if profile.memory.total_mb <= 6144 {
+        oktin_core::quant_ladder::QuantTier::Q3I64
+    } else {
+        oktin_core::quant_ladder::QuantTier::Q4G64
+    };
+    println!("=== Oktin Tune Recommendation ===");
+    println!("Model              : {}", model_arg.unwrap_or("<auto>"));
+    println!("Governor Mode      : {}", plan.mode);
+    println!(
+        "Recommended Bulk   : {} ({:.2} bpw)",
+        bulk_tier,
+        bulk_tier.bits_per_weight()
+    );
+    println!(
+        "Protected Tensors  : embed/lm_head -> {}, first/last 2 layers & v/o -> {}",
+        bulk_tier.max(oktin_core::quant_ladder::QuantTier::Q6G64),
+        bulk_tier.upgrade()
+    );
+    println!("KV Cache Quant     : {}", plan.recommended_kv_quant);
+    println!(
+        "Prefill Chunk      : {} (yield {} ms)",
+        plan.prefill_chunk, plan.yield_ms
+    );
+    if gpu.available {
+        let vram = VramBudget::from_info_with_rounding(&gpu, 512);
+        println!(
+            "Device Target      : GPU ({}, {} MB usable VRAM)",
+            gpu.name, vram.usable_vram_mb
+        );
+    } else {
+        println!(
+            "Device Target      : CPU ({} logical cores, hot RAM {} MB)",
+            profile.logical_cores, profile.budget.hot_ram_budget_mb
+        );
+    }
+}
+
+fn cmd_eval_kl() {
+    use oktin_core::quant_ladder::{
+        dequantize_block, eval_kl_divergence, quantize_block, QuantTier, LADDER_GROUP_SIZE,
+    };
+    let mut ref_row = [0.0f32; LADDER_GROUP_SIZE];
+    for (i, slot) in ref_row.iter_mut().enumerate() {
+        *slot = ((i as f32) / 31.5 - 1.0) * 1.25;
+    }
+    println!("=== Oktin Quant Ladder Fidelity Self-Eval (G=64, synthetic F32 ramp) ===");
+    println!(
+        "{:<8} {:>8} {:>8} {:>10} {:>10} {:>10}",
+        "Tier", "Bytes", "bpw", "RMSE", "mean_kld", "ppl_ratio"
+    );
+    for tier in [
+        QuantTier::Q8G64,
+        QuantTier::Q6G64,
+        QuantTier::Q5G64,
+        QuantTier::Q4G64,
+        QuantTier::Q4I64,
+        QuantTier::Q3I64,
+        QuantTier::Q2I64,
+    ] {
+        let blk = quantize_block(tier, &ref_row);
+        let rec = dequantize_block(tier, &blk).unwrap_or([0.0; LADDER_GROUP_SIZE]);
+        let mse = ref_row
+            .iter()
+            .zip(rec.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / LADDER_GROUP_SIZE as f32;
+        let kl = eval_kl_divergence(&[&ref_row], &[&rec]);
+        println!(
+            "{:<8} {:>8} {:>8.2} {:>10.5} {:>10.6} {:>10.5}",
+            tier.as_str(),
+            tier.block_bytes(),
+            tier.bits_per_weight(),
+            mse.sqrt(),
+            kl.mean_kld,
+            kl.ppl_ratio
+        );
+    }
+    println!(
+        "Note: Synthetic ramp sanity-check only; Q2_I64 requires imatrix calibration on real model weights."
+    );
+}
+
+fn cmd_launch(args: &[String]) {
+    let url =
+        parse_flag_value(args, "--url").unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+    let mut agent: Option<String> = None;
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--url" {
+            skip_next = true;
+            continue;
+        }
+        if !a.starts_with('-') {
+            agent = Some(a.to_ascii_lowercase());
+            break;
+        }
+    }
+    let bind_addr = url
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .or_else(|| url.trim_end_matches('/').strip_prefix("https://"))
+        .and_then(|s| s.split('/').next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:8080");
+    match agent.as_deref() {
+        Some("opencode") => {
+            println!("# Start Oktin:\noktin serve --device auto --quant q4\noktin-edge --bind {bind_addr} --no-auth-loopback\n");
+            println!("# OpenCode OpenAI-compatible env:\nexport OPENAI_BASE_URL={url}/v1\nexport OPENAI_API_KEY=oktin-local");
+        }
+        Some("claude") => {
+            println!("# Start Oktin:\noktin serve --device auto --quant q4\noktin-edge --bind {bind_addr} --no-auth-loopback\n");
+            println!("# Claude Code Anthropic-compatible env:\nexport ANTHROPIC_BASE_URL={url}\nexport ANTHROPIC_AUTH_TOKEN=oktin-local");
+        }
+        Some("pi" | "hermes" | "openclaw") => {
+            let name = agent.unwrap_or_default();
+            println!("# Point {name} to Oktin local OpenAI-compatible gateway:\nexport OPENAI_BASE_URL={url}/v1\nexport OPENAI_API_KEY=oktin-local");
+        }
+        _ => {
+            eprintln!("Usage: oktin launch <opencode|claude|pi|hermes|openclaw> [--url http://127.0.0.1:8080]");
+            process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -1386,11 +1569,16 @@ fn main() {
         "rm" => cmd_rm(&args[1..]),
         "trim" => cmd_trim(&args[1..]),
         "mode" => cmd_mode(&args[1..]),
+        "tune" => cmd_tune(&args[1..]),
+        "eval-kl" => cmd_eval_kl(),
+        "launch" => cmd_launch(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
         "pull" => cmd_pull(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "chat" => cmd_chat(&args[1..]),
-        "version" | "--version" | "-v" => println!("oktin version is 0.1.0"),
+        "version" | "--version" | "-v" => {
+            println!("oktin version is {}", env!("CARGO_PKG_VERSION"))
+        }
         "help" | "--help" | "-h" => print_usage(),
         other => {
             eprintln!("Unknown command '{other}'\n");

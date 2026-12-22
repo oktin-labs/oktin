@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "oktin-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oktin-hw",
  "oktin-kv",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "oktin-ctx"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oktin-core",
  "oktin-kv",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "oktin-cuda"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oktin-core",
  "rayon",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "oktin-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oktin-core",
  "oktin-ctx",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "oktin-edge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oktin-daemon",
  "oktin-hw",
@@ -449,26 +449,26 @@ dependencies = [
 
 [[package]]
 name = "oktin-hw"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "oktin-ipc"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "oktin-kv"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "oktin-loader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "memmap2",
 ]
 
 [[package]]
 name = "oktin-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "oktin-ctx",

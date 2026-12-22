@@ -1262,7 +1262,7 @@ fn draw_ui(f: &mut Frame, app: &mut TuiApp) {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| ".".to_string());
 
-    // 1. Minimalist Header with Pangolin Unicode Silhouette + Wordmark (Section 42 & 44)
+    // Header with pangolin silhouette and wordmark.
     let header_lines = match app.view {
         TuiView::HomePicker => vec![
             Line::from(vec![
@@ -1401,7 +1401,7 @@ fn draw_ui(f: &mut Frame, app: &mut TuiApp) {
             let total_turns = app.context_mgr.turns().len();
 
             if total_turns == 0 {
-                // Section 52.4: Minimalist Welcome Screen
+                // Welcome screen
                 lines.push(Line::from(""));
                 lines.push(Line::from(vec![
                     Span::styled("   ╭▄▄▄▄▄╮   ", Style::default().fg(COLOR_ICE_CYAN)),
@@ -1569,7 +1569,7 @@ fn draw_ui(f: &mut Frame, app: &mut TuiApp) {
     );
     f.render_widget(input, chunks[2]);
 
-    // 4. Responsive Two-Column Footer (Section 49.2 & 49.3)
+    // Two-column footer
     let footer_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(30), Constraint::Length(35)])
@@ -1607,7 +1607,7 @@ fn draw_ui(f: &mut Frame, app: &mut TuiApp) {
     .alignment(ratatui::layout::Alignment::Right);
     f.render_widget(right_footer, footer_chunks[1]);
 
-    // 5. Autocomplete Slash Command Overlay (Section 49.3 & 52.3)
+    // Autocomplete slash-command overlay
     if app.view == TuiView::ChatSession
         && app.input_buffer.starts_with('/')
         && !app.input_buffer.contains(' ')

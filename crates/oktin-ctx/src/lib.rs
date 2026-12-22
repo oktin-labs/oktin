@@ -436,9 +436,9 @@ impl ContextManager {
         }
     }
 
-    /// Two-Pass Context Assembly (Section 36):
-    /// Pass 1: Static Prefix (System + Project Rules + Pinned Files), aligned to `KV_BLOCK_SIZE` (16).
-    /// Pass 2: Dynamic Tail (Anchored Summary + History + Active Prompt).
+    /// Two-pass context assembly:
+    /// Pass 1: Static prefix (system, project rules, pinned files), aligned to `KV_BLOCK_SIZE` (16).
+    /// Pass 2: Dynamic tail (anchored summary, history, active prompt).
     pub fn assemble(&self, active_prompt: &str) -> AssembledContext {
         let mut static_text = String::new();
         if !self.system_prompt.is_empty() {
@@ -488,7 +488,7 @@ impl ContextManager {
         }
     }
 
-    /// Anchored Iterative Summarization (`/compact`, Section 36):
+    /// Anchored iterative summarization (`/compact`):
     /// Preserves structured `intent`, `decisions`, `changed_files`, `next_steps`
     /// while trimming older turns beyond `keep_recent_turns` and clearing oversized tool outputs.
     pub fn compact(&mut self, keep_recent_turns: usize, spill_dir: Option<&Path>) -> usize {

@@ -25,8 +25,8 @@ If you are working on an optional GPU backend enabled on your system, also run i
 
 ## Areas Looking for Contributors
 
-- **macOS / Apple Silicon (Metal & Unified Memory)** — native Metal backend and unified-memory KV cache.
-- **Windows (MSVC)** — native packaging and named-pipe IPC transport.
-- **AMD / Intel (ROCm / Vulkan)** — cross-vendor GPU acceleration.
+- **macOS / Apple Silicon (Metal & Unified Memory)** — validate and wire the experimental `backends/metal/q4_gemv.metal` shader and unified-memory KV cache.
+- **Windows (MSVC & ARM64)** — validate native packaging, `nvcc.exe` CUDA builds, and `GlobalMemoryStatusEx` / EcoQoS behavior.
+- **AMD / Intel (ROCm / Vulkan)** — compile and benchmark `backends/vulkan/*.comp` (FP64-free) and `backends/rocm/q4_gemv.hip` via `tools/verify/`.
 - **Model Architectures** — Qwen3 (QK-norm / MoE), Gemma 3, Phi-4-mini, and Mistral.
 - **Quantization & Performance** — tuned `Q4_G32` / `Q8_0` kernels and graph-captured speculative verification.

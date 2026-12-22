@@ -163,7 +163,7 @@ pub fn save_q4_cache(
     {
         let file = File::create(&tmp_path)?;
         let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
-        // Placeholder header
+        // Reserve header space; overwritten after payload checksum is computed.
         w.write_all(&[0u8; Q4_CACHE_HEADER_SIZE])?;
 
         for e in entries {

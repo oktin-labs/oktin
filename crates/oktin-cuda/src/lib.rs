@@ -1,6 +1,7 @@
 use std::fmt;
 use std::process::Command;
 
+pub mod nvrtc;
 pub mod resident;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

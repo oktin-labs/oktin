@@ -112,7 +112,7 @@ irm https://raw.githubusercontent.com/oktin-labs/oktin/main/install.ps1 | iex
 ### Run & Manage Models
 
 ```bash
-# Inspect detected CPU SIMD, RAM, memory topology, GPU/Vulkan preflight, and socket health
+# Inspect detected CPU SIMD, RAM, memory topology, GPU preflight (CUDA/Vulkan/Metal/ROCm), and socket health
 oktin doctor
 
 # Pull a SafeTensors model from Hugging Face (single-file or sharded)
@@ -129,13 +129,16 @@ oktin list
 oktin ps
 oktin status              # daemon ping, models, and live Elastic Governor telemetry
 oktin mode dedicated      # live hot-switch: auto | shared | dedicated (zero model reload)
+oktin tune --mode auto    # recommend quant tier, KV mode, and prefill settings for this host
+oktin eval-kl             # synthetic F32 ramp sanity-eval for the Q2_I64–Q8_G64 ladder
+oktin launch claude       # print local config for opencode | claude | pi | hermes | openclaw
 oktin trim                # reclaim KV/scratch memory without unloading weights
 oktin calibrate qwen2.5-3b-instruct --dry-run
 oktin stop
 oktin rm --cache          # clear persistent .oktin Q4_G64 cache
 ```
 
-### OpenAI-Compatible HTTP Gateway (`oktin-edge`)
+### OpenAI & Anthropic-Compatible HTTP Gateway (`oktin-edge`)
 
 ```bash
 # Terminal 1: start daemon on local Unix socket (0600, no TCP ports)
@@ -147,7 +150,14 @@ oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 # Or with Bearer API key auth, rate limiting, and token metering:
 oktin-edge --bind 127.0.0.1:8080 --key "sk-live-secret:acme-corp:30:1.50"
 
-# Reclaim working-set/KV memory over HTTP without restarting the daemon:
+# Endpoints:
+#   POST /v1/chat/completions      (OpenAI-compatible JSON + SSE streaming with mid-prefill cancel)
+#   POST /v1/messages              (Anthropic Messages API compatible JSON + SSE streaming)
+#   POST /v1/messages/count_tokens (Anthropic token-count heuristic endpoint)
+#   POST /v1/mode                  (live Elastic Governor hot-switch: auto | shared | dedicated)
+#   POST /v1/trim                  (reclaim working-set/KV memory without unloading weights)
+#   GET  /health, /healthz, /ping  (readiness checks)
+#   GET  /metrics                  (Prometheus text metrics, localhost-only)
 curl -X POST http://127.0.0.1:8080/v1/trim
 ```
 
@@ -157,12 +167,13 @@ curl -X POST http://127.0.0.1:8080/v1/trim
 
 | Crate / Component | Purpose |
 | :--- | :--- |
-| `crates/oktin-hw` | Hardware auto-profiler (physical cores, SIMD, RAM/Swap/VRAM budgets, backend discovery, streaming planner) |
+| `crates/oktin-hw` | Hardware auto-profiler (Linux/macOS/Windows RAM, cores, SIMD, VRAM budgets, CUDA/Vulkan/Metal/ROCm preflights, streaming planner) |
 | `crates/oktin-loader` | Zero-copy `mmap` loader for SafeTensors and `.oktin`, architecture detection, persistent `.oktin` `Q4_G64` cache |
-| `crates/oktin-core` | AVX-512 VNNI / AVX2+FMA CPU inference engine, `Q4_G64` / `Q4_G32` / `Q8_0` / `I2_S` quantization, speculative verifier, BPE tokenizer, batch scheduler |
-| `crates/oktin-cuda` | Optional NVIDIA GPU backend with graph replay, fused norms/attention, `cp.async` INT4×INT8 prefill/decode, `Q8`/`K8V4` KV caches, and hybrid layer offload |
-| `crates/oktin-kv`, `crates/oktin-ctx`, `crates/oktin-ipc` | KV prefix reuse, context compaction, `0600` Unix Domain Socket NDJSON IPC |
-| `crates/oktin-tui`, `crates/oktin-daemon`, `sidecars/oktin-edge` | Interactive `ratatui` TUI, daemon/CLI binary, OpenAI-compatible HTTP/SSE gateway |
+| `crates/oktin-core` | AVX-512 VNNI / AVX2+FMA / NEON CPU engine, `Q2_I64`–`Q8_G64` quant ladder & KL eval, `OktinRuntime` trait seam, speculative verifier, BPE tokenizer |
+| `crates/oktin-cuda` | Optional NVIDIA GPU backend (`build.rs` auto-detect across `CUDA_HOME`/`CUDA_PATH`/`PATH`/versioned `/usr/local/cuda*`), graph replay, `cp.async` prefill, `Q8`/`K8V4` KV caches, NVRTC PTX disk-cache helper |
+| `crates/oktin-kv`, `crates/oktin-ctx`, `crates/oktin-ipc` | Radix KV prefix cache, context compaction, `0600` UDS (Unix) / authenticated loopback TCP (Windows) NDJSON IPC |
+| `crates/oktin-tui`, `crates/oktin-daemon`, `sidecars/oktin-edge` | Interactive `ratatui` TUI, daemon/CLI binary, OpenAI + Anthropic compatible HTTP/SSE gateway with Prometheus `/metrics` |
+| `backends/{vulkan,metal,rocm}`, `tools/verify` | Experimental non-CUDA shader kernels (FP64-free Vulkan 1.3, Metal MSL, ROCm HIP) and hardware verification scripts |
 
 ---
 

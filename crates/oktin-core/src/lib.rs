@@ -2,6 +2,8 @@ pub mod batch;
 pub mod cpu_engine;
 pub mod grammar;
 pub mod quant;
+pub mod quant_ladder;
+pub mod runtime;
 pub mod speculative;
 pub mod tokenizer;
 
@@ -781,8 +783,7 @@ impl TransformerEngine {
         self.session_kv = None;
     }
 
-    /// Pre-Flight Memory Check (Section 34 & 39): Estimates working memory footprint
-    /// before allocating KV blocks or executing tensor operations.
+    /// Estimates working memory footprint before allocating KV blocks or executing tensor ops.
     pub fn pre_flight_check(&self, token_count: usize) -> Result<(), EngineError> {
         // Check Linux PSI stall pressure
         if let Some(psi) = read_linux_memory_psi() {

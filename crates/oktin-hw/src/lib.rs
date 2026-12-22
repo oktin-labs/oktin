@@ -381,7 +381,7 @@ pub fn calculate_budget_with_policy(
             let quarter_ram = memory.total_mb / 4;
             let base_reserved_os = quarter_ram.max(4096).min(memory.total_mb);
 
-            // Adaptive OS reserve (Section 24) or explicit RuntimePolicy override (Section 25):
+            // Adaptive OS reserve with optional RuntimePolicy override.
             let reserved_os_mb = if let Some(explicit) = policy.os_reserve_mb {
                 explicit.min(memory.total_mb)
             } else if memory.swap_free_mb >= 4096 {
@@ -489,8 +489,7 @@ pub fn parse_proc_meminfo(contents: &str) -> MemoryInfo {
     }
 }
 
-/// Lightweight RAM availability probe reading only `MemAvailable:` from `/proc/meminfo`.
-/// Avoids the full `HardwareProfile::detect()` work on hot request paths.
+/// Lightweight RAM availability probe reading the OS memory API without full hardware scan.
 pub fn available_ram_mb() -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -508,22 +507,160 @@ pub fn available_ram_mb() -> u64 {
             }
         }
     }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let mem = read_memory_info();
+        if mem.available_mb > 0 {
+            return mem.available_mb;
+        }
+    }
     u64::MAX
 }
 
 fn read_memory_info() -> MemoryInfo {
-    if cfg!(target_os = "linux") {
+    #[cfg(target_os = "linux")]
+    {
         if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
             return parse_proc_meminfo(&contents);
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        return read_macos_memory_info();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(info) = read_windows_memory_info() {
+            return info;
+        }
+    }
+
+    #[allow(unreachable_code)]
     MemoryInfo {
         total_mb: 0,
         available_mb: 0,
         swap_total_mb: 0,
         swap_free_mb: 0,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_memory_info() -> MemoryInfo {
+    let total_mb = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            o.status
+                .success()
+                .then(|| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .flatten()
+        })
+        .map(|bytes| bytes / (1024 * 1024))
+        .unwrap_or(0);
+
+    let available_mb = std::process::Command::new("vm_stat")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_macos_vm_stat(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(0);
+
+    MemoryInfo {
+        total_mb,
+        available_mb: available_mb.min(total_mb),
+        swap_total_mb: 0,
+        swap_free_mb: 0,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_vm_stat(contents: &str) -> u64 {
+    let mut page_size: u64 = 4096;
+    let mut reclaimable_pages: u64 = 0;
+    for line in contents.lines() {
+        if let Some(rest) = line.split("page size of ").nth(1) {
+            if let Some(num) = rest.split_whitespace().next() {
+                if let Ok(ps) = num.parse::<u64>() {
+                    page_size = ps;
+                }
+            }
+            continue;
+        }
+        if line.starts_with("Pages free:")
+            || line.starts_with("Pages inactive:")
+            || line.starts_with("Pages speculative:")
+            || line.starts_with("Pages purgeable:")
+        {
+            if let Some(val) = line.split(':').nth(1) {
+                let digits = val.trim().trim_end_matches('.').replace('.', "");
+                if let Ok(pages) = digits.parse::<u64>() {
+                    reclaimable_pages = reclaimable_pages.saturating_add(pages);
+                }
+            }
+        }
+    }
+    reclaimable_pages.saturating_mul(page_size) / (1024 * 1024)
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_memory_info() -> Option<MemoryInfo> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: core::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: Valid repr(C) MEMORYSTATUSEX with dwLength initialized.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    let mib = 1024 * 1024;
+    let total_mb = status.ull_total_phys / mib;
+    let available_mb = status.ull_avail_phys / mib;
+    let swap_total_mb = status
+        .ull_total_page_file
+        .saturating_sub(status.ull_total_phys)
+        / mib;
+    let swap_free_mb = status
+        .ull_avail_page_file
+        .saturating_sub(status.ull_avail_phys)
+        / mib;
+    Some(MemoryInfo {
+        total_mb,
+        available_mb,
+        swap_total_mb,
+        swap_free_mb,
+    })
 }
 
 fn detect_simd_features() -> Vec<&'static str> {
@@ -721,6 +858,19 @@ SwapFree:        6144000 kB
         assert_eq!(info.available_mb, 12_000);
         assert_eq!(info.swap_total_mb, 8_000);
         assert_eq!(info.swap_free_mb, 6_000);
+    }
+
+    #[test]
+    fn test_parse_macos_vm_stat() {
+        let sample = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10240.
+Pages inactive:                           20480.
+Pages speculative:                         4096.
+Pages purgeable:                           2048.
+";
+        // (10240 + 20480 + 4096 + 2048) * 16384 / 1 MiB = 576 MiB
+        assert_eq!(parse_macos_vm_stat(sample), 576);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 fn print_usage() {
     println!(
-        "Oktin Edge v0.1.0 — Commercial IaaS API Gateway Sidecar\n\n\
+        "Oktin Edge v{} — Commercial IaaS API Gateway Sidecar\n\n\
          USAGE:\n\
            oktin-edge [--bind <ip:port>] [--socket <path>] [--key <token:tenant_id:rps:price>] [--no-auth-loopback]\n\n\
          OPTIONS:\n\
@@ -16,7 +16,8 @@ fn print_usage() {
            --socket            Path to Oktin Unix Domain Socket (default: $XDG_RUNTIME_DIR/oktin.sock)\n\
            --key               Register API key in format 'TOKEN:TENANT_ID:RPS:PRICE_PER_1M'\n\
                                Example: --key sk-demo-123:tenant-demo:20:1.50\n\
-           --no-auth-loopback  Allow unauthenticated requests from 127.0.0.1 / ::1 (ideal for OpenCode)\n"
+           --no-auth-loopback  Allow unauthenticated requests from 127.0.0.1 / ::1 (ideal for OpenCode)\n",
+        env!("CARGO_PKG_VERSION")
     );
 }
 

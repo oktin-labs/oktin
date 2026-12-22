@@ -3101,7 +3101,7 @@ impl ResidentCudaEngine {
                 ))?;
             }
 
-            // Hybrid CPU overflow layers (Section 50.4b): persistent Rayon pool + AVX2/FMA Q4_G64
+            // Hybrid CPU overflow layers (Rayon pool + SIMD Q4_G64).
             if !self.cpu_layers.is_empty() {
                 chk(oktin_cuda_synchronize())?;
                 let mut host_hidden = vec![0.0f32; cfg.hidden];

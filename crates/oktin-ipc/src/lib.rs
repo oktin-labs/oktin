@@ -296,11 +296,58 @@ impl From<io::Error> for IpcError {
     }
 }
 
+#[cfg(any(not(unix), test))]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(any(not(unix), test))]
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let mut limited = io::Read::take(&mut *reader, (max_bytes + 1) as u64);
+    let _ = limited.read_until(b'\n', &mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC auth line exceeds limit",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf)
+        .trim_end_matches(['\r', '\n'])
+        .to_string())
+}
+
+#[cfg(not(unix))]
+fn generate_session_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    h1.write_u32(std::process::id());
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(h1.finish());
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
 pub struct IpcServer {
     #[cfg(unix)]
     listener: UnixListener,
     #[cfg(not(unix))]
     listener: TcpListener,
+    #[cfg(not(unix))]
+    auth_token: String,
     path: PathBuf,
 }
 
@@ -321,20 +368,23 @@ impl IpcServer {
         }
 
         #[cfg(unix)]
-        let listener = {
-            let l = UnixListener::bind(&path)?;
+        {
+            let listener = UnixListener::bind(&path)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            l
-        };
+            Ok(Self { listener, path })
+        }
         #[cfg(not(unix))]
-        let listener = {
-            let l = TcpListener::bind("127.0.0.1:0")?;
-            let port = l.local_addr()?.port();
-            fs::write(&path, format!("{port}"))?;
-            l
-        };
-
-        Ok(Self { listener, path })
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let auth_token = generate_session_token();
+            fs::write(&path, format!("{port}:{auth_token}"))?;
+            Ok(Self {
+                listener,
+                auth_token,
+                path,
+            })
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -342,8 +392,26 @@ impl IpcServer {
     }
 
     pub fn accept(&self) -> Result<IpcStream, IpcError> {
-        let (stream, _) = self.listener.accept()?;
-        Ok(stream)
+        #[cfg(unix)]
+        {
+            let (stream, _) = self.listener.accept()?;
+            Ok(stream)
+        }
+        #[cfg(not(unix))]
+        {
+            let expected = format!("AUTH {}", self.auth_token);
+            loop {
+                let (stream, _) = self.listener.accept()?;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone()?);
+                if let Ok(line) = read_bounded_line(&mut reader, 256) {
+                    if constant_time_eq(line.as_bytes(), expected.as_bytes()) {
+                        let _ = stream.set_read_timeout(None);
+                        return Ok(stream);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -368,12 +436,23 @@ impl IpcClient {
         let stream = UnixStream::connect(path)?;
         #[cfg(not(unix))]
         let stream = {
-            let port_str = fs::read_to_string(path)?;
-            let port: u16 = port_str
-                .trim()
-                .parse()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid IPC port file"))?;
-            TcpStream::connect(("127.0.0.1", port))?
+            let auth_str = fs::read_to_string(path)?;
+            let trimmed = auth_str.trim();
+            let (port_str, token) = trimmed.split_once(':').ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid IPC auth file")
+            })?;
+            if token.trim().is_empty() {
+                return Err(
+                    io::Error::new(io::ErrorKind::InvalidData, "empty IPC auth token").into(),
+                );
+            }
+            let port: u16 = port_str.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid IPC port number")
+            })?;
+            let mut s = TcpStream::connect(("127.0.0.1", port))?;
+            s.write_all(format!("AUTH {token}\n").as_bytes())?;
+            s.flush()?;
+            s
         };
         let timeout_secs: u64 = std::env::var("OKTIN_IPC_TIMEOUT_SECS")
             .ok()
@@ -560,5 +639,21 @@ mod tests {
         assert_eq!(reply, r#"{"id":"1","ok":true,"event":"pong"}"#);
 
         handle.join().expect("join");
+    }
+
+    #[test]
+    fn test_auth_helpers_constant_time_and_bounded_line() {
+        assert!(constant_time_eq(b"AUTH secret", b"AUTH secret"));
+        assert!(!constant_time_eq(b"AUTH secret", b"AUTH secreX"));
+        assert!(!constant_time_eq(b"AUTH short", b"AUTH longer"));
+
+        let mut ok_reader = BufReader::new(&b"AUTH abc123\r\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut ok_reader, 64).expect("ok"),
+            "AUTH abc123"
+        );
+
+        let mut huge_reader = BufReader::new(&b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"[..]);
+        assert!(read_bounded_line(&mut huge_reader, 16).is_err());
     }
 }

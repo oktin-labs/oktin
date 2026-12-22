@@ -3,7 +3,7 @@ name = "oktin-cuda"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Clean-room CUDA backend for Oktin targeting sm_86 (RTX 3050 Mobile) and hybrid CPU+GPU execution"
+description = "Clean-room CUDA backend for Oktin targeting NVIDIA GPUs (sm_75+) and hybrid CPU+GPU execution"
 
 [features]
 default = []

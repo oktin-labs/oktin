@@ -1,7 +1,7 @@
-//! Phase 3 platform backend discovery and out-of-core layer streaming planner.
+//! Platform backend discovery and out-of-core layer streaming planner.
 //!
 //! Only `Cpu` and `Cuda` execute kernels on this host; `Metal`, `Vulkan`, and `Rocm` are
-//! surfaced cleanly for cross-platform build/routing compatibility without faking execution.
+//! surfaced for cross-platform build/routing compatibility without faking execution.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -191,6 +191,135 @@ impl VulkanPreflight {
     }
 }
 
+/// Preflight result for Apple Metal GPU availability (macOS Apple Silicon / Intel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetalPreflight {
+    pub available: bool,
+    pub device_name: String,
+    pub metal_family: String,
+    pub unified_memory: bool,
+}
+
+impl MetalPreflight {
+    /// Parses `system_profiler SPDisplaysDataType` output into a structured Metal preflight result.
+    pub fn parse_system_profiler(output: &str, unified_memory: bool) -> Self {
+        let mut device_name = String::new();
+        let mut metal_family = String::new();
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if device_name.is_empty() {
+                if let Some(val) = trimmed.strip_prefix("Chipset Model:") {
+                    device_name = val.trim().to_string();
+                }
+            }
+            if metal_family.is_empty() {
+                if let Some(val) = trimmed
+                    .strip_prefix("Metal Support:")
+                    .or_else(|| trimmed.strip_prefix("Metal Family:"))
+                {
+                    metal_family = val.trim().to_string();
+                }
+            }
+        }
+        let available = !device_name.is_empty() && !metal_family.is_empty();
+        Self {
+            available,
+            device_name,
+            metal_family,
+            unified_memory,
+        }
+    }
+
+    /// Probes macOS for Metal GPU support via `system_profiler SPDisplaysDataType`.
+    pub fn detect() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("system_profiler")
+                .arg("SPDisplaysDataType")
+                .output()
+            {
+                if out.status.success() {
+                    return Self::parse_system_profiler(
+                        &String::from_utf8_lossy(&out.stdout),
+                        is_unified_memory_host(),
+                    );
+                }
+            }
+        }
+        Self {
+            available: false,
+            device_name: String::new(),
+            metal_family: String::new(),
+            unified_memory: is_unified_memory_host(),
+        }
+    }
+}
+
+/// Preflight result for AMD ROCm / HIP GPU availability (CDNA / RDNA).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RocmPreflight {
+    pub available: bool,
+    pub device_name: String,
+    pub gfx_arch: String,
+}
+
+impl RocmPreflight {
+    /// Parses `rocminfo` output into a structured ROCm GPU preflight result.
+    pub fn parse_rocminfo(output: &str) -> Self {
+        let mut device_name = String::new();
+        let mut gfx_arch = String::new();
+        let mut cur_name = String::new();
+        let mut cur_marketing = String::new();
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Agent ") {
+                if cur_name.starts_with("gfx") && gfx_arch.is_empty() {
+                    gfx_arch = cur_name.clone();
+                    device_name = if cur_marketing.is_empty() {
+                        cur_name.clone()
+                    } else {
+                        cur_marketing.clone()
+                    };
+                }
+                cur_name.clear();
+                cur_marketing.clear();
+            } else if let Some(val) = trimmed.strip_prefix("Name:") {
+                cur_name = val.trim().to_string();
+            } else if let Some(val) = trimmed.strip_prefix("Marketing Name:") {
+                cur_marketing = val.trim().to_string();
+            }
+        }
+        if cur_name.starts_with("gfx") && gfx_arch.is_empty() {
+            gfx_arch = cur_name.clone();
+            device_name = if cur_marketing.is_empty() {
+                cur_name
+            } else {
+                cur_marketing
+            };
+        }
+        let available = !gfx_arch.is_empty();
+        Self {
+            available,
+            device_name,
+            gfx_arch,
+        }
+    }
+
+    /// Probes the local host for AMD ROCm GPUs via `rocminfo`.
+    pub fn detect() -> Self {
+        if let Ok(out) = std::process::Command::new("rocminfo").output() {
+            if out.status.success() {
+                return Self::parse_rocminfo(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+        Self {
+            available: false,
+            device_name: String::new(),
+            gfx_arch: String::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +364,37 @@ GPU0:
         assert!(old_vk.available);
         assert!(!old_vk.meets_vulkan_1_3);
         assert!(!old_vk.fp64_free_ready);
+    }
+
+    #[test]
+    fn test_metal_and_rocm_preflight_parsers() {
+        let mac_sample = "\
+Graphics/Displays:
+    Apple M3 Pro:
+      Chipset Model: Apple M3 Pro
+      Type: GPU
+      Metal Support: Metal 3
+";
+        let metal = MetalPreflight::parse_system_profiler(mac_sample, true);
+        assert!(metal.available);
+        assert_eq!(metal.device_name, "Apple M3 Pro");
+        assert_eq!(metal.metal_family, "Metal 3");
+        assert!(metal.unified_memory);
+
+        let rocm_sample = "\
+Agent 1
+  Name:                    AMD EPYC 9654
+  Marketing Name:          AMD EPYC 9654 96-Core Processor
+Agent 2
+  Name:                    gfx942
+  Marketing Name:          AMD Instinct MI300X
+";
+        let rocm = RocmPreflight::parse_rocminfo(rocm_sample);
+        assert!(rocm.available);
+        assert_eq!(rocm.gfx_arch, "gfx942");
+        assert_eq!(rocm.device_name, "AMD Instinct MI300X");
+
+        let cpu_only = "Agent 1\n  Name: AMD Ryzen 7\n";
+        assert!(!RocmPreflight::parse_rocminfo(cpu_only).available);
     }
 }
