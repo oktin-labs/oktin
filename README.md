@@ -83,7 +83,8 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 | **`cp.async` Prefill** (`>= sm_80`, `M_TILE=8`, adaptive chunk) | 3B Cold TTFT (`bf16`/`q8`/`k8v4`) | `267.1 ms` | **`104.3` / `105.0` / `104.4 ms`** | **2.54×–2.56× faster**, `90.30–90.37 tok/s`, **SLO 100%** |
 | **`cp.async` Prefill** (`>= sm_80`, `M_TILE=8`, adaptive chunk) | 1.5B Cold TTFT (`bf16`) | `140.5 ms` | **`60.5 ms`** | **2.32× faster** vs `v0.1.0`, **`162.13 tok/s`** median, jitter `1.09×`, **SLO 100%** |
 | **Hybrid `k8v4` KV Cache** (`--kv-quant k8v4`, `ctx=2048`) | 3B KV VRAM / Total / Decode | `72.0 MiB` / `1864 MiB` / `90.06 tok/s` | **`28.1 MiB`** / **`1818–1828 MiB`** / **`90.30 tok/s`** | **-61.0% KV VRAM** (`90.26–90.35`, jitter `1.06×–1.07×`), 500-req soak `0` err / `+0.00%` RSS drift, sanity `'144'` |
-| **Mid-Prefill Cancel Recovery** (`oktin-edge` watcher + adaptive chunk) | 3B `k8v4` abort @ `200 ms` | `5761.2 ms` | **`288.7 ms`** | **20.0× faster** (includes follow-up RTT + prefill + 8-tok decode, `'144'`) |
+| **Mid-Prefill Cancel Recovery** (`oktin-edge` watcher + adaptive chunk) | 3B `k8v4` abort @ `200 ms` | `5761.2 ms` | **`182.6–288.7 ms`** | **20.0×–31.5× faster** (includes follow-up RTT + prefill + 8-tok decode, `'144'`) |
+| **Elastic Governor Coexistence** (`--mode shared` + 4-core CPU burn) | 3B `k8v4` Decode / Jitter / Power | — | **`89.75 tok/s`** / **`1.06×–1.08×`** / **`1.28–1.51 tok/s/W`** | **SLO 100%** under heavy CPU contention (`0.66–0.78 MJ/Mtok`, live hot-switch `oktin mode`) |
 
 </details>
 
@@ -91,21 +92,27 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 
 ## Quick Start
 
+### One-Command Install (Zero sudo, Python, or Docker)
+
+**Linux (x86\_64 / ARM64 SBC) & macOS (Apple Silicon / Intel):**
 ```bash
-# One-command install (auto-detects NVIDIA GPU support, no sudo/Python/Docker):
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/oktin-labs/oktin/main/install.sh | bash
+```
 
-# Or build manually from source (CPU)
-cargo build --release -p oktin-daemon
-cargo build --release -p oktin-edge
+**Windows (x86\_64 & ARM64 PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/oktin-labs/oktin/main/install.ps1 | iex
+```
 
-# Optional: enable hardware GPU acceleration on supported NVIDIA systems
-# cargo build --release -p oktin-daemon --features cuda
+**Or build from a local checkout:**
+```bash
+./install.sh          # auto-detects NVIDIA GPU support on Linux; use --cpu or --cuda to override
+```
 
-install -m 755 target/release/oktin ~/.local/bin/oktin
-install -m 755 target/release/oktin-edge ~/.local/bin/oktin-edge
+### Run & Manage Models
 
-# Inspect detected CPU SIMD, RAM, GPU VRAM, and socket health
+```bash
+# Inspect detected CPU SIMD, RAM, memory topology, GPU/Vulkan preflight, and socket health
 oktin doctor
 
 # Pull a SafeTensors model from Hugging Face (single-file or sharded)
@@ -120,10 +127,12 @@ oktin
 # Inspect / manage installed and running models
 oktin list
 oktin ps
-oktin stop
-oktin trim         # reclaim KV/scratch memory without unloading weights
+oktin status              # daemon ping, models, and live Elastic Governor telemetry
+oktin mode dedicated      # live hot-switch: auto | shared | dedicated (zero model reload)
+oktin trim                # reclaim KV/scratch memory without unloading weights
 oktin calibrate qwen2.5-3b-instruct --dry-run
-oktin rm --cache   # clear persistent .oktin Q4_G64 cache
+oktin stop
+oktin rm --cache          # clear persistent .oktin Q4_G64 cache
 ```
 
 ### OpenAI-Compatible HTTP Gateway (`oktin-edge`)
@@ -159,12 +168,16 @@ curl -X POST http://127.0.0.1:8080/v1/trim
 
 ## Roadmap & Platform Support
 
-- **Current (verified):** Linux x86\_64 (AVX-512 VNNI / AVX2+FMA) and optional NVIDIA GPU acceleration (auto-detected architecture).
+- **Verified in CI (5-target matrix):**
+  - **Linux x86\_64** (`AVX-512 VNNI` / `AVX2+FMA` + optional NVIDIA GPU acceleration)
+  - **Linux ARM64 / SBC** (`NEON` kernel + runtime `dotprod`/`fp16`/`i8mm`/`sve2` detection; Raspberry Pi 4/5, RK3588, Jetson Orin)
+  - **macOS Apple Silicon** (native `aarch64` NEON + `QoS` governor + unified-memory accounting)
+  - **Windows x86\_64 & Windows 11 ARM64** (MSVC build, loopback IPC, `EcoQoS` governor)
 - **Planned / seeking contributors:**
-  - **Apple Silicon (Metal)** — native unified-memory backend
-  - **AMD / Intel (ROCm / Vulkan)** — cross-vendor GPU acceleration
-  - **Windows** — MSVC build and named-pipe IPC parity
-  - **Additional architectures** — Qwen3 (QK-norm / MoE), Gemma 3, Phi-4-mini, Mistral
+  - **Apple Silicon Metal** GPU compute backend
+  - **AMD / Intel (Vulkan 1.3 / ROCm `hiprtc`)** GPU compute backends
+  - **NVRTC runtime JIT** (zero-`nvcc` binary distribution) & **`--parallel N`** batched multi-client decode
+  - **Full GPU forward parity** for Qwen3 (QK-norm / MoE), Gemma 3, Phi-4-mini, and Mistral (QK-norm already supported on CPU)
 
 ---
 
