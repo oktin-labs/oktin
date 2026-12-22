@@ -309,15 +309,23 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[cfg(any(not(unix), test))]
-fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<String> {
-    let mut buf = Vec::new();
-    let mut limited = io::Read::take(&mut *reader, (max_bytes + 1) as u64);
-    let _ = limited.read_until(b'\n', &mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "IPC auth line exceeds limit",
-        ));
+fn read_bounded_line(reader: &mut impl io::Read, max_bytes: usize) -> io::Result<String> {
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte)? {
+            0 => break,
+            _ if byte[0] == b'\n' => break,
+            _ => {
+                if buf.len() >= max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "IPC auth line exceeds limit",
+                    ));
+                }
+                buf.push(byte[0]);
+            }
+        }
     }
     Ok(String::from_utf8_lossy(&buf)
         .trim_end_matches(['\r', '\n'])
@@ -401,10 +409,9 @@ impl IpcServer {
         {
             let expected = format!("AUTH {}", self.auth_token);
             loop {
-                let (stream, _) = self.listener.accept()?;
+                let (mut stream, _) = self.listener.accept()?;
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let mut reader = BufReader::new(stream.try_clone()?);
-                if let Ok(line) = read_bounded_line(&mut reader, 256) {
+                if let Ok(line) = read_bounded_line(&mut stream, 256) {
                     if constant_time_eq(line.as_bytes(), expected.as_bytes()) {
                         let _ = stream.set_read_timeout(None);
                         return Ok(stream);
@@ -647,13 +654,15 @@ mod tests {
         assert!(!constant_time_eq(b"AUTH secret", b"AUTH secreX"));
         assert!(!constant_time_eq(b"AUTH short", b"AUTH longer"));
 
-        let mut ok_reader = BufReader::new(&b"AUTH abc123\r\n"[..]);
+        let mut ok_reader = &b"AUTH abc123\r\n{\"id\":\"1\"}\n"[..];
         assert_eq!(
             read_bounded_line(&mut ok_reader, 64).expect("ok"),
             "AUTH abc123"
         );
+        // Must not over-read past '\n' into the next NDJSON request.
+        assert_eq!(ok_reader, b"{\"id\":\"1\"}\n");
 
-        let mut huge_reader = BufReader::new(&b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"[..]);
+        let mut huge_reader = &b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"[..];
         assert!(read_bounded_line(&mut huge_reader, 16).is_err());
     }
 }
