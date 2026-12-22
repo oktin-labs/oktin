@@ -1,3 +1,7 @@
+<p>
+  <img src="assets/oktin-banner.svg" width="100%" alt="Oktin — Clean-Slate Local LLM Inference Runtime in Rust" />
+</p>
+
 # Oktin
 
 LLM inference in Rust with minimal setup and minimal memory footprint.

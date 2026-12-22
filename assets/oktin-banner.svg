@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1200 320" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Oktin — Clean-Slate Local LLM Inference Runtime in Rust">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0E1215"/>
+      <stop offset="60%" stop-color="#13191E"/>
+      <stop offset="100%" stop-color="#0E1215"/>
+    </linearGradient>
+    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F3EFE9" stop-opacity="0.0"/>
+      <stop offset="25%" stop-color="#F3EFE9" stop-opacity="0.35"/>
+      <stop offset="75%" stop-color="#F3EFE9" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#F3EFE9" stop-opacity="0.0"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#F3EFE9" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="14" fill="url(#bgGrad)" stroke="#262F37" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="318" rx="14" fill="url(#grid)"/>
+  <line x1="60" y1="1" x2="1140" y2="1" stroke="url(#accentLine)" stroke-width="1.5"/>
+
+  <!-- Geometric Octagon Aperture Logo Mark -->
+  <g transform="translate(54, 42)">
+    <polygon points="32,0 64,0 96,32 96,64 64,96 32,96 0,64 0,32"
+             fill="#161C21" stroke="#F3EFE9" stroke-width="2.5" stroke-linejoin="round"/>
+    <polygon points="38,18 58,18 78,38 78,58 58,78 38,78 18,58 18,38"
+             fill="none" stroke="#F3EFE9" stroke-opacity="0.45" stroke-width="1.5" stroke-linejoin="round"/>
+    <!-- Inner aperture diamond + core -->
+    <polygon points="48,26 70,48 48,70 26,48"
+             fill="none" stroke="#F3EFE9" stroke-width="2.2" stroke-linejoin="round"/>
+    <circle cx="48" cy="48" r="7" fill="#F3EFE9"/>
+    <!-- Corner ticks -->
+    <line x1="48" y1="0" x2="48" y2="11" stroke="#F3EFE9" stroke-width="2"/>
+    <line x1="48" y1="85" x2="48" y2="96" stroke="#F3EFE9" stroke-width="2"/>
+    <line x1="0" y1="48" x2="11" y2="48" stroke="#F3EFE9" stroke-width="2"/>
+    <line x1="85" y1="48" x2="96" y2="48" stroke="#F3EFE9" stroke-width="2"/>
+  </g>
+
+  <!-- Wordmark & Tagline -->
+  <g transform="translate(174, 44)">
+    <text x="0" y="54"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
+          font-size="54" font-weight="800" letter-spacing="6" fill="#F3EFE9">OKTIN</text>
+    <!-- Version Pill -->
+    <rect x="236" y="24" width="68" height="24" rx="12" fill="#1E262D" stroke="#39444E" stroke-width="1"/>
+    <text x="270" y="40" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="12" font-weight="600" fill="#F3EFE9">v0.1.1</text>
+
+    <text x="2" y="84"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
+          font-size="17" font-weight="400" fill="#A3ADB8">
+      Clean-Slate Local LLM Inference Runtime — Zero Wrappers, Zero Bloat
+    </text>
+  </g>
+
+  <!-- Divider -->
+  <line x1="54" y1="158" x2="1146" y2="158" stroke="#242D35" stroke-width="1"/>
+
+  <!-- 3 Advantage Metric Cards -->
+  <g transform="translate(54, 176)">
+    <!-- Card 1 -->
+    <rect x="0" y="0" width="348" height="78" rx="10" fill="#141A1F" stroke="#2A333C" stroke-width="1"/>
+    <text x="20" y="30"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
+          font-size="15" font-weight="700" fill="#F3EFE9">Zero-Copy SafeTensors &amp; .oktin</text>
+    <text x="20" y="54"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="12" fill="#A3ADB8">mmap + MADV_DONTNEED · no GGUF conversion</text>
+
+    <!-- Card 2 -->
+    <rect x="372" y="0" width="348" height="78" rx="10" fill="#141A1F" stroke="#2A333C" stroke-width="1"/>
+    <text x="392" y="30"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="15" font-weight="700" fill="#F3EFE9">169.6 tok/s (1.5B) · 91.4 (3B)</text>
+    <text x="392" y="54"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="12" fill="#A3ADB8">+18.6% / +13.5% vs llama-server · 6.1 ms TTFT</text>
+
+    <!-- Card 3 -->
+    <rect x="744" y="0" width="348" height="78" rx="10" fill="#141A1F" stroke="#2A333C" stroke-width="1"/>
+    <text x="764" y="30"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="15" font-weight="700" fill="#F3EFE9">288 MiB RSS · 0600 UDS</text>
+    <text x="764" y="54"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="12" fill="#A3ADB8">No open TCP ports · 2 MiB idle VRAM</text>
+  </g>
+
+  <!-- Language & Compute Stack Pills -->
+  <g transform="translate(54, 274)"
+     font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+     font-size="11.5" font-weight="600">
+    <text x="0" y="16" fill="#7D8893" font-size="11" letter-spacing="1">STACK</text>
+
+    <rect x="52" y="0" width="60" height="24" rx="5" fill="#1A2128" stroke="#313C46" stroke-width="1"/>
+    <text x="82" y="16" text-anchor="middle" fill="#F3EFE9">Rust</text>
+
+    <rect x="122" y="0" width="88" height="24" rx="5" fill="#1A2128" stroke="#313C46" stroke-width="1"/>
+    <text x="166" y="16" text-anchor="middle" fill="#F3EFE9">CUDA C++</text>
+
+    <rect x="220" y="0" width="132" height="24" rx="5" fill="#1A2128" stroke="#313C46" stroke-width="1"/>
+    <text x="286" y="16" text-anchor="middle" fill="#F3EFE9">Vulkan 1.3 GLSL</text>
+
+    <rect x="362" y="0" width="90" height="24" rx="5" fill="#1A2128" stroke="#313C46" stroke-width="1"/>
+    <text x="407" y="16" text-anchor="middle" fill="#F3EFE9">ROCm HIP</text>
+
+    <rect x="462" y="0" width="138" height="24" rx="5" fill="#1A2128" stroke="#313C46" stroke-width="1"/>
+    <text x="531" y="16" text-anchor="middle" fill="#F3EFE9">Metal MSL / Obj-C</text>
+
+    <rect x="610" y="0" width="218" height="24" rx="5" fill="#1A2128" stroke="#313C46" stroke-width="1"/>
+    <text x="719" y="16" text-anchor="middle" fill="#F3EFE9">x86_64 AVX-512 / ARM64 dotprod</text>
+
+    <text x="1092" y="16" text-anchor="end" fill="#7D8893" font-size="11">MIT OR Apache-2.0</text>
+  </g>
+</svg>
