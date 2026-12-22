@@ -333,6 +333,9 @@ mod tests {
         // Fingerprint mismatch rejected
         assert!(Q4CacheMmap::open(&path, fp ^ 1).is_err());
 
+        // Release mmap handle before rewriting the file (required on Windows).
+        drop(cache);
+
         // Corruption rejected via FNV-1a checksum
         let mut raw = fs::read(&path).unwrap();
         let last = raw.len() - 1;
