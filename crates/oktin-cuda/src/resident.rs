@@ -369,6 +369,62 @@ extern "C" {
         head_dim: i32,
         scale: f32,
     ) -> i32;
+    fn oktin_rope_kv_append_k8v4_g(
+        d_q: *mut f32,
+        d_k: *mut f32,
+        d_v: *const f32,
+        d_k_cache_q8: *mut i8,
+        d_v_cache_q4: *mut u8,
+        d_k_scales: *mut f32,
+        d_v_scales: *mut f32,
+        d_inv_freq: *const f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+    ) -> i32;
+    fn oktin_rope_kv_append_k8v4_batch(
+        d_q: *mut f32,
+        d_k: *mut f32,
+        d_v: *const f32,
+        d_k_cache_q8: *mut i8,
+        d_v_cache_q4: *mut u8,
+        d_k_scales: *mut f32,
+        d_v_scales: *mut f32,
+        d_inv_freq: *const f32,
+        batch_m: i32,
+        start_pos: i32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+    ) -> i32;
+    fn oktin_gqa_attention_kv_k8v4_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q4: *const u8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+    ) -> i32;
+    fn oktin_gqa_attention_kv_k8v4_batch(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q4: *const u8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out: *mut f32,
+        batch_m: i32,
+        start_pos: i32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+    ) -> i32;
     fn oktin_quantize_q8_g64_batch(
         d_x: *const f32,
         d_out_pairs: *mut c_void,
@@ -691,6 +747,7 @@ pub enum KvQuantMode {
     #[default]
     Bf16,
     Q8,
+    K8V4,
 }
 
 #[cfg(feature = "cuda")]
@@ -699,6 +756,7 @@ impl KvQuantMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "bf16" | "f16" => Some(Self::Bf16),
             "q8" | "int8" | "q8_0" => Some(Self::Q8),
+            "k8v4" | "q8q4" => Some(Self::K8V4),
             _ => None,
         }
     }
@@ -912,17 +970,30 @@ impl ResidentCudaEngine {
         kv_quant: KvQuantMode,
     ) -> Result<Self, CudaError> {
         let n_layers = layers.len();
-        let (kv_bytes, scale_bytes) = match kv_quant {
-            KvQuantMode::Bf16 => (cfg.max_seq * cfg.kv_dim * 2, 0),
-            KvQuantMode::Q8 => (cfg.max_seq * cfg.kv_dim, cfg.max_seq * cfg.num_kv_heads * 4),
+        let (k_bytes, v_bytes, scale_bytes) = match kv_quant {
+            KvQuantMode::Bf16 => (
+                cfg.max_seq * cfg.kv_dim * 2,
+                cfg.max_seq * cfg.kv_dim * 2,
+                0,
+            ),
+            KvQuantMode::Q8 => (
+                cfg.max_seq * cfg.kv_dim,
+                cfg.max_seq * cfg.kv_dim,
+                cfg.max_seq * cfg.num_kv_heads * 4,
+            ),
+            KvQuantMode::K8V4 => (
+                cfg.max_seq * cfg.kv_dim,
+                cfg.max_seq * (cfg.kv_dim / 2),
+                cfg.max_seq * cfg.num_kv_heads * 4,
+            ),
         };
         let mut k_caches = Vec::with_capacity(n_layers);
         let mut v_caches = Vec::with_capacity(n_layers);
         let mut k_scales = Vec::with_capacity(n_layers);
         let mut v_scales = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
-            k_caches.push(DeviceBuf::alloc(kv_bytes)?);
-            v_caches.push(DeviceBuf::alloc(kv_bytes)?);
+            k_caches.push(DeviceBuf::alloc(k_bytes)?);
+            v_caches.push(DeviceBuf::alloc(v_bytes)?);
             if scale_bytes > 0 {
                 k_scales.push(DeviceBuf::alloc(scale_bytes)?);
                 v_scales.push(DeviceBuf::alloc(scale_bytes)?);
@@ -1045,6 +1116,94 @@ impl ResidentCudaEngine {
         for l in &mut self.cpu_layers {
             l.clear();
         }
+    }
+
+    /// Re-allocates GPU KV cache buffers if they were previously released by `trim_memory()`.
+    pub fn ensure_kv_allocated(&mut self) -> Result<(), CudaError> {
+        let n_layers = self.layers.len();
+        if self.k_caches.len() == n_layers {
+            return Ok(());
+        }
+        let cfg = &self.cfg;
+        let (k_bytes, v_bytes, scale_bytes) = match self.kv_quant {
+            KvQuantMode::Bf16 => (
+                cfg.max_seq * cfg.kv_dim * 2,
+                cfg.max_seq * cfg.kv_dim * 2,
+                0,
+            ),
+            KvQuantMode::Q8 => (
+                cfg.max_seq * cfg.kv_dim,
+                cfg.max_seq * cfg.kv_dim,
+                cfg.max_seq * cfg.num_kv_heads * 4,
+            ),
+            KvQuantMode::K8V4 => (
+                cfg.max_seq * cfg.kv_dim,
+                cfg.max_seq * (cfg.kv_dim / 2),
+                cfg.max_seq * cfg.num_kv_heads * 4,
+            ),
+        };
+        self.k_caches.clear();
+        self.v_caches.clear();
+        self.k_scales.clear();
+        self.v_scales.clear();
+        for _ in 0..n_layers {
+            self.k_caches.push(DeviceBuf::alloc(k_bytes)?);
+            self.v_caches.push(DeviceBuf::alloc(v_bytes)?);
+            if scale_bytes > 0 {
+                self.k_scales.push(DeviceBuf::alloc(scale_bytes)?);
+                self.v_scales.push(DeviceBuf::alloc(scale_bytes)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reclaims ALL temporary working-set VRAM (prefill scratch, speculative verify logits,
+    /// captured CUDA graphs, and GPU KV caches) without unloading model weights or exiting.
+    /// Next request transparently re-allocates KV buffers and re-captures graphs.
+    pub fn trim_memory(&mut self) -> usize {
+        let mut reclaimed = 0usize;
+        if let Some(sc) = self.prefill_scratch.take() {
+            reclaimed += sc.b_tokens.bytes()
+                + sc.b_hidden.bytes()
+                + sc.b_normed.bytes()
+                + sc.b_q.bytes()
+                + sc.b_k.bytes()
+                + sc.b_v.bytes()
+                + sc.b_attn.bytes()
+                + sc.b_proj.bytes()
+                + sc.b_gate.bytes()
+                + sc.b_up.bytes()
+                + sc.b_x_pairs.bytes()
+                + sc.b_x_scales.bytes()
+                + sc.b_x_bias.bytes();
+        }
+        if let Some((_, buf)) = self.verify_logits.take() {
+            reclaimed += buf.bytes();
+        }
+        unsafe {
+            if !self.cuda_graph.is_null() || !self.cuda_graph_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(self.cuda_graph, self.cuda_graph_exec);
+                self.cuda_graph = std::ptr::null_mut();
+                self.cuda_graph_exec = std::ptr::null_mut();
+            }
+            if !self.cuda_graph_kv.is_null() || !self.cuda_graph_kv_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(self.cuda_graph_kv, self.cuda_graph_kv_exec);
+                self.cuda_graph_kv = std::ptr::null_mut();
+                self.cuda_graph_kv_exec = std::ptr::null_mut();
+            }
+            if !self.cuda_graph_head.is_null() || !self.cuda_graph_head_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(self.cuda_graph_head, self.cuda_graph_head_exec);
+                self.cuda_graph_head = std::ptr::null_mut();
+                self.cuda_graph_head_exec = std::ptr::null_mut();
+            }
+        }
+        reclaimed += self.kv_cache_bytes();
+        self.k_caches.clear();
+        self.v_caches.clear();
+        self.k_scales.clear();
+        self.v_scales.clear();
+        self.clear_kv();
+        reclaimed
     }
 
     pub fn total_vram_bytes(&self) -> usize {
@@ -1295,7 +1454,71 @@ impl ResidentCudaEngine {
                     }
                 }
 
-                if self.kv_quant == KvQuantMode::Q8 {
+                if self.kv_quant == KvQuantMode::K8V4 {
+                    chk(oktin_rope_kv_append_k8v4_g(
+                        self.d_q.as_f32_ptr(),
+                        self.d_k.as_f32_ptr(),
+                        self.d_v.as_f32_ptr(),
+                        self.k_caches[i].as_ptr() as *mut i8,
+                        self.v_caches[i].as_ptr() as *mut u8,
+                        self.k_scales[i].as_f32_ptr(),
+                        self.v_scales[i].as_f32_ptr(),
+                        self.d_inv_freq.as_f32_ptr(),
+                        cfg.num_heads as i32,
+                        cfg.num_kv_heads as i32,
+                        cfg.head_dim as i32,
+                        d_params,
+                    ))?;
+                    chk(oktin_gqa_attention_kv_k8v4_g(
+                        self.d_q.as_f32_ptr(),
+                        self.k_caches[i].as_ptr() as *const i8,
+                        self.v_caches[i].as_ptr() as *const u8,
+                        self.k_scales[i].as_f32_ptr() as *const f32,
+                        self.v_scales[i].as_f32_ptr() as *const f32,
+                        self.d_attn.as_f32_ptr(),
+                        cfg.num_heads as i32,
+                        cfg.num_kv_heads as i32,
+                        cfg.head_dim as i32,
+                        d_params,
+                        scale,
+                    ))?;
+                    if can_dp4a_q {
+                        if let Some((ow, os)) = layer.o_w.q4_ptrs() {
+                            chk(oktin_quantize_q8_g64(
+                                self.d_attn.as_f32_ptr(),
+                                self.d_x_pairs.as_ptr(),
+                                self.d_x_scales.as_f32_ptr(),
+                                self.d_x_bias.as_f32_ptr(),
+                                cfg.q_dim as i32,
+                            ))?;
+                            chk(oktin_q4_gemv_dp4a(
+                                ow,
+                                os,
+                                std::ptr::null(),
+                                self.d_x_pairs.as_ptr(),
+                                self.d_x_scales.as_f32_ptr(),
+                                self.d_x_bias.as_f32_ptr(),
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.q_dim as i32,
+                            ))?;
+                        } else {
+                            chk(layer.o_w.gemv(
+                                self.d_attn.as_f32_ptr(),
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.q_dim as i32,
+                            ))?;
+                        }
+                    } else {
+                        chk(layer.o_w.gemv(
+                            self.d_attn.as_f32_ptr(),
+                            self.d_proj.as_f32_ptr(),
+                            cfg.hidden as i32,
+                            cfg.q_dim as i32,
+                        ))?;
+                    }
+                } else if self.kv_quant == KvQuantMode::Q8 {
                     chk(oktin_rope_kv_append_q8_g(
                         self.d_q.as_f32_ptr(),
                         self.d_k.as_f32_ptr(),
@@ -1323,12 +1546,42 @@ impl ResidentCudaEngine {
                         d_params,
                         scale,
                     ))?;
-                    chk(layer.o_w.gemv(
-                        self.d_attn.as_f32_ptr(),
-                        self.d_proj.as_f32_ptr(),
-                        cfg.hidden as i32,
-                        cfg.q_dim as i32,
-                    ))?;
+                    if can_dp4a_q {
+                        if let Some((ow, os)) = layer.o_w.q4_ptrs() {
+                            chk(oktin_quantize_q8_g64(
+                                self.d_attn.as_f32_ptr(),
+                                self.d_x_pairs.as_ptr(),
+                                self.d_x_scales.as_f32_ptr(),
+                                self.d_x_bias.as_f32_ptr(),
+                                cfg.q_dim as i32,
+                            ))?;
+                            chk(oktin_q4_gemv_dp4a(
+                                ow,
+                                os,
+                                std::ptr::null(),
+                                self.d_x_pairs.as_ptr(),
+                                self.d_x_scales.as_f32_ptr(),
+                                self.d_x_bias.as_f32_ptr(),
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.q_dim as i32,
+                            ))?;
+                        } else {
+                            chk(layer.o_w.gemv(
+                                self.d_attn.as_f32_ptr(),
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.q_dim as i32,
+                            ))?;
+                        }
+                    } else {
+                        chk(layer.o_w.gemv(
+                            self.d_attn.as_f32_ptr(),
+                            self.d_proj.as_f32_ptr(),
+                            cfg.hidden as i32,
+                            cfg.q_dim as i32,
+                        ))?;
+                    }
                 } else {
                     chk(oktin_rope_kv_append_g(
                         self.d_q.as_f32_ptr(),
@@ -2041,7 +2294,20 @@ impl ResidentCudaEngine {
 
     /// True batched GPU prefill: reads every layer's weights ONCE per chunk of up to 64 prompt tokens.
     fn prefill_batch_gpu(&mut self, tokens: &[u32], start_pos: usize) -> Result<u32, CudaError> {
-        const PREFILL_CHUNK: usize = 64;
+        Ok(self
+            .prefill_batch_gpu_cancellable(tokens, start_pos, &mut || false)?
+            .unwrap_or(0))
+    }
+
+    /// Batched GPU prefill that checks `is_cancelled()` between chunks so long prompts abort
+    /// cleanly on Ctrl+C / SSE disconnect without reallocating `PrefillScratch`.
+    fn prefill_batch_gpu_cancellable(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<u32>, CudaError> {
+        const PREFILL_CHUNK: usize = 32;
         let chk = |rc: i32| {
             if rc == 0 {
                 Ok(())
@@ -2061,7 +2327,7 @@ impl ResidentCudaEngine {
         let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let total = tokens.len().min(cfg.max_seq.saturating_sub(start_pos));
         if total == 0 {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let max_m = total.min(PREFILL_CHUNK);
         let needs_alloc = match self.prefill_scratch {
@@ -2092,6 +2358,9 @@ impl ResidentCudaEngine {
 
         let mut offset = 0usize;
         while offset < total {
+            if is_cancelled() {
+                return Ok(None);
+            }
             let m = (total - offset).min(PREFILL_CHUNK);
             let cur_pos = start_pos + offset;
             let chunk = &tokens[offset..offset + m];
@@ -2205,7 +2474,37 @@ impl ResidentCudaEngine {
                             cfg.kv_dim as i32,
                         ))?;
                     }
-                    if self.kv_quant == KvQuantMode::Q8 {
+                    if self.kv_quant == KvQuantMode::K8V4 {
+                        chk(oktin_rope_kv_append_k8v4_batch(
+                            b_q.as_f32_ptr(),
+                            b_k.as_f32_ptr(),
+                            b_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *mut i8,
+                            self.v_caches[i].as_ptr() as *mut u8,
+                            self.k_scales[i].as_f32_ptr(),
+                            self.v_scales[i].as_f32_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            m as i32,
+                            cur_pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                        ))?;
+                        chk(oktin_gqa_attention_kv_k8v4_batch(
+                            b_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const u8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
+                            b_attn.as_f32_ptr(),
+                            m as i32,
+                            cur_pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            scale,
+                        ))?;
+                    } else if self.kv_quant == KvQuantMode::Q8 {
                         chk(oktin_rope_kv_append_q8_batch(
                             b_q.as_f32_ptr(),
                             b_k.as_f32_ptr(),
@@ -2485,10 +2784,10 @@ impl ResidentCudaEngine {
                         chk(oktin_cuda_stream_sync(self.decode_stream))?;
                     }
                 }
-                return Ok(next_tok);
+                return Ok(Some(next_tok));
             }
         }
-        Ok(0)
+        Ok(None)
     }
 
     /// Runs a single token forward pass entirely inside GPU VRAM and returns the greedy next token ID.
@@ -2515,6 +2814,10 @@ impl ResidentCudaEngine {
                 Err(CudaError::KernelError(rc))
             }
         };
+        self.ensure_kv_allocated()?;
+        unsafe {
+            oktin_cuda_set_active_stream(self.decode_stream);
+        }
         let cfg = &self.cfg;
         let tid = (token_id as usize) % cfg.vocab;
         let seq_len = (pos + 1).min(cfg.max_seq);
@@ -2591,52 +2894,148 @@ impl ResidentCudaEngine {
                     ))?;
                 }
 
-                chk(oktin_rope_apply(
-                    self.d_q.as_f32_ptr(),
-                    cfg.num_heads as i32,
-                    cfg.head_dim as i32,
-                    pos as i32,
-                    cfg.rope_theta,
-                ))?;
-                chk(oktin_rope_apply(
-                    self.d_k.as_f32_ptr(),
-                    cfg.num_kv_heads as i32,
-                    cfg.head_dim as i32,
-                    pos as i32,
-                    cfg.rope_theta,
-                ))?;
+                match self.kv_quant {
+                    KvQuantMode::K8V4 => {
+                        chk(oktin_rope_kv_append_k8v4_batch(
+                            self.d_q.as_f32_ptr(),
+                            self.d_k.as_f32_ptr(),
+                            self.d_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *mut i8,
+                            self.v_caches[i].as_ptr() as *mut u8,
+                            self.k_scales[i].as_f32_ptr(),
+                            self.v_scales[i].as_f32_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            1,
+                            pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                        ))?;
+                        chk(oktin_gqa_attention_kv_k8v4_batch(
+                            self.d_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const u8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
+                            self.d_attn.as_f32_ptr(),
+                            1,
+                            pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            scale,
+                        ))?;
+                    }
+                    KvQuantMode::Q8 => {
+                        chk(oktin_rope_kv_append_q8_batch(
+                            self.d_q.as_f32_ptr(),
+                            self.d_k.as_f32_ptr(),
+                            self.d_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *mut i8,
+                            self.v_caches[i].as_ptr() as *mut i8,
+                            self.k_scales[i].as_f32_ptr(),
+                            self.v_scales[i].as_f32_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            1,
+                            pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                        ))?;
+                        chk(oktin_gqa_attention_kv_q8_batch(
+                            self.d_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const i8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
+                            self.d_attn.as_f32_ptr(),
+                            1,
+                            pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            scale,
+                        ))?;
+                    }
+                    KvQuantMode::Bf16 => {
+                        chk(oktin_rope_apply(
+                            self.d_q.as_f32_ptr(),
+                            cfg.num_heads as i32,
+                            cfg.head_dim as i32,
+                            pos as i32,
+                            cfg.rope_theta,
+                        ))?;
+                        chk(oktin_rope_apply(
+                            self.d_k.as_f32_ptr(),
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            pos as i32,
+                            cfg.rope_theta,
+                        ))?;
 
-                chk(oktin_kv_append_bf16(
-                    self.k_caches[i].as_ptr(),
-                    self.d_k.as_f32_ptr(),
-                    pos as i32,
-                    cfg.kv_dim as i32,
-                ))?;
-                chk(oktin_kv_append_bf16(
-                    self.v_caches[i].as_ptr(),
-                    self.d_v.as_f32_ptr(),
-                    pos as i32,
-                    cfg.kv_dim as i32,
-                ))?;
+                        chk(oktin_kv_append_bf16(
+                            self.k_caches[i].as_ptr(),
+                            self.d_k.as_f32_ptr(),
+                            pos as i32,
+                            cfg.kv_dim as i32,
+                        ))?;
+                        chk(oktin_kv_append_bf16(
+                            self.v_caches[i].as_ptr(),
+                            self.d_v.as_f32_ptr(),
+                            pos as i32,
+                            cfg.kv_dim as i32,
+                        ))?;
 
-                chk(oktin_gqa_attention_kv_bf16(
-                    self.d_q.as_f32_ptr(),
-                    self.k_caches[i].as_ptr(),
-                    self.v_caches[i].as_ptr(),
-                    self.d_attn.as_f32_ptr(),
-                    cfg.num_heads as i32,
-                    cfg.num_kv_heads as i32,
-                    cfg.head_dim as i32,
-                    seq_len as i32,
-                    scale,
-                ))?;
+                        chk(oktin_gqa_attention_kv_bf16(
+                            self.d_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr(),
+                            self.v_caches[i].as_ptr(),
+                            self.d_attn.as_f32_ptr(),
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            seq_len as i32,
+                            scale,
+                        ))?;
+                    }
+                }
 
-                chk(layer.o_w.gemv(
-                    self.d_attn.as_f32_ptr(),
-                    self.d_proj.as_f32_ptr(),
-                    cfg.hidden as i32,
-                    cfg.q_dim as i32,
-                ))?;
+                if cfg.q_dim.is_multiple_of(64) {
+                    if let Some((ow, os)) = layer.o_w.q4_ptrs() {
+                        chk(oktin_quantize_q8_g64(
+                            self.d_attn.as_f32_ptr(),
+                            self.d_x_pairs.as_ptr(),
+                            self.d_x_scales.as_f32_ptr(),
+                            self.d_x_bias.as_f32_ptr(),
+                            cfg.q_dim as i32,
+                        ))?;
+                        chk(oktin_q4_gemv_dp4a(
+                            ow,
+                            os,
+                            std::ptr::null(),
+                            self.d_x_pairs.as_ptr(),
+                            self.d_x_scales.as_f32_ptr(),
+                            self.d_x_bias.as_f32_ptr(),
+                            self.d_proj.as_f32_ptr(),
+                            cfg.hidden as i32,
+                            cfg.q_dim as i32,
+                        ))?;
+                    } else {
+                        chk(layer.o_w.gemv(
+                            self.d_attn.as_f32_ptr(),
+                            self.d_proj.as_f32_ptr(),
+                            cfg.hidden as i32,
+                            cfg.q_dim as i32,
+                        ))?;
+                    }
+                } else {
+                    chk(layer.o_w.gemv(
+                        self.d_attn.as_f32_ptr(),
+                        self.d_proj.as_f32_ptr(),
+                        cfg.hidden as i32,
+                        cfg.q_dim as i32,
+                    ))?;
+                }
                 chk(oktin_add_inplace_f32(
                     self.d_hidden.as_f32_ptr(),
                     self.d_proj.as_f32_ptr(),
@@ -2968,7 +3367,37 @@ impl ResidentCudaEngine {
                         cfg.kv_dim as i32,
                     ))?;
                 }
-                if self.kv_quant == KvQuantMode::Q8 {
+                if self.kv_quant == KvQuantMode::K8V4 {
+                    chk(oktin_rope_kv_append_k8v4_batch(
+                        sc.b_q.as_f32_ptr(),
+                        sc.b_k.as_f32_ptr(),
+                        sc.b_v.as_f32_ptr(),
+                        self.k_caches[i].as_ptr() as *mut i8,
+                        self.v_caches[i].as_ptr() as *mut u8,
+                        self.k_scales[i].as_f32_ptr(),
+                        self.v_scales[i].as_f32_ptr(),
+                        self.d_inv_freq.as_f32_ptr(),
+                        m as i32,
+                        start_pos as i32,
+                        cfg.num_heads as i32,
+                        cfg.num_kv_heads as i32,
+                        cfg.head_dim as i32,
+                    ))?;
+                    chk(oktin_gqa_attention_kv_k8v4_batch(
+                        sc.b_q.as_f32_ptr(),
+                        self.k_caches[i].as_ptr() as *const i8,
+                        self.v_caches[i].as_ptr() as *const u8,
+                        self.k_scales[i].as_f32_ptr() as *const f32,
+                        self.v_scales[i].as_f32_ptr() as *const f32,
+                        sc.b_attn.as_f32_ptr(),
+                        m as i32,
+                        start_pos as i32,
+                        cfg.num_heads as i32,
+                        cfg.num_kv_heads as i32,
+                        cfg.head_dim as i32,
+                        scale,
+                    ))?;
+                } else if self.kv_quant == KvQuantMode::Q8 {
                     chk(oktin_rope_kv_append_q8_batch(
                         sc.b_q.as_f32_ptr(),
                         sc.b_k.as_f32_ptr(),
@@ -3252,6 +3681,8 @@ impl ResidentCudaEngine {
                 oktin_core::speculative::SpeculativeStats::default(),
             ));
         }
+        self.ensure_kv_allocated()?;
+        draft.ensure_kv_allocated()?;
         let k = draft_k.clamp(1, 8);
         let max_len = self.cfg.max_seq.min(draft.cfg.max_seq);
 
@@ -3431,6 +3862,27 @@ impl ResidentCudaEngine {
         prompt_tokens: &[u32],
         max_new_tokens: usize,
         eos_token_id: Option<u32>,
+        on_token: F,
+    ) -> Result<(usize, usize, usize), CudaError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_stream_with_cancel(
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            &mut || false,
+            on_token,
+        )
+    }
+
+    /// Generates tokens with mid-chunk prefill cancellation support.
+    pub fn generate_stream_with_cancel<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        is_cancelled: &mut dyn FnMut() -> bool,
         mut on_token: F,
     ) -> Result<(usize, usize, usize), CudaError>
     where
@@ -3439,6 +3891,7 @@ impl ResidentCudaEngine {
         if prompt_tokens.is_empty() {
             return Ok((0, 0, 0));
         }
+        self.ensure_kv_allocated()?;
 
         // Prevent silent truncation/hang if prompt approaches or exceeds max_seq
         let effective_prompt: &[u32] = if prompt_tokens.len() >= self.cfg.max_seq {
@@ -3468,11 +3921,22 @@ impl ResidentCudaEngine {
         let last_prompt_idx = effective_prompt.len().saturating_sub(1);
         let mut next_tok = 0u32;
         if new_prefill >= 4 && self.cpu_layers.is_empty() {
-            next_tok = self.prefill_batch_gpu(&effective_prompt[common_len..], common_len)?;
+            let Some(tok) = self.prefill_batch_gpu_cancellable(
+                &effective_prompt[common_len..],
+                common_len,
+                is_cancelled,
+            )?
+            else {
+                return Ok((common_len, 0, 0));
+            };
+            next_tok = tok;
             self.cached_tokens
                 .extend_from_slice(&effective_prompt[common_len..]);
         } else {
             for (idx, &tok) in effective_prompt.iter().enumerate().skip(common_len) {
+                if is_cancelled() {
+                    return Ok((common_len, idx.saturating_sub(common_len), 0));
+                }
                 if idx >= self.cfg.max_seq {
                     break;
                 }

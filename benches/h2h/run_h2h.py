@@ -132,7 +132,8 @@ def main():
         if new_file:
             w.writerow(
                 ["label", "engine", "device", "quant", "run", "tokens", "ttft_ms",
-                 "decode_tps", "first_request_ttft_ms", "vram_mib", "rss_mb"]
+                 "decode_tps", "first_request_ttft_ms", "vram_mib", "rss_mb",
+                 "itl_p50_ms", "itl_p95_ms", "itl_p99_ms", "jitter_p99_p50"]
             )
         for run in range(1, args.runs + 1):
             t0, times = measure(args)
@@ -141,9 +142,20 @@ def main():
                 continue
             ttft = (times[0] - t0) * 1000
             tps = (len(times) - 1) / (times[-1] - times[0])
-            print(f"[{args.label}] run {run}: {len(times)} tok, TTFT {ttft:.1f} ms, decode {tps:.2f} tok/s")
+            deltas = sorted((times[i] - times[i - 1]) * 1000 for i in range(1, len(times)))
+            def pct(p):
+                idx = min(len(deltas) - 1, max(0, int(round((p / 100.0) * (len(deltas) - 1)))))
+                return deltas[idx]
+            p50, p95, p99 = pct(50), pct(95), pct(99)
+            jitter = (p99 / p50) if p50 > 0 else float("nan")
+            print(
+                f"[{args.label}] run {run}: {len(times)} tok, TTFT {ttft:.1f} ms, "
+                f"decode {tps:.2f} tok/s, ITL p50/p95/p99 {p50:.2f}/{p95:.2f}/{p99:.2f} ms "
+                f"(jitter {jitter:.2f}x)"
+            )
             w.writerow([args.label, args.engine, args.device, args.quant, run, len(times),
-                        f"{ttft:.1f}", f"{tps:.2f}", f"{cold_ttft:.1f}", args.vram, args.rss])
+                        f"{ttft:.1f}", f"{tps:.2f}", f"{cold_ttft:.1f}", args.vram, args.rss,
+                        f"{p50:.2f}", f"{p95:.2f}", f"{p99:.2f}", f"{jitter:.2f}"])
 
 
 if __name__ == "__main__":

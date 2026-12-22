@@ -3,6 +3,56 @@
 #include <math.h>
 #include <stdint.h>
 
+// Portable BF16 <-> FP32 helpers: hardware intrinsics on Ampere+ (sm_80+),
+// exact IEEE-754 bit conversion on Turing (sm_75) and earlier.
+__device__ __forceinline__ float oktin_bf16_to_f32(__nv_bfloat16 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat162float(v);
+#else
+    uint16_t raw = *reinterpret_cast<const uint16_t*>(&v);
+    return __uint_as_float((uint32_t)raw << 16);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 oktin_f32_to_bf16(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __float2bfloat16(v);
+#else
+    uint32_t bits = __float_as_uint(v);
+    uint32_t lsb = (bits >> 16) & 1u;
+    uint16_t raw = (uint16_t)((bits + 0x7FFFu + lsb) >> 16);
+    __nv_bfloat16 out;
+    *reinterpret_cast<uint16_t*>(&out) = raw;
+    return out;
+#endif
+}
+
+__device__ __forceinline__ float2 oktin_bf162_to_f32x2(__nv_bfloat162 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat1622float2(v);
+#else
+    return make_float2(oktin_bf16_to_f32(v.x), oktin_bf16_to_f32(v.y));
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void oktin_cp_async_u128(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem_addr = (uint32_t)__cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}
+__device__ __forceinline__ void oktin_cp_async_u64(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem_addr = (uint32_t)__cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}
+__device__ __forceinline__ void oktin_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+template <int N>
+__device__ __forceinline__ void oktin_cp_async_wait_group() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+#endif
+
 extern "C" {
 
 int oktin_cuda_device_count() {
@@ -138,7 +188,7 @@ __global__ void kernel_bf16_rmsnorm(
 
     float inv_rms = rsqrtf((sdata[0] / (float)hidden) + eps);
     for (int i = tid; i < hidden; i += blockDim.x) {
-        float w = __bfloat162float(weight[i]);
+        float w = oktin_bf16_to_f32(weight[i]);
         row_out[i] = row_x[i] * inv_rms * w;
     }
 }
@@ -180,7 +230,7 @@ __global__ void kernel_bf16_gemv_matmul(
 
     float sum = 0.0f;
     for (int col = threadIdx.x; col < in_dim; col += blockDim.x) {
-        sum += __bfloat162float(w_row[col]) * x_row[col];
+        sum += oktin_bf16_to_f32(w_row[col]) * x_row[col];
     }
 
     // Warp reduction
@@ -437,7 +487,7 @@ __global__ void kernel_gqa_attention_kv_bf16(
 
         float dot = 0.0f;
         for (int i = 0; i < n_items; ++i) {
-            dot = fmaf(q_reg[i], __bfloat162float(__ldg(&k_head[lane + i * 32])), dot);
+            dot = fmaf(q_reg[i], oktin_bf16_to_f32(__ldg(&k_head[lane + i * 32])), dot);
         }
         for (int offset = 16; offset > 0; offset >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
@@ -449,7 +499,7 @@ __global__ void kernel_gqa_attention_kv_bf16(
         float exp_cur = __expf(score - new_max);
 
         for (int i = 0; i < n_items; ++i) {
-            acc[i] = fmaf(exp_cur, __bfloat162float(__ldg(&v_head[lane + i * 32])), acc[i] * exp_old);
+            acc[i] = fmaf(exp_cur, oktin_bf16_to_f32(__ldg(&v_head[lane + i * 32])), acc[i] * exp_old);
         }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
         max_w = new_max;
@@ -624,7 +674,7 @@ __global__ void kernel_embed_lookup_bf16(
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < hidden) {
-        out[i] = __bfloat162float(table[(size_t)token_id * hidden + i]);
+        out[i] = oktin_bf16_to_f32(table[(size_t)token_id * hidden + i]);
     }
 }
 
@@ -653,7 +703,7 @@ __global__ void kernel_add_bf16_bias(
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        dst[i] += __bfloat162float(bias[i]);
+        dst[i] += oktin_bf16_to_f32(bias[i]);
     }
 }
 
@@ -712,7 +762,7 @@ __global__ void kernel_kv_append_bf16(
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < kv_dim) {
-        cache[(size_t)pos * kv_dim + i] = __float2bfloat16(src[i]);
+        cache[(size_t)pos * kv_dim + i] = oktin_f32_to_bf16(src[i]);
     }
 }
 
@@ -742,13 +792,13 @@ __global__ void kernel_bf16_gemv_fast(
     const __nv_bfloat162* w2 = (const __nv_bfloat162*)w_row;
     const float2* x2 = (const float2*)x;
     for (int col = lane; col < vec_dim; col += 32) {
-        float2 wf = __bfloat1622float2(w2[col]);
+        float2 wf = oktin_bf162_to_f32x2(w2[col]);
         float2 xf = x2[col];
         sum = fmaf(wf.x, xf.x, sum);
         sum = fmaf(wf.y, xf.y, sum);
     }
     if ((in_dim & 1) && lane == 0) {
-        sum = fmaf(__bfloat162float(w_row[in_dim - 1]), x[in_dim - 1], sum);
+        sum = fmaf(oktin_bf16_to_f32(w_row[in_dim - 1]), x[in_dim - 1], sum);
     }
 
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -802,7 +852,7 @@ __global__ void kernel_q4_gemv_fast(
     float sum = 0.0f;
     for (int col4 = lane; col4 < packed_u32; col4 += 32) {
         uint32_t p = __ldg(&w_u32[col4]);
-        float s = __bfloat162float(__ldg(&s_row[col4 >> 3]));
+        float s = oktin_bf16_to_f32(__ldg(&s_row[col4 >> 3]));
         float4 a = __ldg(&x4[col4 * 2]);
         float4 b = __ldg(&x4[col4 * 2 + 1]);
 
@@ -965,7 +1015,7 @@ __global__ void kernel_q4_gemm_dp4a_prefill(
         int w_hi0 = (int)((pw.x >> 4) & 0x0F0F0F0Fu);
         int w_lo1 = (int)(pw.y & 0x0F0F0F0Fu);
         int w_hi1 = (int)((pw.y >> 4) & 0x0F0F0F0Fu);
-        float sw = __bfloat162float(__ldg(&s_row[g]));
+        float sw = oktin_bf16_to_f32(__ldg(&s_row[g]));
 
         for (int t = 0; t < m_cnt; ++t) {
             int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
@@ -991,6 +1041,147 @@ __global__ void kernel_q4_gemm_dp4a_prefill(
     }
 }
 
+// Double-buffered cp.async DP4A prefill GEMM (Ampere+ sm_80+; clean fallback on < sm_80).
+// Overlaps global->shared weight loads with INT4xINT8 __dp4a math across M_TILE=8 tokens.
+__global__ void kernel_q4_gemm_dp4a_prefill_async(
+    const uint8_t* __restrict__ weight_q4,    // [out_dim, in_dim / 2]
+    const __nv_bfloat16* __restrict__ scales, // [out_dim, in_dim / 64]
+    const int2* __restrict__ x_pairs,         // [batch_m, in_dim / 8]
+    const float* __restrict__ x_scales,       // [batch_m, in_dim / 64]
+    const float* __restrict__ x_bias,         // [batch_m, in_dim / 64]
+    float* __restrict__ out,                  // [batch_m, out_dim]
+    int batch_m,
+    int out_dim,
+    int in_dim
+) {
+    int warp_in_block = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + warp_in_block;
+    int m0 = blockIdx.y * 8;
+    if (row >= out_dim || m0 >= batch_m) return;
+    int m_cnt = (batch_m - m0 < 8) ? (batch_m - m0) : 8;
+
+    int packed_u64 = in_dim >> 4; // 8 bytes = 16 Q4 weights per uint2
+    int groups_per_row = in_dim >> 6;
+    const uint2* w_u64 = (const uint2*)(weight_q4 + (size_t)row * (in_dim >> 1));
+    const __nv_bfloat16* s_row = scales + (size_t)row * groups_per_row;
+    const int4* x_i4 = (const int4*)x_pairs;
+    int i4_stride = packed_u64;
+    bool is_group_leader = ((lane & 3) == 0);
+
+    float sums[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint2 s_w[2][4][32];
+    int n_steps = (packed_u64 + 31) >> 5;
+    int stage = 0;
+
+    // Prologue: issue 8-byte async load for step 0
+    if (n_steps > 0) {
+        int col8 = lane;
+        if (col8 < packed_u64) {
+            oktin_cp_async_u64(&s_w[0][warp_in_block][lane], &w_u64[col8]);
+        }
+        oktin_cp_async_commit();
+    }
+
+    for (int step = 0; step < n_steps; ++step) {
+        int next_stage = stage ^ 1;
+        int next_col8 = (step + 1) * 32 + lane;
+        bool has_next = (step + 1 < n_steps);
+        if (has_next && next_col8 < packed_u64) {
+            oktin_cp_async_u64(&s_w[next_stage][warp_in_block][lane], &w_u64[next_col8]);
+        }
+        oktin_cp_async_commit();
+        oktin_cp_async_wait_group<1>();
+
+        int col8 = step * 32 + lane;
+        if (col8 < packed_u64) {
+            int g = col8 >> 2;
+            uint2 pw = s_w[stage][warp_in_block][lane];
+            int w_lo0 = (int)(pw.x & 0x0F0F0F0Fu);
+            int w_hi0 = (int)((pw.x >> 4) & 0x0F0F0F0Fu);
+            int w_lo1 = (int)(pw.y & 0x0F0F0F0Fu);
+            int w_hi1 = (int)((pw.y >> 4) & 0x0F0F0F0Fu);
+            float sw = oktin_bf16_to_f32(__ldg(&s_row[g]));
+
+            for (int t = 0; t < m_cnt; ++t) {
+                int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
+                int dot = __dp4a(w_lo0, xv.x, 0);
+                dot = __dp4a(w_hi0, xv.y, dot);
+                dot = __dp4a(w_lo1, xv.z, dot);
+                dot = __dp4a(w_hi1, xv.w, dot);
+                size_t xg = (size_t)(m0 + t) * groups_per_row + g;
+                float xs = __ldg(&x_scales[xg]);
+                float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
+                sums[t] = fmaf((float)dot * xs + xb, sw, sums[t]);
+            }
+        }
+        stage = next_stage;
+    }
+    oktin_cp_async_wait_group<0>();
+#else
+    for (int col8 = lane; col8 < packed_u64; col8 += 32) {
+        int g = col8 >> 2;
+        uint2 pw = __ldg(&w_u64[col8]);
+        int w_lo0 = (int)(pw.x & 0x0F0F0F0Fu);
+        int w_hi0 = (int)((pw.x >> 4) & 0x0F0F0F0Fu);
+        int w_lo1 = (int)(pw.y & 0x0F0F0F0Fu);
+        int w_hi1 = (int)((pw.y >> 4) & 0x0F0F0F0Fu);
+        float sw = oktin_bf16_to_f32(__ldg(&s_row[g]));
+
+        for (int t = 0; t < m_cnt; ++t) {
+            int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
+            int dot = __dp4a(w_lo0, xv.x, 0);
+            dot = __dp4a(w_hi0, xv.y, dot);
+            dot = __dp4a(w_lo1, xv.z, dot);
+            dot = __dp4a(w_hi1, xv.w, dot);
+            size_t xg = (size_t)(m0 + t) * groups_per_row + g;
+            float xs = __ldg(&x_scales[xg]);
+            float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
+            sums[t] = fmaf((float)dot * xs + xb, sw, sums[t]);
+        }
+    }
+#endif
+
+    for (int t = 0; t < m_cnt; ++t) {
+        float v = sums[t];
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffff, v, off);
+        }
+        if (lane == 0) {
+            out[(size_t)(m0 + t) * out_dim + row] = v;
+        }
+    }
+}
+
+int oktin_q4_gemm_dp4a_prefill_async(
+    const uint8_t* d_weight_q4,
+    const void* d_scales_bf16,
+    const void* d_x_pairs,
+    const float* d_x_scales,
+    const float* d_x_bias,
+    float* d_out,
+    int batch_m,
+    int out_dim,
+    int in_dim
+) {
+    int warps_per_block = 4;
+    dim3 grid((out_dim + warps_per_block - 1) / warps_per_block, (batch_m + 7) / 8);
+    kernel_q4_gemm_dp4a_prefill_async<<<grid, warps_per_block * 32, 0, decode_stream()>>>(
+        d_weight_q4,
+        (const __nv_bfloat16*)d_scales_bf16,
+        (const int2*)d_x_pairs,
+        d_x_scales,
+        d_x_bias,
+        d_out,
+        batch_m,
+        out_dim,
+        in_dim
+    );
+    return (int)cudaGetLastError();
+}
+
 int oktin_q4_gemm_dp4a_prefill(
     const uint8_t* d_weight_q4,
     const void* d_scales_bf16,
@@ -1002,6 +1193,12 @@ int oktin_q4_gemm_dp4a_prefill(
     int out_dim,
     int in_dim
 ) {
+    if (in_dim >= 512 && (in_dim & 255) == 0 && batch_m >= 8) {
+        return oktin_q4_gemm_dp4a_prefill_async(
+            d_weight_q4, d_scales_bf16, d_x_pairs, d_x_scales, d_x_bias,
+            d_out, batch_m, out_dim, in_dim
+        );
+    }
     int warps_per_block = 4;
     dim3 grid((out_dim + warps_per_block - 1) / warps_per_block, (batch_m + 7) / 8);
     kernel_q4_gemm_dp4a_prefill<<<grid, warps_per_block * 32, 0, decode_stream()>>>(
@@ -1042,7 +1239,7 @@ __global__ void kernel_q4_gemm_prefill(
         float sums[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         for (int col4 = lane; col4 < packed_u32; col4 += 32) {
             uint32_t p = __ldg(&w_u32[col4]);
-            float s = __bfloat162float(__ldg(&s_row[col4 >> 3]));
+            float s = oktin_bf16_to_f32(__ldg(&s_row[col4 >> 3]));
             float w0 = (float)((int)( p        & 0x0F) - 8) * s;
             float w1 = (float)((int)((p >>  4) & 0x0F) - 8) * s;
             float w2 = (float)((int)((p >>  8) & 0x0F) - 8) * s;
@@ -1116,7 +1313,7 @@ __global__ void kernel_embed_lookup_bf16_g(
     if (i < hidden) {
         int tid = d_params[0] % vocab;
         if (tid < 0) tid += vocab;
-        out[i] = __bfloat162float(table[(size_t)tid * hidden + i]);
+        out[i] = oktin_bf16_to_f32(table[(size_t)tid * hidden + i]);
     }
 }
 
@@ -1151,7 +1348,7 @@ __global__ void kernel_embed_lookup_q4_g(
         int groups_per_row = hidden >> 6;
         uint8_t byte = table_q4[(size_t)tid * packed_per_row + (i >> 1)];
         int q = (i & 1) ? (((byte >> 4) & 0x0F) - 8) : ((byte & 0x0F) - 8);
-        float s = __bfloat162float(scales_bf16[(size_t)tid * groups_per_row + (i >> 6)]);
+        float s = oktin_bf16_to_f32(scales_bf16[(size_t)tid * groups_per_row + (i >> 6)]);
         out[i] = (float)q * s;
     }
 }
@@ -1240,7 +1437,7 @@ __global__ void kernel_kv_append_bf16_g(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < kv_dim) {
         int pos = d_params[1];
-        cache[(size_t)pos * kv_dim + i] = __float2bfloat16(src[i]);
+        cache[(size_t)pos * kv_dim + i] = oktin_f32_to_bf16(src[i]);
     }
 }
 
@@ -1299,7 +1496,7 @@ __global__ void kernel_gqa_attention_kv_bf16_g(
 
         float dot = 0.0f;
         for (int i = 0; i < n_items; ++i) {
-            dot = fmaf(q_reg[i], __bfloat162float(__ldg(&k_head[lane + i * 32])), dot);
+            dot = fmaf(q_reg[i], oktin_bf16_to_f32(__ldg(&k_head[lane + i * 32])), dot);
         }
         for (int offset = 16; offset > 0; offset >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
@@ -1311,7 +1508,7 @@ __global__ void kernel_gqa_attention_kv_bf16_g(
         float exp_cur = __expf(score - new_max);
 
         for (int i = 0; i < n_items; ++i) {
-            acc[i] = fmaf(exp_cur, __bfloat162float(__ldg(&v_head[lane + i * 32])), acc[i] * exp_old);
+            acc[i] = fmaf(exp_cur, oktin_bf16_to_f32(__ldg(&v_head[lane + i * 32])), acc[i] * exp_old);
         }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
         max_w = new_max;
@@ -1425,7 +1622,7 @@ __global__ void kernel_gqa_attention_kv_bf16_q8_g(
 
         float dot = 0.0f;
         for (int i = 0; i < n_items; ++i) {
-            dot = fmaf(q_reg[i], __bfloat162float(__ldg(&k_head[lane + i * 32])), dot);
+            dot = fmaf(q_reg[i], oktin_bf16_to_f32(__ldg(&k_head[lane + i * 32])), dot);
         }
         for (int offset = 16; offset > 0; offset >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
@@ -1437,7 +1634,7 @@ __global__ void kernel_gqa_attention_kv_bf16_q8_g(
         float exp_cur = __expf(score - new_max);
 
         for (int i = 0; i < n_items; ++i) {
-            acc[i] = fmaf(exp_cur, __bfloat162float(__ldg(&v_head[lane + i * 32])), acc[i] * exp_old);
+            acc[i] = fmaf(exp_cur, oktin_bf16_to_f32(__ldg(&v_head[lane + i * 32])), acc[i] * exp_old);
         }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
         max_w = new_max;
@@ -1687,7 +1884,7 @@ __global__ void kernel_q4_gemv_dp4a(
         dot0 = __dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xv.y, dot0);
         dot0 = __dp4a((int)(p0.y & 0x0F0F0F0Fu), xv.z, dot0);
         dot0 = __dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xv.w, dot0);
-        float sw0 = __bfloat162float(__ldg(&s0[g]));
+        float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
         sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
 
         if (has_row1) {
@@ -1696,7 +1893,7 @@ __global__ void kernel_q4_gemv_dp4a(
             dot1 = __dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xv.y, dot1);
             dot1 = __dp4a((int)(p1.y & 0x0F0F0F0Fu), xv.z, dot1);
             dot1 = __dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xv.w, dot1);
-            float sw1 = __bfloat162float(__ldg(&s1[g]));
+            float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
             sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
         }
     }
@@ -1707,8 +1904,89 @@ __global__ void kernel_q4_gemv_dp4a(
     }
     if (lane == 0) {
         if (bias != nullptr) {
-            sum0 += __bfloat162float(__ldg(&bias[row0]));
-            if (has_row1) sum1 += __bfloat162float(__ldg(&bias[row1]));
+            sum0 += oktin_bf16_to_f32(__ldg(&bias[row0]));
+            if (has_row1) sum1 += oktin_bf16_to_f32(__ldg(&bias[row1]));
+        }
+        out[row0] = sum0;
+        if (has_row1) out[row1] = sum1;
+    }
+}
+
+// 128-bit (uint4) coalesced Q4_G64 x Q8_G64 DP4A GEMV: 32 Q4 weights per load.
+__global__ void kernel_q4_gemv_dp4a_u128(
+    const uint8_t* __restrict__ weight_q4,
+    const __nv_bfloat16* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ bias, // nullable
+    const int2* __restrict__ x_pairs,
+    const float* __restrict__ x_scales,
+    const float* __restrict__ x_bias,
+    float* __restrict__ out,
+    int out_dim,
+    int in_dim
+) {
+    int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int row0 = warp_global * 2;
+    if (row0 >= out_dim) return;
+    int row1 = row0 + 1;
+    bool has_row1 = (row1 < out_dim);
+
+    int packed_u128 = in_dim >> 5; // 16 bytes = 32 weights per uint4
+    int groups_per_row = in_dim >> 6;
+    size_t row_bytes = (size_t)(in_dim >> 1);
+    const uint4* w0 = (const uint4*)(weight_q4 + (size_t)row0 * row_bytes);
+    const __nv_bfloat16* s0 = scales + (size_t)row0 * groups_per_row;
+    const uint4* w1 = has_row1 ? (const uint4*)(weight_q4 + (size_t)row1 * row_bytes) : w0;
+    const __nv_bfloat16* s1 = has_row1 ? (scales + (size_t)row1 * groups_per_row) : s0;
+    const int4* x_i4 = (const int4*)x_pairs;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    bool is_group_leader = ((lane & 1) == 0);
+
+    for (int col16 = lane; col16 < packed_u128; col16 += 32) {
+        int col8_a = col16 * 2;
+        int g = col16 >> 1; // 2 uint4 per 64-weight group
+        int4 xva = __ldg(&x_i4[col8_a]);
+        int4 xvb = __ldg(&x_i4[col8_a + 1]);
+        float xs = __ldg(&x_scales[g]);
+        float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
+
+        uint4 p0 = __ldg(&w0[col16]);
+        int dot0 = __dp4a((int)(p0.x & 0x0F0F0F0Fu), xva.x, 0);
+        dot0 = __dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xva.y, dot0);
+        dot0 = __dp4a((int)(p0.y & 0x0F0F0F0Fu), xva.z, dot0);
+        dot0 = __dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xva.w, dot0);
+        dot0 = __dp4a((int)(p0.z & 0x0F0F0F0Fu), xvb.x, dot0);
+        dot0 = __dp4a((int)((p0.z >> 4) & 0x0F0F0F0Fu), xvb.y, dot0);
+        dot0 = __dp4a((int)(p0.w & 0x0F0F0F0Fu), xvb.z, dot0);
+        dot0 = __dp4a((int)((p0.w >> 4) & 0x0F0F0F0Fu), xvb.w, dot0);
+        float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
+        sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
+
+        if (has_row1) {
+            uint4 p1 = __ldg(&w1[col16]);
+            int dot1 = __dp4a((int)(p1.x & 0x0F0F0F0Fu), xva.x, 0);
+            dot1 = __dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xva.y, dot1);
+            dot1 = __dp4a((int)(p1.y & 0x0F0F0F0Fu), xva.z, dot1);
+            dot1 = __dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xva.w, dot1);
+            dot1 = __dp4a((int)(p1.z & 0x0F0F0F0Fu), xvb.x, dot1);
+            dot1 = __dp4a((int)((p1.z >> 4) & 0x0F0F0F0Fu), xvb.y, dot1);
+            dot1 = __dp4a((int)(p1.w & 0x0F0F0F0Fu), xvb.z, dot1);
+            dot1 = __dp4a((int)((p1.w >> 4) & 0x0F0F0F0Fu), xvb.w, dot1);
+            float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
+            sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        sum0 += __shfl_down_sync(0xffffffff, sum0, off);
+        sum1 += __shfl_down_sync(0xffffffff, sum1, off);
+    }
+    if (lane == 0) {
+        if (bias != nullptr) {
+            sum0 += oktin_bf16_to_f32(__ldg(&bias[row0]));
+            if (has_row1) sum1 += oktin_bf16_to_f32(__ldg(&bias[row1]));
         }
         out[row0] = sum0;
         if (has_row1) out[row1] = sum1;
@@ -1729,17 +2007,33 @@ int oktin_q4_gemv_dp4a(
     int warps_needed = (out_dim + 1) / 2;
     int warps_per_block = 4;
     int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
-    kernel_q4_gemv_dp4a<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
-        d_weight_q4,
-        (const __nv_bfloat16*)d_scales_bf16,
-        (const __nv_bfloat16*)d_bias_bf16,
-        (const int2*)d_x_pairs,
-        d_x_scales,
-        d_x_bias,
-        d_out,
-        out_dim,
-        in_dim
-    );
+    // Dispatch u128 only when all 32 warp lanes stay busy on every iteration
+    // (32 lanes * 32 weights/uint4 = 1024). Keeps hidden=1536 (1.5B) on uint2.
+    if ((in_dim & 1023) == 0 && in_dim >= 1024) {
+        kernel_q4_gemv_dp4a_u128<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
+            d_weight_q4,
+            (const __nv_bfloat16*)d_scales_bf16,
+            (const __nv_bfloat16*)d_bias_bf16,
+            (const int2*)d_x_pairs,
+            d_x_scales,
+            d_x_bias,
+            d_out,
+            out_dim,
+            in_dim
+        );
+    } else {
+        kernel_q4_gemv_dp4a<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
+            d_weight_q4,
+            (const __nv_bfloat16*)d_scales_bf16,
+            (const __nv_bfloat16*)d_bias_bf16,
+            (const int2*)d_x_pairs,
+            d_x_scales,
+            d_x_bias,
+            d_out,
+            out_dim,
+            in_dim
+        );
+    }
     return (int)cudaGetLastError();
 }
 
@@ -1807,7 +2101,7 @@ __global__ void kernel_q4_gemv_qkv_dp4a(
         dot0 = __dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xv.y, dot0);
         dot0 = __dp4a((int)(p0.y & 0x0F0F0F0Fu), xv.z, dot0);
         dot0 = __dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xv.w, dot0);
-        float sw0 = __bfloat162float(__ldg(&s0[g]));
+        float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
         sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
 
         if (has_row1) {
@@ -1816,7 +2110,7 @@ __global__ void kernel_q4_gemv_qkv_dp4a(
             dot1 = __dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xv.y, dot1);
             dot1 = __dp4a((int)(p1.y & 0x0F0F0F0Fu), xv.z, dot1);
             dot1 = __dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xv.w, dot1);
-            float sw1 = __bfloat162float(__ldg(&s1[g]));
+            float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
             sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
         }
     }
@@ -1827,8 +2121,8 @@ __global__ void kernel_q4_gemv_qkv_dp4a(
     }
     if (lane == 0) {
         if (b_base != nullptr) {
-            sum0 += __bfloat162float(__ldg(&b_base[local_row]));
-            if (has_row1) sum1 += __bfloat162float(__ldg(&b_base[local_row1]));
+            sum0 += oktin_bf16_to_f32(__ldg(&b_base[local_row]));
+            if (has_row1) sum1 += oktin_bf16_to_f32(__ldg(&b_base[local_row1]));
         }
         out_base[local_row] = sum0;
         if (has_row1) out_base[local_row1] = sum1;
@@ -1898,14 +2192,14 @@ __global__ void kernel_q4_gemv_swiglu_dp4a(
         dg = __dp4a((int)((pg.x >> 4) & 0x0F0F0F0Fu), xv.y, dg);
         dg = __dp4a((int)(pg.y & 0x0F0F0F0Fu), xv.z, dg);
         dg = __dp4a((int)((pg.y >> 4) & 0x0F0F0F0Fu), xv.w, dg);
-        sum_g = fmaf((float)dg * xs + xb, __bfloat162float(__ldg(&sg[g])), sum_g);
+        sum_g = fmaf((float)dg * xs + xb, oktin_bf16_to_f32(__ldg(&sg[g])), sum_g);
 
         uint2 pu = __ldg(&wu[col8]);
         int du = __dp4a((int)(pu.x & 0x0F0F0F0Fu), xv.x, 0);
         du = __dp4a((int)((pu.x >> 4) & 0x0F0F0F0Fu), xv.y, du);
         du = __dp4a((int)(pu.y & 0x0F0F0F0Fu), xv.z, du);
         du = __dp4a((int)((pu.y >> 4) & 0x0F0F0F0Fu), xv.w, du);
-        sum_u = fmaf((float)du * xs + xb, __bfloat162float(__ldg(&su[g])), sum_u);
+        sum_u = fmaf((float)du * xs + xb, oktin_bf16_to_f32(__ldg(&su[g])), sum_u);
     }
 
     for (int off = 16; off > 0; off >>= 1) {
@@ -1976,7 +2270,7 @@ __global__ void kernel_residual_add_rmsnorm(
 
     float inv_rms = sdata[0];
     for (int i = tid; i < dim; i += blockDim.x) {
-        row_out[i] = row_h[i] * inv_rms * __bfloat162float(weight[i]);
+        row_out[i] = row_h[i] * inv_rms * oktin_bf16_to_f32(weight[i]);
     }
 }
 
@@ -2040,7 +2334,7 @@ __global__ void kernel_residual_add_rmsnorm_q8(
 
     float inv_rms = s_warp[0];
     for (int i = tid; i < dim; i += blockDim.x) {
-        s_normed[i] = hidden[i] * inv_rms * __bfloat162float(weight[i]);
+        s_normed[i] = hidden[i] * inv_rms * oktin_bf16_to_f32(weight[i]);
     }
     __syncthreads();
 
@@ -2147,10 +2441,10 @@ __global__ void kernel_rope_kv_append_g(
         kp[idx] = r0;
         kp[idx + half] = r1;
         size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
-        k_cache[base + idx] = __float2bfloat16(r0);
-        k_cache[base + idx + half] = __float2bfloat16(r1);
-        v_cache[base + idx] = __float2bfloat16(vp[idx]);
-        v_cache[base + idx + half] = __float2bfloat16(vp[idx + half]);
+        k_cache[base + idx] = oktin_f32_to_bf16(r0);
+        k_cache[base + idx + half] = oktin_f32_to_bf16(r1);
+        v_cache[base + idx] = oktin_f32_to_bf16(vp[idx]);
+        v_cache[base + idx + half] = oktin_f32_to_bf16(vp[idx + half]);
     }
 }
 
@@ -2269,7 +2563,7 @@ __global__ void kernel_embed_lookup_q4_batch(
     int groups_per_row = hidden >> 6;
     uint8_t byte = table_q4[(size_t)tid * packed_per_row + (i >> 1)];
     int q = (i & 1) ? (((byte >> 4) & 0x0F) - 8) : ((byte & 0x0F) - 8);
-    float s = __bfloat162float(scales_bf16[(size_t)tid * groups_per_row + (i >> 6)]);
+    float s = oktin_bf16_to_f32(scales_bf16[(size_t)tid * groups_per_row + (i >> 6)]);
     out[(size_t)m * hidden + i] = (float)q * s;
 }
 
@@ -2296,7 +2590,7 @@ __global__ void kernel_embed_lookup_bf16_batch(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= batch_m || i >= hidden) return;
     int tid = (int)(tokens[m] % (uint32_t)vocab);
-    out[(size_t)m * hidden + i] = __bfloat162float(table[(size_t)tid * hidden + i]);
+    out[(size_t)m * hidden + i] = oktin_bf16_to_f32(table[(size_t)tid * hidden + i]);
 }
 
 int oktin_embed_lookup_bf16_batch(
@@ -2319,7 +2613,7 @@ __global__ void kernel_add_bf16_bias_batch(
     int m = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (m < batch_m && i < dim) {
-        dst[(size_t)m * dim + i] += __bfloat162float(__ldg(&bias[i]));
+        dst[(size_t)m * dim + i] += oktin_bf16_to_f32(__ldg(&bias[i]));
     }
 }
 
@@ -2375,10 +2669,10 @@ __global__ void kernel_rope_kv_append_batch(
         kp[idx] = r0;
         kp[idx + half] = r1;
         size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
-        k_cache[base + idx] = __float2bfloat16(r0);
-        k_cache[base + idx + half] = __float2bfloat16(r1);
-        v_cache[base + idx] = __float2bfloat16(vp[idx]);
-        v_cache[base + idx + half] = __float2bfloat16(vp[idx + half]);
+        k_cache[base + idx] = oktin_f32_to_bf16(r0);
+        k_cache[base + idx + half] = oktin_f32_to_bf16(r1);
+        v_cache[base + idx] = oktin_f32_to_bf16(vp[idx]);
+        v_cache[base + idx + half] = oktin_f32_to_bf16(vp[idx + half]);
     }
 }
 
@@ -2450,7 +2744,7 @@ __global__ void kernel_gqa_attention_kv_bf16_batch(
 
         float dot = 0.0f;
         for (int i = 0; i < n_items; ++i) {
-            dot = fmaf(q_reg[i], __bfloat162float(__ldg(&k_head[lane + i * 32])), dot);
+            dot = fmaf(q_reg[i], oktin_bf16_to_f32(__ldg(&k_head[lane + i * 32])), dot);
         }
         for (int offset = 16; offset > 0; offset >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
@@ -2462,7 +2756,7 @@ __global__ void kernel_gqa_attention_kv_bf16_batch(
         float exp_cur = __expf(score - new_max);
 
         for (int i = 0; i < n_items; ++i) {
-            acc[i] = fmaf(exp_cur, __bfloat162float(__ldg(&v_head[lane + i * 32])), acc[i] * exp_old);
+            acc[i] = fmaf(exp_cur, oktin_bf16_to_f32(__ldg(&v_head[lane + i * 32])), acc[i] * exp_old);
         }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
         max_w = new_max;
@@ -2702,7 +2996,8 @@ int oktin_rope_kv_append_q8_batch(
     int num_heads, int num_kv_heads, int head_dim
 ) {
     int half = head_dim >> 1;
-    if (half <= 0 || batch_m <= 0) return 0;
+    if (batch_m <= 0) return 0;
+    if (half <= 0 || half > 256) return -1;
     dim3 grid(num_heads + num_kv_heads, batch_m);
     kernel_rope_kv_append_q8_batch<<<grid, half, 0, decode_stream()>>>(
         d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
@@ -3001,7 +3296,7 @@ __global__ void kernel_gqa_attention_kv_bf16_flash_batch(
         for (int r = warp_id; r < tile_len; r += NUM_WARPS) {
             float dot = 0.0f;
             for (int i = 0; i < n_items; ++i) {
-                dot = fmaf(q_reg[i], __bfloat162float(s_k[r][lane + i * 32]), dot);
+                dot = fmaf(q_reg[i], oktin_bf16_to_f32(s_k[r][lane + i * 32]), dot);
             }
             for (int offset = 16; offset > 0; offset >>= 1) {
                 dot += __shfl_xor_sync(0xffffffff, dot, offset);
@@ -3011,7 +3306,7 @@ __global__ void kernel_gqa_attention_kv_bf16_flash_batch(
             float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
             float exp_cur = __expf(score - new_max);
             for (int i = 0; i < n_items; ++i) {
-                acc[i] = fmaf(exp_cur, __bfloat162float(s_v[r][lane + i * 32]), acc[i] * exp_old);
+                acc[i] = fmaf(exp_cur, oktin_bf16_to_f32(s_v[r][lane + i * 32]), acc[i] * exp_old);
             }
             sum_w = fmaf(sum_w, exp_old, exp_cur);
             max_w = new_max;
@@ -3063,6 +3358,427 @@ int oktin_gqa_attention_kv_bf16_flash_batch(
         d_q,
         (const __nv_bfloat16*)d_k_cache_bf16,
         (const __nv_bfloat16*)d_v_cache_bf16,
+        d_out, batch_m, start_pos, num_heads, num_kv_heads, head_dim, scale
+    );
+    return (int)cudaGetLastError();
+}
+
+// =============================================================================
+// Oktin v0.1.1: Hybrid k8v4 KV Cache kernels (K in INT8, V in packed INT4)
+// Shrinks KV cache VRAM to 1.5 bytes/element (62.5% smaller than BF16, 25% smaller than Q8).
+// =============================================================================
+
+__global__ void kernel_rope_kv_append_k8v4_g(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    int8_t* __restrict__ k_cache_q8,
+    uint8_t* __restrict__ v_cache_q4,
+    float* __restrict__ k_scales,
+    float* __restrict__ v_scales,
+    const float* __restrict__ inv_freq,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    const int* __restrict__ d_params // [token_id, pos, seq_len]
+) {
+    int pos = d_params[1];
+    int b = blockIdx.x;
+    int idx = threadIdx.x;
+    int half = head_dim >> 1;
+    if (idx >= half) return;
+
+    float angle = (float)pos * __ldg(&inv_freq[idx]);
+    float sin_a, cos_a;
+    __sincosf(angle, &sin_a, &cos_a);
+
+    if (b < num_heads) {
+        float* qh = q + (size_t)b * head_dim;
+        float x0 = qh[idx];
+        float x1 = qh[idx + half];
+        qh[idx] = x0 * cos_a - x1 * sin_a;
+        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+    } else {
+        int kh = b - num_heads;
+        if (kh >= num_kv_heads) return;
+        __shared__ float s_max_k[8];
+        __shared__ float s_max_v[8];
+        int kv_dim = num_kv_heads * head_dim;
+        int v_stride = num_kv_heads * half;
+        float* kp = k + (size_t)kh * head_dim;
+        const float* vp = v + (size_t)kh * head_dim;
+        float x0 = kp[idx];
+        float x1 = kp[idx + half];
+        float r0 = x0 * cos_a - x1 * sin_a;
+        float r1 = x1 * cos_a + x0 * sin_a;
+        kp[idx] = r0;
+        kp[idx + half] = r1;
+        float v0 = vp[idx];
+        float v1 = vp[idx + half];
+
+        float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
+        float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
+        float ks = km * (1.0f / 127.0f);
+        float vs = vm * (1.0f / 7.0f);
+        float iks = (km > 0.0f) ? (127.0f / km) : 0.0f;
+        float ivs = (vm > 0.0f) ? (7.0f / vm) : 0.0f;
+
+        size_t k_base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
+        k_cache_q8[k_base + idx] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+        k_cache_q8[k_base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+
+        int qv0 = max(-8, min(7, __float2int_rn(v0 * ivs))) + 8;
+        int qv1 = max(-8, min(7, __float2int_rn(v1 * ivs))) + 8;
+        size_t v_base = (size_t)pos * v_stride + (size_t)kh * half;
+        v_cache_q4[v_base + idx] = (uint8_t)((qv0 & 0x0F) | ((qv1 & 0x0F) << 4));
+
+        if (idx == 0) {
+            size_t s_idx = (size_t)pos * num_kv_heads + (size_t)kh;
+            k_scales[s_idx] = ks;
+            v_scales[s_idx] = vs;
+        }
+    }
+}
+
+int oktin_rope_kv_append_k8v4_g(
+    float* d_q, float* d_k, const float* d_v,
+    int8_t* d_k_cache_q8, uint8_t* d_v_cache_q4,
+    float* d_k_scales, float* d_v_scales,
+    const float* d_inv_freq,
+    int num_heads, int num_kv_heads, int head_dim, const int* d_params
+) {
+    int half = head_dim >> 1;
+    if (half <= 0 || half > 256) return -1;
+    kernel_rope_kv_append_k8v4_g<<<num_heads + num_kv_heads, half, 0, decode_stream()>>>(
+        d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+        d_inv_freq, num_heads, num_kv_heads, head_dim, d_params
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_rope_kv_append_k8v4_batch(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    int8_t* __restrict__ k_cache_q8,
+    uint8_t* __restrict__ v_cache_q4,
+    float* __restrict__ k_scales,
+    float* __restrict__ v_scales,
+    const float* __restrict__ inv_freq,
+    int batch_m,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim
+) {
+    int b = blockIdx.x;
+    int m = blockIdx.y;
+    int idx = threadIdx.x;
+    int half = head_dim >> 1;
+    if (m >= batch_m || idx >= half) return;
+
+    int pos = start_pos + m;
+    float angle = (float)pos * __ldg(&inv_freq[idx]);
+    float sin_a, cos_a;
+    __sincosf(angle, &sin_a, &cos_a);
+
+    if (b < num_heads) {
+        int q_dim = num_heads * head_dim;
+        float* qh = q + (size_t)m * q_dim + (size_t)b * head_dim;
+        float x0 = qh[idx];
+        float x1 = qh[idx + half];
+        qh[idx] = x0 * cos_a - x1 * sin_a;
+        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+    } else {
+        int kh = b - num_heads;
+        if (kh >= num_kv_heads) return;
+        __shared__ float s_max_k[8];
+        __shared__ float s_max_v[8];
+        int kv_dim = num_kv_heads * head_dim;
+        int v_stride = num_kv_heads * half;
+        float* kp = k + (size_t)m * kv_dim + (size_t)kh * head_dim;
+        const float* vp = v + (size_t)m * kv_dim + (size_t)kh * head_dim;
+        float x0 = kp[idx];
+        float x1 = kp[idx + half];
+        float r0 = x0 * cos_a - x1 * sin_a;
+        float r1 = x1 * cos_a + x0 * sin_a;
+        kp[idx] = r0;
+        kp[idx + half] = r1;
+        float v0 = vp[idx];
+        float v1 = vp[idx + half];
+
+        float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
+        float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
+        float ks = km * (1.0f / 127.0f);
+        float vs = vm * (1.0f / 7.0f);
+        float iks = (km > 0.0f) ? (127.0f / km) : 0.0f;
+        float ivs = (vm > 0.0f) ? (7.0f / vm) : 0.0f;
+
+        size_t k_base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
+        k_cache_q8[k_base + idx] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+        k_cache_q8[k_base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+
+        int qv0 = max(-8, min(7, __float2int_rn(v0 * ivs))) + 8;
+        int qv1 = max(-8, min(7, __float2int_rn(v1 * ivs))) + 8;
+        size_t v_base = (size_t)pos * v_stride + (size_t)kh * half;
+        v_cache_q4[v_base + idx] = (uint8_t)((qv0 & 0x0F) | ((qv1 & 0x0F) << 4));
+
+        if (idx == 0) {
+            size_t s_idx = (size_t)pos * num_kv_heads + (size_t)kh;
+            k_scales[s_idx] = ks;
+            v_scales[s_idx] = vs;
+        }
+    }
+}
+
+int oktin_rope_kv_append_k8v4_batch(
+    float* d_q, float* d_k, const float* d_v,
+    int8_t* d_k_cache_q8, uint8_t* d_v_cache_q4,
+    float* d_k_scales, float* d_v_scales,
+    const float* d_inv_freq,
+    int batch_m, int start_pos,
+    int num_heads, int num_kv_heads, int head_dim
+) {
+    int half = head_dim >> 1;
+    if (batch_m <= 0) return 0;
+    if (half <= 0 || half > 256) return -1;
+    dim3 grid(num_heads + num_kv_heads, batch_m);
+    kernel_rope_kv_append_k8v4_batch<<<grid, half, 0, decode_stream()>>>(
+        d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+        d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_gqa_attention_kv_k8v4_g(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache_q8,
+    const uint8_t* __restrict__ v_cache_q4,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    const int* __restrict__ d_params,
+    float scale
+) {
+    constexpr int NUM_WARPS = 8;
+    constexpr int MAX_ITEMS = 8;
+    int seq_len = d_params[2];
+    int h = blockIdx.x;
+    if (h >= num_heads) return;
+
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int half = head_dim >> 1;
+    int kv_group = num_heads / num_kv_heads;
+    int kv_h = h / (kv_group > 0 ? kv_group : 1);
+    int kv_stride = num_kv_heads * head_dim;
+    int v_stride = num_kv_heads * half;
+    const float* q_head = q + (size_t)h * head_dim;
+
+    float q_reg[MAX_ITEMS];
+    float acc[MAX_ITEMS];
+    int n_items = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        q_reg[n_items] = __ldg(&q_head[d]);
+        acc[n_items] = 0.0f;
+        n_items++;
+    }
+
+    float max_w = -1e30f;
+    float sum_w = 0.0f;
+    for (int t = warp_id; t < seq_len; t += NUM_WARPS) {
+        const int8_t* k_head = k_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+        const uint8_t* v_head = v_cache_q4 + (size_t)t * v_stride + (size_t)kv_h * half;
+        size_t s_idx = (size_t)t * num_kv_heads + (size_t)kv_h;
+        float ks = __ldg(&k_scales[s_idx]);
+        float vs = __ldg(&v_scales[s_idx]);
+
+        float dot = 0.0f;
+        for (int i = 0; i < n_items; ++i) {
+            dot = fmaf(q_reg[i], (float)__ldg(&k_head[lane + i * 32]) * ks, dot);
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float new_max = fmaxf(max_w, score);
+        float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
+        float exp_cur = __expf(score - new_max);
+        for (int i = 0; i < n_items; ++i) {
+            int d = lane + i * 32;
+            uint8_t packed = __ldg(&v_head[(d < half) ? d : (d - half)]);
+            int qv = (d < half) ? ((int)(packed & 0x0F) - 8) : ((int)((packed >> 4) & 0x0F) - 8);
+            acc[i] = fmaf(exp_cur * vs, (float)qv, acc[i] * exp_old);
+        }
+        sum_w = fmaf(sum_w, exp_old, exp_cur);
+        max_w = new_max;
+    }
+
+    __shared__ float s_max[NUM_WARPS];
+    __shared__ float s_sum[NUM_WARPS];
+    __shared__ float s_acc[NUM_WARPS][256];
+    if (lane == 0) {
+        s_max[warp_id] = max_w;
+        s_sum[warp_id] = sum_w;
+    }
+    for (int i = 0; i < n_items; ++i) {
+        s_acc[warp_id][lane + i * 32] = acc[i];
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        float g_max = -1e30f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
+        }
+        float g_sum = 0.0f;
+        float g_acc = 0.0f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float alpha = __expf(s_max[w] - g_max);
+                g_sum += s_sum[w] * alpha;
+                g_acc += s_acc[w][tid] * alpha;
+            }
+        }
+        out[(size_t)h * head_dim + tid] = (g_sum > 0.0f) ? (g_acc / g_sum) : 0.0f;
+    }
+}
+
+int oktin_gqa_attention_kv_k8v4_g(
+    const float* d_q,
+    const int8_t* d_k_cache_q8,
+    const uint8_t* d_v_cache_q4,
+    const float* d_k_scales,
+    const float* d_v_scales,
+    float* d_out,
+    int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
+) {
+    kernel_gqa_attention_kv_k8v4_g<<<num_heads, 256, 0, decode_stream()>>>(
+        d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales, d_out,
+        num_heads, num_kv_heads, head_dim, d_params, scale
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_gqa_attention_kv_k8v4_batch(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache_q8,
+    const uint8_t* __restrict__ v_cache_q4,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int batch_m,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    float scale
+) {
+    constexpr int NUM_WARPS = 8;
+    constexpr int MAX_ITEMS = 8;
+    int h = blockIdx.x;
+    int m = blockIdx.y;
+    if (h >= num_heads || m >= batch_m) return;
+
+    int seq_len = start_pos + m + 1;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int half = head_dim >> 1;
+    int kv_group = num_heads / num_kv_heads;
+    int kv_h = h / (kv_group > 0 ? kv_group : 1);
+    int q_dim = num_heads * head_dim;
+    int kv_stride = num_kv_heads * head_dim;
+    int v_stride = num_kv_heads * half;
+    const float* q_head = q + (size_t)m * q_dim + (size_t)h * head_dim;
+
+    float q_reg[MAX_ITEMS];
+    float acc[MAX_ITEMS];
+    int n_items = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        q_reg[n_items] = __ldg(&q_head[d]);
+        acc[n_items] = 0.0f;
+        n_items++;
+    }
+
+    float max_w = -1e30f;
+    float sum_w = 0.0f;
+    for (int t = warp_id; t < seq_len; t += NUM_WARPS) {
+        const int8_t* k_head = k_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+        const uint8_t* v_head = v_cache_q4 + (size_t)t * v_stride + (size_t)kv_h * half;
+        size_t s_idx = (size_t)t * num_kv_heads + (size_t)kv_h;
+        float ks = __ldg(&k_scales[s_idx]);
+        float vs = __ldg(&v_scales[s_idx]);
+
+        float dot = 0.0f;
+        for (int i = 0; i < n_items; ++i) {
+            dot = fmaf(q_reg[i], (float)__ldg(&k_head[lane + i * 32]) * ks, dot);
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float new_max = fmaxf(max_w, score);
+        float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
+        float exp_cur = __expf(score - new_max);
+        for (int i = 0; i < n_items; ++i) {
+            int d = lane + i * 32;
+            uint8_t packed = __ldg(&v_head[(d < half) ? d : (d - half)]);
+            int qv = (d < half) ? ((int)(packed & 0x0F) - 8) : ((int)((packed >> 4) & 0x0F) - 8);
+            acc[i] = fmaf(exp_cur * vs, (float)qv, acc[i] * exp_old);
+        }
+        sum_w = fmaf(sum_w, exp_old, exp_cur);
+        max_w = new_max;
+    }
+
+    __shared__ float s_max[NUM_WARPS];
+    __shared__ float s_sum[NUM_WARPS];
+    __shared__ float s_acc[NUM_WARPS][256];
+    if (lane == 0) {
+        s_max[warp_id] = max_w;
+        s_sum[warp_id] = sum_w;
+    }
+    for (int i = 0; i < n_items; ++i) {
+        s_acc[warp_id][lane + i * 32] = acc[i];
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        float g_max = -1e30f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
+        }
+        float g_sum = 0.0f;
+        float g_acc = 0.0f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float alpha = __expf(s_max[w] - g_max);
+                g_sum += s_sum[w] * alpha;
+                g_acc += s_acc[w][tid] * alpha;
+            }
+        }
+        out[(size_t)m * q_dim + (size_t)h * head_dim + tid] = (g_sum > 0.0f) ? (g_acc / g_sum) : 0.0f;
+    }
+}
+
+int oktin_gqa_attention_kv_k8v4_batch(
+    const float* d_q,
+    const int8_t* d_k_cache_q8,
+    const uint8_t* d_v_cache_q4,
+    const float* d_k_scales,
+    const float* d_v_scales,
+    float* d_out,
+    int batch_m, int start_pos,
+    int num_heads, int num_kv_heads, int head_dim, float scale
+) {
+    if (batch_m <= 0) return 0;
+    dim3 grid(num_heads, batch_m);
+    kernel_gqa_attention_kv_k8v4_batch<<<grid, 256, 0, decode_stream()>>>(
+        d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
         d_out, batch_m, start_pos, num_heads, num_kv_heads, head_dim, scale
     );
     return (int)cudaGetLastError();

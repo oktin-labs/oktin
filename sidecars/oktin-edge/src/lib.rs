@@ -4,8 +4,9 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct TenantProfile {
@@ -313,6 +314,41 @@ fn handle_http_connection(
         return Ok(());
     }
 
+    // Route: POST /v1/trim
+    if method == "POST" && path == "/v1/trim" {
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let _ = ipc.send_request(&Request {
+            id: "edge-trim".to_string(),
+            method: Method::Trim,
+            model: None,
+            prompt: None,
+            target_id: None,
+        });
+        let resp_line = ipc.read_line().ok().flatten().unwrap_or_default();
+        let reclaimed = resp_line
+            .split("\"reclaimed_bytes\":")
+            .nth(1)
+            .and_then(|s| s.trim_end_matches('}').trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let body = format!("{{\"status\":\"trimmed\",\"reclaimed_bytes\":{reclaimed}}}");
+        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+        return Ok(());
+    }
+
     // Route: GET /v1/models
     if method == "GET" && path == "/v1/models" {
         let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
@@ -348,7 +384,7 @@ fn handle_http_connection(
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
         let body = format!("{{\"object\":\"list\",\"data\":{models_json},\"created\":{now}}}");
         write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
@@ -476,12 +512,68 @@ fn handle_http_connection(
 
             let created = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs();
             let model_escaped = oktin_ipc::escape_json(model.as_deref().unwrap_or("oktin-default"));
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
+
+            // Background disconnect watcher so mid-prefill client aborts send InferCancel
+            // immediately instead of waiting until the first token write fails.
+            let stream_done = Arc::new(AtomicBool::new(false));
+            if let Ok(watch_stream) = stream.try_clone() {
+                let _ = watch_stream.set_read_timeout(Some(Duration::from_millis(25)));
+                let done_flag = Arc::clone(&stream_done);
+                let sock_path = gw.oktin_socket().to_path_buf();
+                let watch_req_id = req_id.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1];
+                    while !done_flag.load(Ordering::Acquire) {
+                        match watch_stream.peek(&mut buf) {
+                            Ok(0) => {
+                                if !done_flag.load(Ordering::Acquire) {
+                                    if let Ok(mut cancel_ipc) = IpcClient::connect_at(&sock_path) {
+                                        let _ = cancel_ipc.send_request(&Request {
+                                            id: format!("{watch_req_id}-cancel"),
+                                            method: Method::InferCancel,
+                                            model: None,
+                                            prompt: None,
+                                            target_id: Some(watch_req_id),
+                                        });
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(_) => {
+                                // Unexpected inbound bytes on SSE socket; avoid busy-spinning.
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(ref e)
+                                if e.kind() == io::ErrorKind::WouldBlock
+                                    || e.kind() == io::ErrorKind::TimedOut
+                                    || e.kind() == io::ErrorKind::Interrupted =>
+                            {
+                                continue;
+                            }
+                            Err(_) => {
+                                if !done_flag.load(Ordering::Acquire) {
+                                    if let Ok(mut cancel_ipc) = IpcClient::connect_at(&sock_path) {
+                                        let _ = cancel_ipc.send_request(&Request {
+                                            id: format!("{watch_req_id}-cancel"),
+                                            method: Method::InferCancel,
+                                            model: None,
+                                            prompt: None,
+                                            target_id: Some(watch_req_id),
+                                        });
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
 
             while let Ok(Some(line)) = ipc.read_line() {
                 match extract_json_string(&line, "event").as_deref() {
@@ -538,6 +630,7 @@ fn handle_http_connection(
                 }
             }
 
+            stream_done.store(true, Ordering::Release);
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             return Ok(());
         } else {
@@ -567,7 +660,7 @@ fn handle_http_connection(
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs();
             let resp_json = format!(
                 "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
@@ -667,7 +760,7 @@ fn parse_num_field(json: &str, key: &str) -> Option<String> {
 fn now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_nanos()
 }
 

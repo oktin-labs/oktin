@@ -17,7 +17,7 @@ Oktin loads standard Hugging Face `SafeTensors` (single-file and sharded) and na
 
 - **Direct SafeTensors & `.oktin` loading:** Zero-copy `mmap` with `MADV_DONTNEED` page reclamation so host RAM stays low even on multi-shard checkpoints.
 - **Native `Q4_G64` quantization:** Quantizes weights on load with optional persistent on-disk `.oktin` cache (`2.78x` faster engine load, `3.17x` faster startup on subsequent runs).
-- **Hardware-aware execution:** Automatic CPU, GPU, and hybrid CPU+GPU layer offloading with explicit VRAM/RAM budgets, untied `lm_head` accounting, and optional `Q8` KV cache (`-48.5%` KV VRAM).
+- **Hardware-aware execution:** Automatic CPU, GPU, and hybrid CPU+GPU layer offloading with explicit VRAM/RAM budgets, untied `lm_head` accounting, and optional `Q8` (`-48.5%` KV VRAM) and hybrid `K8V4` (`-61.0%` KV VRAM) KV caches.
 - **Minimal, local-first security:** Daemon communicates exclusively over a `0600` Unix Domain Socket (no open TCP ports by default). OpenAI-compatible HTTP/SSE access is isolated in the optional `oktin-edge` gateway.
 - **Honest, reproducible benchmarks:** Every number below is measured on real hardware with [`benches/h2h/run_h2h.py`](benches/h2h/run_h2h.py) — no synthetic scores or cherry-picked prompts.
 
@@ -30,7 +30,7 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 - **Host:** Pop!\_OS Linux x86\_64, Intel Core i5-11400H (6 physical / 12 logical cores, AVX-512 VNNI / AVX2 / FMA, 18.3 GB/s DDR4), 15.4 GB RAM, 4 GB discrete laptop GPU (RTX 3050 Mobile).
 - **Fairness notes:**
   - Oktin quantizes SafeTensors in-situ to **`Q4_G64`** (symmetric 4-bit, group size 64). `llama-server`, `Ollama`, and `KoboldCpp` run the exact same **`Q4_K_M` GGUF** weights.
-  - Decode speed and TTFT are reported separately. On this host, Oktin leads on **GPU decode** (`+12.4%` on 1.5B, `+16.9%` on 3B vs `llama-server`), **Hybrid decode** (`+18.0%`), **CPU decode** (`96%` of the host's `18.3 GB/s` DDR4 ceiling), **warm HTTP TTFT** (`6.4 ms` on 1.5B, `11.1 ms` on 3B — `2.38x`–`2.91x` faster than `llama-server`), and **active VRAM** (`651 MiB` lower on 3B). **`llama-server` still leads on cold first-request TTFT** (`50.4 ms` vs `80.4 ms` on 1.5B; `102.4 ms` vs `149.9 ms` on 3B after Oktin's `v0.2` prefill upgrade).
+  - Decode speed and TTFT are reported separately. On this host, Oktin leads on **GPU decode** (`+12.4%` on 1.5B, `+16.9%` on 3B vs `llama-server`), **Hybrid decode** (`+18.0%`), **CPU decode** (`96%` of the host's `18.3 GB/s` DDR4 ceiling), **warm HTTP TTFT** (`6.4 ms` on 1.5B, `11.1 ms` on 3B — `2.38x`–`2.91x` faster than `llama-server`), and **active VRAM** (`651 MiB` lower on 3B). **`llama-server` still leads on cold first-request TTFT** (`50.4 ms` vs `62.7 ms` on 1.5B `bf16`; `102.4 ms` vs `102.6 ms` on 3B `k8v4` after Oktin's `cp.async` prefill upgrade — within `0.2 ms`).
 
 ### Qwen2.5-3B-Instruct (3.09B, 36 layers — Sharded SafeTensors vs GGUF on 4 GB VRAM)
 
@@ -80,6 +80,10 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 | **Persistent `.oktin` Q4 Cache** (`mmap`) | 3B Engine Load / Socket | `5536 ms` / `7475 ms` | **`1992 ms`** / **`2357 ms`** | **2.78× load / 3.17× startup** (`1563 MiB` file) |
 | **Speculative Decode** (`--draft-model 0.5B`, `K=4`, opt-in) | 3B Code / Prose / VRAM | `91.09` / `91.61 tok/s` / `1864 MiB` | `66.80` / `53.52 tok/s` / `2288 MiB` | Exact parity (`35%`/`22%` accept); slower than graph default |
 | **Auto-Hybrid 7B** (`Qwen2.5-7B-Instruct`, 4 shards, `--kv-quant q8`) | `20/8` Auto / `22/6` Manual | — | **`13.43 tok/s`** (`3346 MiB`, `1.2 GB` RSS) / **`15.74 tok/s`** (`3616 MiB`) | Fits 14.2 GiB BF16 7B on 4 GB GPU; `.oktin` HIT load `39.3s → 14.6s` (**2.69×**) |
+| **`cp.async` Prefill** (`>= sm_80`, `M_TILE=8`) | 3B Cold TTFT (`bf16`/`q8`/`k8v4`) | `267.1 ms` | **`103.5` / `105.0` / `102.6 ms`** | **2.54×–2.60× faster** (within `0.2 ms` of `llama-server`'s `102.4 ms`) |
+| **`cp.async` Prefill** (`>= sm_80`, `M_TILE=8`) | 1.5B Cold TTFT (`bf16`) | `140.5 ms` | **`62.7 ms`** | **2.24× faster** vs `v0.1.0` (`160.55 tok/s` median, `1.09×–1.10×` jitter) |
+| **Hybrid `k8v4` KV Cache** (`--kv-quant k8v4`, `ctx=2048`) | 3B KV VRAM / Total / Decode | `72.0 MiB` / `1864 MiB` / `90.06 tok/s` | **`28.1 MiB`** / **`1818–1828 MiB`** / **`90.19 tok/s`** | **-61.0% KV VRAM** (`89.95–90.30`, jitter `1.06×–1.07×`), 500-req soak `0` err / `+0.00%` RSS drift, sanity `'144'` |
+| **Mid-Prefill Cancel Recovery** (`oktin-edge` watcher + `PREFILL_CHUNK=32`) | 3B `k8v4` abort @ `200 ms` | `5761.2 ms` | **`298.2 ms`** | **19.3× faster** (includes follow-up RTT + prefill + 8-tok decode, `'144'`) |
 
 </details>
 
@@ -114,6 +118,8 @@ oktin
 oktin list
 oktin ps
 oktin stop
+oktin trim         # reclaim KV/scratch memory without unloading weights
+oktin calibrate qwen2.5-3b-instruct --dry-run
 oktin rm --cache   # clear persistent .oktin Q4_G64 cache
 ```
 
@@ -128,6 +134,9 @@ oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 
 # Or with Bearer API key auth, rate limiting, and token metering:
 oktin-edge --bind 127.0.0.1:8080 --key "sk-live-secret:acme-corp:30:1.50"
+
+# Reclaim working-set/KV memory over HTTP without restarting the daemon:
+curl -X POST http://127.0.0.1:8080/v1/trim
 ```
 
 ---
@@ -139,7 +148,7 @@ oktin-edge --bind 127.0.0.1:8080 --key "sk-live-secret:acme-corp:30:1.50"
 | `crates/oktin-hw` | Hardware auto-profiler (physical cores, SIMD, RAM/Swap/VRAM budgets, backend discovery, streaming planner) |
 | `crates/oktin-loader` | Zero-copy `mmap` loader for SafeTensors and `.oktin`, architecture detection, persistent `.oktin` `Q4_G64` cache |
 | `crates/oktin-core` | AVX-512 VNNI / AVX2+FMA CPU inference engine, `Q4_G64` / `Q4_G32` / `Q8_0` / `I2_S` quantization, speculative verifier, BPE tokenizer, batch scheduler |
-| `crates/oktin-cuda` | Optional NVIDIA GPU backend with graph replay, fused norms/attention, INT4×INT8 prefill/decode, `Q8` KV cache, and hybrid layer offload |
+| `crates/oktin-cuda` | Optional NVIDIA GPU backend with graph replay, fused norms/attention, `cp.async` INT4×INT8 prefill/decode, `Q8`/`K8V4` KV caches, and hybrid layer offload |
 | `crates/oktin-kv`, `crates/oktin-ctx`, `crates/oktin-ipc` | KV prefix reuse, context compaction, `0600` Unix Domain Socket NDJSON IPC |
 | `crates/oktin-tui`, `crates/oktin-daemon`, `sidecars/oktin-edge` | Interactive `ratatui` TUI, daemon/CLI binary, OpenAI-compatible HTTP/SSE gateway |
 

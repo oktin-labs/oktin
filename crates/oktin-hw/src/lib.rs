@@ -488,6 +488,28 @@ pub fn parse_proc_meminfo(contents: &str) -> MemoryInfo {
     }
 }
 
+/// Lightweight RAM availability probe reading only `MemAvailable:` from `/proc/meminfo`.
+/// Avoids the full `HardwareProfile::detect()` work on hot request paths.
+pub fn available_ram_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
+            for line in contents.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return kb / 1024;
+                    }
+                }
+            }
+        }
+    }
+    u64::MAX
+}
+
 fn read_memory_info() -> MemoryInfo {
     if cfg!(target_os = "linux") {
         if let Ok(contents) = fs::read_to_string("/proc/meminfo") {

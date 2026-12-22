@@ -29,8 +29,10 @@ fn print_usage() {
            ps            List running models\n\
            show          Show information for a model\n\
            stop | unload Stop a running model and release RAM/VRAM\n\
-           rm            Remove a model\n\
-           doctor        Check CPU SIMD, RAM, GPU VRAM, CUDA, and socket health\n\
+           rm            Remove a model (or --cache to clear .oktin Q4 cache)\n\
+           trim          Reclaim daemon KV/scratch memory without unloading weights\n\
+           calibrate     Probe & cache optimal GPU/CPU split and KV settings\n\
+           doctor        Check CPU SIMD, RAM, GPU VRAM, and socket health\n\
            profile       Show hardware profile and memory budgets\n\
            status        Check daemon ping and loaded models\n\
            chat          Send a single prompt to the running daemon\n\
@@ -76,10 +78,17 @@ fn cmd_doctor() {
             profile.simd_features.join(", ")
         }
     );
-    println!(
-        "[✓] System RAM         : {} MB total, {} MB available (Hot budget: {} MB)",
-        profile.memory.total_mb, profile.memory.available_mb, profile.budget.hot_ram_budget_mb
-    );
+    if profile.memory.available_mb < 1024 {
+        println!(
+            "[WARN] System RAM         : {} MB total, {} MB available (low headroom)\n       Fix: close heavy apps or run 'oktin trim' to reclaim KV/scratch memory.",
+            profile.memory.total_mb, profile.memory.available_mb
+        );
+    } else {
+        println!(
+            "[✓] System RAM         : {} MB total, {} MB available (Hot budget: {} MB)",
+            profile.memory.total_mb, profile.memory.available_mb, profile.budget.hot_ram_budget_mb
+        );
+    }
     if gpu.available {
         println!(
             "[✓] GPU Detected       : {} ({}, driver {}, {} MB total / {} MB free, usable {} MB)",
@@ -91,31 +100,37 @@ fn cmd_doctor() {
             vram.usable_vram_mb
         );
     } else {
-        println!("[!] GPU Detected       : None (CPU-only mode)");
+        println!(
+            "[WARN] GPU Detected    : None (CPU-only mode)\n       Fix: verify GPU drivers with 'nvidia-smi' or continue with '--device cpu'."
+        );
     }
-    println!(
-        "[{}] CUDA Backend       : {}",
-        if cuda_compiled { "✓" } else { "i" },
-        if cuda_compiled {
-            "Compiled with --features cuda (sm_86 kernels active)"
-        } else {
-            "CPU build (build with --features cuda to enable GPU kernels)"
-        }
-    );
-    println!(
-        "[✓] Installed Models   : {} non-GGUF model(s) in ~/.local/share/oktin/models/",
-        models.len()
-    );
-    println!(
-        "[{}] Daemon UDS Socket  : {} ({})",
-        if daemon_online { "✓" } else { "i" },
-        sock.display(),
-        if daemon_online {
-            "online"
-        } else {
-            "idle/stopped"
-        }
-    );
+    if cuda_compiled {
+        println!("[✓] GPU Backend        : Compiled with --features cuda");
+    } else if gpu.available {
+        println!(
+            "[WARN] GPU Backend     : CPU-only build, but NVIDIA GPU was detected\n       Fix: cargo build --release -p oktin-daemon --features cuda"
+        );
+    } else {
+        println!("[i] GPU Backend        : CPU build (pass --features cuda on NVIDIA systems)");
+    }
+    if models.is_empty() {
+        println!(
+            "[WARN] Installed Models: 0 models found in ~/.local/share/oktin/models/\n       Fix: oktin pull Qwen/Qwen2.5-3B-Instruct"
+        );
+    } else {
+        println!(
+            "[✓] Installed Models   : {} non-GGUF model(s) in ~/.local/share/oktin/models/",
+            models.len()
+        );
+    }
+    if daemon_online {
+        println!("[✓] Daemon UDS Socket  : {} (online)", sock.display());
+    } else {
+        println!(
+            "[i] Daemon UDS Socket  : {} (idle/stopped)\n       Fix: oktin serve --device auto --quant q4",
+            sock.display()
+        );
+    }
 }
 
 fn cmd_up(args: &[String]) {
@@ -137,12 +152,15 @@ fn cmd_up(args: &[String]) {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(4);
     #[cfg(feature = "cuda")]
-    let kv_quant = parse_flag_value(args, "--kv-quant")
-        .or_else(|| std::env::var("OKTIN_KV_QUANT").ok())
-        .and_then(|s| oktin_cuda::resident::KvQuantMode::parse(&s))
+    let explicit_kv_quant =
+        parse_flag_value(args, "--kv-quant").or_else(|| std::env::var("OKTIN_KV_QUANT").ok());
+    #[cfg(feature = "cuda")]
+    let mut kv_quant = explicit_kv_quant
+        .as_deref()
+        .and_then(oktin_cuda::resident::KvQuantMode::parse)
         .unwrap_or(oktin_cuda::resident::KvQuantMode::Bf16);
     #[cfg(feature = "cuda")]
-    let gpu_layer_override =
+    let mut gpu_layer_override =
         parse_flag_value(args, "--gpu-layers").and_then(|s| s.parse::<usize>().ok());
 
     let profile = HardwareProfile::detect();
@@ -219,6 +237,22 @@ fn cmd_up(args: &[String]) {
     #[cfg(feature = "cuda")]
     if device_mode == DeviceMode::Gpu || device_mode == DeviceMode::Hybrid {
         if let Some(ref loader) = state.model {
+            if explicit_kv_quant.is_none() && gpu_layer_override.is_none() {
+                if let Some(cal) = oktin_daemon::calibrate::load_calibration(&model_name) {
+                    if let Some(q) = oktin_cuda::resident::KvQuantMode::parse(&cal.kv_quant) {
+                        kv_quant = q;
+                    }
+                    if cal.gpu_layers > 0
+                        && cal.gpu_layers <= loader.metadata().layer_count as usize
+                    {
+                        gpu_layer_override = Some(cal.gpu_layers);
+                    }
+                    println!(
+                        "Loaded calibration profile for '{}' (gpu_layers={}, kv_quant={})",
+                        cal.model, cal.gpu_layers, cal.kv_quant
+                    );
+                }
+            }
             let label = if use_q4 { "Q4_G64 (in-situ)" } else { "BF16" };
             let total_layers = loader.metadata().layer_count as usize;
             let max_seq = if use_q4 { 2048 } else { 1024 };
@@ -245,12 +279,11 @@ fn cmd_up(args: &[String]) {
                 let b_per_w_scaled = if use_q4 { 53125u64 } else { 200000u64 }; // /100_000 bytes/weight
                 let weights_per_layer =
                     (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
-                let kv_bpe = if kv_quant == oktin_cuda::resident::KvQuantMode::Q8 {
-                    1u64
-                } else {
-                    2u64
+                let kv_per_layer = match kv_quant {
+                    oktin_cuda::resident::KvQuantMode::K8V4 => (3 * (max_seq as u64) * kv_dim) / 2,
+                    oktin_cuda::resident::KvQuantMode::Q8 => 2 * (max_seq as u64) * kv_dim,
+                    oktin_cuda::resident::KvQuantMode::Bf16 => 4 * (max_seq as u64) * kv_dim,
                 };
-                let kv_per_layer = 2 * (max_seq as u64) * kv_dim * kv_bpe;
                 let has_untied_lm_head = loader
                     .tensor_entries()
                     .iter()
@@ -258,9 +291,9 @@ fn cmd_up(args: &[String]) {
                 let embed_mult = if has_untied_lm_head { 2u64 } else { 1u64 };
                 let base_embed_mb =
                     ((embed_mult * vocab * h * b_per_w_scaled / 100_000) / (1024 * 1024)) + 128;
-                let vram = VramBudget::from_info(&gpu_info, 320 + base_embed_mb);
+                let vram = VramBudget::from_info_with_rounding(&gpu_info, base_embed_mb);
                 let mb_per_layer = ((weights_per_layer + kv_per_layer) / (1024 * 1024)).max(1);
-                let (auto_gpu, _) = vram.plan_layer_offload(total_layers, mb_per_layer);
+                let (auto_gpu, _) = vram.plan_layer_offload_guarded(total_layers, mb_per_layer);
                 if device_mode == DeviceMode::Gpu && auto_gpu >= total_layers {
                     None
                 } else {
@@ -1120,6 +1153,105 @@ fn cmd_pull(args: &[String]) {
     println!("Completed! Model '{slug}' is ready to run with: oktin run {slug}");
 }
 
+fn cmd_trim(args: &[String]) {
+    let sock = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let mut client = match IpcClient::connect_at(&sock) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "Cannot connect to Oktin daemon at {}: {err}\nFix: oktin serve --device auto --quant q4",
+                sock.display()
+            );
+            process::exit(1);
+        }
+    };
+    if let Err(err) = client.send_request(&Request {
+        id: "cli-trim".to_string(),
+        method: Method::Trim,
+        model: None,
+        prompt: None,
+        target_id: None,
+    }) {
+        eprintln!("Failed to send TRIM request: {err}");
+        process::exit(1);
+    }
+    match client.read_line() {
+        Ok(Some(line)) => {
+            let reclaimed = line
+                .split("\"reclaimed_bytes\":")
+                .nth(1)
+                .and_then(|s| s.trim_end_matches('}').trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            println!(
+                "Trimmed daemon KV/scratch memory ({:.1} MiB reclaimed).",
+                reclaimed as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Ok(None) => eprintln!("Daemon closed connection without response."),
+        Err(err) => {
+            eprintln!("Failed to read TRIM response: {err}");
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_calibrate(args: &[String]) {
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let kv_quant = parse_flag_value(args, "--kv-quant").unwrap_or_else(|| "q8".to_string());
+    let mut model_arg: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kv-quant" => i += 2,
+            "--dry-run" => i += 1,
+            s if s.starts_with('-') => i += 1,
+            s => {
+                model_arg = Some(s);
+                break;
+            }
+        }
+    }
+    let Some(model_name) = model_arg else {
+        eprintln!("Usage: oktin calibrate <model> [--dry-run] [--kv-quant bf16|q8|k8v4]");
+        process::exit(1);
+    };
+    let path =
+        oktin_daemon::resolve_model_file(model_name).unwrap_or_else(|| PathBuf::from(model_name));
+    let loader = match oktin_loader::open_model_auto(&path) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!(
+                "Failed to open model '{model_name}': {err}\nFix: oktin pull <hf-repo> or verify 'oktin list'."
+            );
+            process::exit(1);
+        }
+    };
+    let profile = HardwareProfile::detect();
+    let gpu = CudaDeviceInfo::detect();
+    let cal = oktin_daemon::calibrate::CalibrationProfile::compute(
+        model_name,
+        loader.as_ref(),
+        &profile,
+        &gpu,
+        2048,
+        &kv_quant,
+    );
+    println!("{}", cal.to_json().trim());
+    if dry_run {
+        println!("(dry-run: calibration file not written)");
+    } else {
+        match oktin_daemon::calibrate::save_calibration(&cal) {
+            Ok(p) => println!("Saved calibration to {}", p.display()),
+            Err(err) => {
+                eprintln!("Failed to save calibration: {err}");
+                process::exit(1);
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -1137,6 +1269,8 @@ fn main() {
         "stop" | "unload" => cmd_stop(&args[1..]),
         "show" => cmd_show(&args[1..]),
         "rm" => cmd_rm(&args[1..]),
+        "trim" => cmd_trim(&args[1..]),
+        "calibrate" => cmd_calibrate(&args[1..]),
         "pull" => cmd_pull(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "chat" => cmd_chat(&args[1..]),

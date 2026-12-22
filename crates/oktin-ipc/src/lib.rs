@@ -13,6 +13,7 @@ pub enum Method {
     InferCancel,
     SessionClear,
     SessionConfig,
+    Trim,
     Unknown(String),
 }
 
@@ -25,6 +26,7 @@ impl Method {
             "infer.cancel" => Method::InferCancel,
             "session.clear" => Method::SessionClear,
             "session.config" => Method::SessionConfig,
+            "trim" => Method::Trim,
             other => Method::Unknown(other.to_string()),
         }
     }
@@ -37,6 +39,7 @@ impl Method {
             Method::InferCancel => "infer.cancel",
             Method::SessionClear => "session.clear",
             Method::SessionConfig => "session.config",
+            Method::Trim => "trim",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -116,6 +119,14 @@ pub fn format_pong(id: &str) -> String {
     format!(
         "{{\"id\":\"{}\",\"ok\":true,\"event\":\"pong\"}}",
         escape_json(id)
+    )
+}
+
+pub fn format_trimmed(id: &str, reclaimed_bytes: usize) -> String {
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"trimmed\",\"reclaimed_bytes\":{}}}",
+        escape_json(id),
+        reclaimed_bytes
     )
 }
 
@@ -287,6 +298,15 @@ impl IpcClient {
 
     pub fn connect_at<P: AsRef<Path>>(path: P) -> Result<Self, IpcError> {
         let stream = UnixStream::connect(path)?;
+        let timeout_secs: u64 = std::env::var("OKTIN_IPC_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(120);
+        if timeout_secs > 0 {
+            let dur = std::time::Duration::from_secs(timeout_secs);
+            let _ = stream.set_read_timeout(Some(dur));
+            let _ = stream.set_write_timeout(Some(dur));
+        }
         let reader_stream = stream.try_clone()?;
         Ok(Self {
             writer: stream,
@@ -409,6 +429,20 @@ mod tests {
         let line = req.to_ndjson_line();
         let parsed = Request::parse_ndjson_line(&line).expect("parse");
         assert_eq!(parsed, req);
+
+        let trim_req = Request {
+            id: "trim-1".to_string(),
+            method: Method::Trim,
+            model: None,
+            prompt: None,
+            target_id: None,
+        };
+        let trim_line = trim_req.to_ndjson_line();
+        let trim_parsed = Request::parse_ndjson_line(&trim_line).expect("parse trim");
+        assert_eq!(trim_parsed.method, Method::Trim);
+        let resp = format_trimmed("trim-1", 4096);
+        assert!(resp.contains("\"event\":\"trimmed\""));
+        assert!(resp.contains("\"reclaimed_bytes\":4096"));
     }
 
     #[test]

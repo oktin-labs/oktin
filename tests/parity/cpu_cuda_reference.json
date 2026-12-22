@@ -1,0 +1,26 @@
+{
+  "description": "Deterministic cross-backend reference fixtures for Oktin CPU/CUDA/future GPU parity verification.",
+  "rmsnorm_bf16": {
+    "hidden": 4,
+    "eps": 1e-5,
+    "x": [2.0, 1.0, 0.5, 0.25],
+    "weight": [1.0, 1.0, 1.0, 1.0],
+    "expected": [1.7354371, 0.8677186, 0.4338593, 0.2169296]
+  },
+  "gemv_bf16": {
+    "out_dim": 2,
+    "in_dim": 4,
+    "weight": [1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, 1.0],
+    "x": [2.0, 1.0, 0.5, 0.25],
+    "expected": [6.5, -0.25]
+  },
+  "swiglu_silu_mul": {
+    "gate": [0.0, 1.0, -1.0, 2.0],
+    "up": [2.0, 3.0, 4.0, 0.5],
+    "expected": [0.0, 2.1931758, -1.0757656, 0.8807971]
+  },
+  "argmax_sample": {
+    "logits": [0.1, -0.5, 4.2, 1.8, 3.9],
+    "expected": 2
+  }
+}

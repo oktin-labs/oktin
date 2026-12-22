@@ -118,6 +118,9 @@ pub struct VramBudget {
     pub usable_vram_mb: u64,
 }
 
+pub const CUDA_CONTEXT_OVERHEAD_MB: u64 = 280;
+pub const DRIVER_ALLOC_ROUNDING_PCT: u64 = 3;
+
 impl VramBudget {
     pub fn from_info(info: &CudaDeviceInfo, safety_margin_mb: u64) -> Self {
         let margin = safety_margin_mb.max(256);
@@ -130,6 +133,12 @@ impl VramBudget {
         }
     }
 
+    /// Computes VRAM budget including explicit CUDA driver/context reserve and safety margin.
+    pub fn from_info_with_rounding(info: &CudaDeviceInfo, extra_reserve_mb: u64) -> Self {
+        let margin = CUDA_CONTEXT_OVERHEAD_MB.saturating_add(extra_reserve_mb);
+        Self::from_info(info, margin)
+    }
+
     /// Computes how many transformer layers can reside on GPU VRAM vs streamed on CPU RAM.
     pub fn plan_layer_offload(&self, total_layers: usize, mb_per_layer: u64) -> (usize, usize) {
         if total_layers == 0 || mb_per_layer == 0 || self.usable_vram_mb == 0 {
@@ -139,6 +148,24 @@ impl VramBudget {
         let gpu_layers = max_gpu.min(total_layers);
         let cpu_layers = total_layers.saturating_sub(gpu_layers);
         (gpu_layers, cpu_layers)
+    }
+
+    /// Like `plan_layer_offload`, but pads each layer by `DRIVER_ALLOC_ROUNDING_PCT` to guard
+    /// against CUDA driver allocation alignment rounding on tight 4 GB GPUs.
+    pub fn plan_layer_offload_guarded(
+        &self,
+        total_layers: usize,
+        mb_per_layer: u64,
+    ) -> (usize, usize) {
+        if total_layers == 0 || mb_per_layer == 0 || self.usable_vram_mb == 0 {
+            return (0, total_layers);
+        }
+        let rounded_mb = mb_per_layer.saturating_add(
+            mb_per_layer
+                .saturating_mul(DRIVER_ALLOC_ROUNDING_PCT)
+                .div_ceil(100),
+        );
+        self.plan_layer_offload(total_layers, rounded_mb.max(1))
     }
 }
 
@@ -755,6 +782,80 @@ mod tests {
         let inv_rms = 1.0 / (mean_sq + 1e-5).sqrt();
         for i in 0..4 {
             assert!((norm_gpu[i] - x[i] * inv_rms).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn test_vram_budget_rounding_guard_3b_and_7b() {
+        let info_4gb = CudaDeviceInfo {
+            available: true,
+            name: "RTX 3050 Laptop GPU".to_string(),
+            compute_cap: "8.6".to_string(),
+            driver_version: "580".to_string(),
+            total_vram_mb: 4096,
+            free_vram_mb: 3769,
+        };
+        // Qwen2.5-3B Q4_G64 (tied embed, ~41 MB/layer including KV at ctx=2048): must fit 36/0!
+        let b_3b = VramBudget::from_info_with_rounding(&info_4gb, 160 + 128);
+        let (gpu_3b, cpu_3b) = b_3b.plan_layer_offload_guarded(36, 41);
+        assert_eq!((gpu_3b, cpu_3b), (36, 0));
+
+        // Qwen2.5-7B Q4_G64 (untied lm_head ~276 MB + embed ~276 MB, ~127 MB/layer): stays <= 23 GPU layers
+        let b_7b = VramBudget::from_info_with_rounding(&info_4gb, 552 + 128);
+        let (gpu_7b_2k, cpu_7b_2k) = b_7b.plan_layer_offload_guarded(28, 127);
+        assert!((18..=22).contains(&gpu_7b_2k) && gpu_7b_2k + cpu_7b_2k == 28);
+
+        // ctx=4096 adds ~2 MB/layer in Q8 KV cache -> still safe, no OOM!
+        let (gpu_7b_4k, cpu_7b_4k) = b_7b.plan_layer_offload_guarded(28, 129);
+        assert!(gpu_7b_4k <= gpu_7b_2k && gpu_7b_4k + cpu_7b_4k == 28);
+    }
+
+    #[test]
+    fn test_cross_backend_parity_json_fixture() {
+        let fixture = include_str!("../../../tests/parity/cpu_cuda_reference.json");
+        assert!(fixture.contains("\"rmsnorm_bf16\""));
+        assert!(fixture.contains("\"gemv_bf16\""));
+        assert!(fixture.contains("\"swiglu_silu_mul\""));
+        assert!(fixture.contains("\"argmax_sample\""));
+
+        let x = [2.0f32, 1.0, 0.5, 0.25];
+        let gate = [0.0f32, 1.0, -1.0, 2.0];
+        let up = [2.0f32, 3.0, 4.0, 0.5];
+        let w = [1.0f32, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, 1.0];
+        let exp_rms = [1.7354371f32, 0.8677186, 0.4338593, 0.2169296];
+        let exp_gemv = [6.5f32, -0.25];
+        let exp_sw = [0.0f32, 2.1931758, -1.0757656, 0.8807971];
+
+        let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / 4.0;
+        let inv_rms = 1.0 / (mean_sq + 1e-5).sqrt();
+        for i in 0..4 {
+            assert!((x[i] * inv_rms - exp_rms[i]).abs() < 1e-3);
+            let sw = (gate[i] / (1.0 + (-gate[i]).exp())) * up[i];
+            assert!((sw - exp_sw[i]).abs() < 1e-3);
+        }
+        let dot0: f32 = (0..4).map(|i| w[i] * x[i]).sum();
+        let dot1: f32 = (0..4).map(|i| w[4 + i] * x[i]).sum();
+        assert!((dot0 - exp_gemv[0]).abs() < 1e-3);
+        assert!((dot1 - exp_gemv[1]).abs() < 1e-3);
+
+        #[cfg(feature = "cuda")]
+        {
+            let dev = CudaDevice::new(256).expect("CUDA GPU required for --features cuda test");
+            let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+            let w_bf16: Vec<u16> = w.iter().copied().map(f32_to_bf16).collect();
+            let norm_w = vec![f32_to_bf16(1.0); 4];
+            let rms_gpu = dev.rmsnorm_bf16(&x, &norm_w, 4, 1e-5).unwrap();
+            let gemv_gpu = dev.gemv_bf16(&w_bf16, &x, 1, 2, 4).unwrap();
+            let sw_gpu = dev.swiglu_silu_mul(&gate, &up).unwrap();
+            let arg = dev.argmax_sample(&[0.1, -0.5, 4.2, 1.8, 3.9]).unwrap();
+            assert_eq!(arg, 2);
+            for i in 0..4 {
+                assert!((rms_gpu[i] - exp_rms[i]).abs() < 1e-3);
+                assert!((sw_gpu[i] - exp_sw[i]).abs() < 1e-3);
+            }
+            for i in 0..2 {
+                assert!((gemv_gpu[i] - exp_gemv[i]).abs() < 1e-3);
+            }
         }
     }
 }

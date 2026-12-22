@@ -1,3 +1,4 @@
+pub mod calibrate;
 pub mod cuda_loader;
 
 use oktin_core::{BpeTokenizer, EngineError, TransformerEngine};
@@ -231,6 +232,32 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
             }
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
         }
+        Method::Trim => {
+            #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+            let mut reclaimed_bytes = 0usize;
+            if let Ok(mut engine_guard) = state.engine.lock() {
+                engine_guard.clear_session_kv();
+            }
+            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
+                if let Some(ref mut ce) = *cq {
+                    ce.clear_kv();
+                }
+            }
+            #[cfg(feature = "cuda")]
+            {
+                if let Ok(mut cg) = state.cuda_engine.lock() {
+                    if let Some(ref mut ce) = *cg {
+                        reclaimed_bytes += ce.trim_memory();
+                    }
+                }
+                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
+                    if let Some(ref mut de) = *dg {
+                        reclaimed_bytes += de.trim_memory();
+                    }
+                }
+            }
+            let _ = write_ndjson_line(writer, &oktin_ipc::format_trimmed(&req.id, reclaimed_bytes));
+        }
         Method::SessionConfig => {
             let mut cfg = oktin_core::cpu_engine::SamplingConfig::default();
             if let Some(spec) = req.prompt.as_deref() {
@@ -342,22 +369,29 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
 
                 #[cfg(feature = "cuda")]
                 {
+                    let avail_ram_mb = oktin_hw::available_ram_mb();
                     if let Ok(mut cg) = state.cuda_engine.lock() {
                         if let Some(ref mut ce) = *cg {
+                            if avail_ram_mb < 512 {
+                                let freed = ce.trim_memory();
+                                eprintln!(
+                                    "[pressure] low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB KV/scratch",
+                                    freed as f64 / (1024.0 * 1024.0)
+                                );
+                            }
                             let mut ttft_ms: u64 = 0;
                             let mut first = true;
                             let mut cancelled = false;
                             let max_new = ce.sampling.max_tokens.clamp(1, 2048);
-                            let use_spec = ce.sampling.temperature <= 0.0
-                                && state
-                                    .draft_cuda_engine
-                                    .lock()
-                                    .map(|g| g.is_some())
-                                    .unwrap_or(false);
-                            let gpu_res = if use_spec {
+                            let mut draft_guard = if ce.sampling.temperature <= 0.0 {
+                                state.draft_cuda_engine.lock().ok()
+                            } else {
+                                None
+                            };
+                            let gpu_res = if let Some(draft) =
+                                draft_guard.as_mut().and_then(|g| g.as_mut())
+                            {
                                 let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                                let mut dg = state.draft_cuda_engine.lock().unwrap();
-                                let draft = dg.as_mut().unwrap();
                                 ce.generate_speculative_stream(
                                     draft,
                                     &token_ids,
@@ -396,24 +430,33 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixSt
                                     (c, p, o)
                                 })
                             } else {
-                                ce.generate_stream(&token_ids, max_new, eos_id, |tok_id| {
-                                    if cancel_flag.load(Ordering::SeqCst) {
-                                        cancelled = true;
-                                        return false;
-                                    }
-                                    if first {
-                                        ttft_ms = started.elapsed().as_millis() as u64;
-                                        first = false;
-                                    }
-                                    let piece = if let Some(tok) = &state.tokenizer {
-                                        tok.decode(&[tok_id])
-                                    } else {
-                                        format!("<tok{tok_id}> ")
-                                    };
-                                    write_ndjson_line(writer, &format_delta(&req.id, &piece))
-                                        .is_ok()
-                                })
+                                ce.generate_stream_with_cancel(
+                                    &token_ids,
+                                    max_new,
+                                    eos_id,
+                                    &mut || cancel_flag.load(Ordering::SeqCst),
+                                    |tok_id| {
+                                        if cancel_flag.load(Ordering::SeqCst) {
+                                            cancelled = true;
+                                            return false;
+                                        }
+                                        if first {
+                                            ttft_ms = started.elapsed().as_millis() as u64;
+                                            first = false;
+                                        }
+                                        let piece = if let Some(tok) = &state.tokenizer {
+                                            tok.decode(&[tok_id])
+                                        } else {
+                                            format!("<tok{tok_id}> ")
+                                        };
+                                        write_ndjson_line(writer, &format_delta(&req.id, &piece))
+                                            .is_ok()
+                                    },
+                                )
                             };
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                cancelled = true;
+                            }
                             state.unregister_request(&req.id);
                             if cancelled {
                                 let _ =

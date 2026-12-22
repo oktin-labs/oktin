@@ -122,7 +122,7 @@ if __name__ == "__main__":
                 ("KoboldCpp 1.126.2", 523.9, "HTTP API"),
             ]),
         ],
-        "Host: Pop!_OS Linux x86_64 · i5-11400H (6c/12t, 18.3 GB/s DDR4) · RTX 3050 Mobile 4 GB (sm_86, CUDA 13.2) · benches/h2h/run_h2h.py",
+        "Host: Pop!_OS Linux x86_64 · i5-11400H (6c/12t, 18.3 GB/s DDR4) · RTX 3050 Mobile 4 GB · benches/h2h/run_h2h.py",
     )
 
     render_leaderboard_svg(
@@ -143,12 +143,12 @@ if __name__ == "__main__":
                 ("KoboldCpp 1.126.2", 522.6, "HTTP API"),
             ]),
             ("Active GPU Memory Footprint (lower is better)", "MiB", True, [
-                ("Oktin v0.1.0", 1868.0, "1635 MiB engine · 298 MB RSS"),
+                ("Oktin v0.1.0", 1868.0, "1828 MiB w/ k8v4 · 298 MB RSS"),
                 ("llama-server b13562", 2519.0, "+651 MiB vs Oktin"),
                 ("KoboldCpp 1.126.2", 2757.0, "+889 MiB vs Oktin"),
             ]),
         ],
-        "Host: Pop!_OS Linux x86_64 · RTX 3050 Mobile 4 GB (sm_86, CUDA 13.2) · VRAM measured via nvidia-smi under identical desktop baseline",
+        "Host: Pop!_OS Linux x86_64 · RTX 3050 Mobile 4 GB · VRAM measured via nvidia-smi under identical desktop baseline",
     )
 
     render_leaderboard_svg(

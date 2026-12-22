@@ -84,5 +84,5 @@
 <rect fill="#64748b" fill-opacity="0.72" x="218" y="727" width="400.0" height="16" rx="4"/>
 <text class="val" x="634" y="739">523.9 ms  <tspan class="note">HTTP API</tspan></text>
 <line class="rule" x1="28" y1="766" x2="932" y2="766"/>
-<text class="foot" x="28" y="790">Host: Pop!_OS Linux x86_64 · i5-11400H (6c/12t, 18.3 GB/s DDR4) · RTX 3050 Mobile 4 GB (sm_86, CUDA 13.2) · benches/h2h/run_h2h.py</text>
+<text class="foot" x="28" y="790">Host: Pop!_OS Linux x86_64 · i5-11400H (6c/12t, 18.3 GB/s DDR4) · RTX 3050 Mobile 4 GB · benches/h2h/run_h2h.py</text>
 </svg>

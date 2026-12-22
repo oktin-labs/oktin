@@ -53,7 +53,7 @@
 <text class="lbl" x="28" y="477">Oktin v0.1.0</text>
 <rect class="track" x="218" y="465" width="400" height="16" rx="4"/>
 <rect fill="#38bdf8" fill-opacity="0.95" x="218" y="465" width="271.0" height="16" rx="4"/>
-<text class="val" x="634" y="477">1868.0 MiB  <tspan class="note">1635 MiB engine · 298 MB RSS</tspan></text>
+<text class="val" x="634" y="477">1868.0 MiB  <tspan class="note">1828 MiB w/ k8v4 · 298 MB RSS</tspan></text>
 <text class="lbl" x="28" y="507">llama-server b13562</text>
 <rect class="track" x="218" y="495" width="400" height="16" rx="4"/>
 <rect fill="#a78bfa" fill-opacity="0.72" x="218" y="495" width="365.5" height="16" rx="4"/>
@@ -63,5 +63,5 @@
 <rect fill="#64748b" fill-opacity="0.72" x="218" y="525" width="400.0" height="16" rx="4"/>
 <text class="val" x="634" y="537">2757.0 MiB  <tspan class="note">+889 MiB vs Oktin</tspan></text>
 <line class="rule" x1="28" y1="564" x2="932" y2="564"/>
-<text class="foot" x="28" y="588">Host: Pop!_OS Linux x86_64 · RTX 3050 Mobile 4 GB (sm_86, CUDA 13.2) · VRAM measured via nvidia-smi under identical desktop baseline</text>
+<text class="foot" x="28" y="588">Host: Pop!_OS Linux x86_64 · RTX 3050 Mobile 4 GB · VRAM measured via nvidia-smi under identical desktop baseline</text>
 </svg>

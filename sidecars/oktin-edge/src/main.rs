@@ -101,6 +101,7 @@ fn main() {
     println!("Endpoints available:");
     println!("  GET  /healthz");
     println!("  GET  /v1/models");
+    println!("  POST /v1/trim");
     println!("  POST /v1/chat/completions (JSON or SSE stream)");
     println!("  GET  /v1/metering");
 
