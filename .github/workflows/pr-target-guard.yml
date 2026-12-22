@@ -1,0 +1,33 @@
+name: PR Target Guard
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-target-guard:
+    name: pr-target-guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce PRs target dev (main accepts dev, release/*, hotfix/* only)
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$HEAD_REPO" = "$BASE_REPO" ]; then
+            case "$HEAD_REF" in
+              dev|release/*|hotfix/*)
+                echo "OK: PR from '$HEAD_REPO:$HEAD_REF' is allowed to target 'main'."
+                exit 0
+                ;;
+            esac
+          fi
+          echo "::error::Pull requests to 'main' are only accepted from 'dev', 'release/*', or 'hotfix/*' in $BASE_REPO."
+          echo "Received: $HEAD_REPO:$HEAD_REF"
+          echo "Please change this pull request's base branch to 'dev'."
+          exit 1
