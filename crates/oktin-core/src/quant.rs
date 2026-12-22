@@ -44,7 +44,8 @@ impl Q4Matrix {
                 let mut max_abs = 0.0f32;
                 for k in 0..Q4_GROUP_SIZE {
                     let b = (base + k) * 2;
-                    let v = bf16_bytes_to_f32(row_bytes[b], row_bytes[b + 1]).abs();
+                    let vf = bf16_bytes_to_f32(row_bytes[b], row_bytes[b + 1]);
+                    let v = if vf.is_finite() { vf.abs() } else { 0.0 };
                     if v > max_abs {
                         max_abs = v;
                     }
@@ -56,8 +57,10 @@ impl Q4Matrix {
                 for pair in 0..(Q4_GROUP_SIZE / 2) {
                     let b0 = (base + pair * 2) * 2;
                     let b1 = (base + pair * 2 + 1) * 2;
-                    let v0 = bf16_bytes_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
-                    let v1 = bf16_bytes_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
+                    let v0_raw = bf16_bytes_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
+                    let v1_raw = bf16_bytes_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
+                    let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
+                    let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
                     let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
                     let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
                     row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
@@ -101,11 +104,14 @@ impl Q4Matrix {
 pub fn dot_q4_g64_row(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            // SAFETY: NEON is runtime-verified and all slices are bounds-checked below.
-            if packed_row.len() >= scales_row.len() * 32
-                && x.len() >= scales_row.len() * Q4_GROUP_SIZE
-            {
+        if packed_row.len() >= scales_row.len() * 32 && x.len() >= scales_row.len() * Q4_GROUP_SIZE
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                // SAFETY: NEON + dotprod runtime-verified and all slices bounds-checked above.
+                return unsafe { dot_q4_g64_row_dotprod(packed_row, scales_row, x) };
+            }
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON is runtime-verified and all slices are bounds-checked above.
                 return unsafe { dot_q4_g64_row_neon(packed_row, scales_row, x) };
             }
         }
@@ -122,6 +128,52 @@ pub fn dot_q4_g64_row(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
             gsum += q0 * x[x_base + pair * 2] + q1 * x[x_base + pair * 2 + 1];
         }
         total += gsum * scale;
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q4_g64_row_dotprod(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
+    use std::arch::aarch64::{vaddvq_s32, vdotq_s32, vdupq_n_s32, vld1q_s8};
+
+    let mut total = 0.0f32;
+    let mut w_i8 = [0i8; Q4_GROUP_SIZE];
+    let mut x_i8 = [0i8; Q4_GROUP_SIZE];
+    for (g, &scale_w) in scales_row.iter().enumerate() {
+        let p_base = g * 32;
+        let x_base = g * Q4_GROUP_SIZE;
+        let mut max_abs = 0.0f32;
+        for i in 0..Q4_GROUP_SIZE {
+            let a = (*x.get_unchecked(x_base + i)).abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        if max_abs == 0.0 {
+            continue;
+        }
+        let scale_x = max_abs * (1.0 / 127.0);
+        let inv_x = 127.0 / max_abs;
+        for pair in 0..32 {
+            let byte = *packed_row.get_unchecked(p_base + pair);
+            w_i8[pair * 2] = (byte & 0x0F) as i8 - 8;
+            w_i8[pair * 2 + 1] = ((byte >> 4) & 0x0F) as i8 - 8;
+            x_i8[pair * 2] = (*x.get_unchecked(x_base + pair * 2) * inv_x)
+                .round()
+                .clamp(-127.0, 127.0) as i8;
+            x_i8[pair * 2 + 1] = (*x.get_unchecked(x_base + pair * 2 + 1) * inv_x)
+                .round()
+                .clamp(-127.0, 127.0) as i8;
+        }
+        let mut acc = vdupq_n_s32(0);
+        for chunk in 0..4 {
+            let off = chunk * 16;
+            let wv = vld1q_s8(w_i8.as_ptr().add(off));
+            let xv = vld1q_s8(x_i8.as_ptr().add(off));
+            acc = vdotq_s32(acc, wv, xv);
+        }
+        total += (vaddvq_s32(acc) as f32) * (scale_w * scale_x);
     }
     total
 }

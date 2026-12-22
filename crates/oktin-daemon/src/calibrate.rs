@@ -46,27 +46,41 @@ impl CalibrationProfile {
         } else {
             n_heads
         };
-        let head_dim = (h / n_heads).max(1);
-        let kv_dim = n_kv * head_dim;
+        let entries = loader.tensor_entries();
+        let q_dim = entries
+            .iter()
+            .find(|e| e.name == "model.layers.0.self_attn.q_proj.weight")
+            .and_then(|e| e.shape.first().copied())
+            .map(|d| d as u64)
+            .unwrap_or(h);
+        let kv_dim = entries
+            .iter()
+            .find(|e| e.name == "model.layers.0.self_attn.k_proj.weight")
+            .and_then(|e| e.shape.first().copied())
+            .map(|d| d as u64)
+            .unwrap_or_else(|| n_kv * (h / n_heads).max(1));
 
         let b_per_w_scaled = 53125u64; // Q4_G64 / 100_000 bytes per weight
         let weights_per_layer =
-            (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
+            (q_dim * h + 2 * kv_dim * h + h * q_dim + 3 * h * inter) * b_per_w_scaled / 100_000;
+        let kv_scales_bytes = match kv_quant {
+            "k8v4" | "q8" => 2 * (max_seq as u64) * n_kv * 4,
+            _ => 0,
+        };
         let kv_per_layer = match kv_quant {
-            "k8v4" => (3 * (max_seq as u64) * kv_dim) / 2,
-            "q8" => 2 * (max_seq as u64) * kv_dim,
+            "k8v4" => (3 * (max_seq as u64) * kv_dim) / 2 + kv_scales_bytes,
+            "q8" => 2 * (max_seq as u64) * kv_dim + kv_scales_bytes,
             _ => 4 * (max_seq as u64) * kv_dim,
         };
-        let has_untied_lm_head = loader
-            .tensor_entries()
-            .iter()
-            .any(|e| e.name == "lm_head.weight");
+        let has_untied_lm_head = entries.iter().any(|e| e.name == "lm_head.weight");
         let embed_mult = if has_untied_lm_head { 2u64 } else { 1u64 };
         let base_embed_mb =
-            ((embed_mult * vocab * h * b_per_w_scaled / 100_000) / (1024 * 1024)) + 128;
+            ((embed_mult * vocab * h * b_per_w_scaled / 100_000).div_ceil(1024 * 1024)) + 128;
 
         let vram = VramBudget::from_info_with_rounding(gpu, base_embed_mb);
-        let mb_per_layer = ((weights_per_layer + kv_per_layer) / (1024 * 1024)).max(1);
+        let mb_per_layer = (weights_per_layer + kv_per_layer)
+            .div_ceil(1024 * 1024)
+            .max(1);
         let (gpu_layers, cpu_layers) = if gpu.available {
             vram.plan_layer_offload_guarded(total_layers, mb_per_layer)
         } else {
@@ -106,7 +120,7 @@ pub fn default_calibration_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
         return PathBuf::from(xdg).join("oktin").join("calibration");
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return PathBuf::from(home)
             .join(".cache")
             .join("oktin")
@@ -145,7 +159,7 @@ pub fn save_calibration(profile: &CalibrationProfile) -> io::Result<PathBuf> {
     let dir = default_calibration_dir();
     fs::create_dir_all(&dir)?;
     let path = calibration_path_for(&profile.model);
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&tmp, profile.to_json())?;
     fs::rename(&tmp, &path)?;
     Ok(path)

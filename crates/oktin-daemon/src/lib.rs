@@ -36,6 +36,8 @@ pub struct DaemonState {
     pub live_yield_ms: AtomicU64,
     pub live_trim_level: AtomicU8,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub batch_scheduler: oktin_core::batch::BatchScheduler,
+    pub arch_desc: oktin_loader::arch::ArchDescriptor,
 }
 
 impl DaemonState {
@@ -60,6 +62,7 @@ impl DaemonState {
             eprintln!("[kv] restored {restored} persisted prefix block(s) from disk");
         }
 
+        let arch_desc = Self::detect_arch(&model_name);
         Self {
             profile,
             model,
@@ -79,7 +82,33 @@ impl DaemonState {
             live_yield_ms: AtomicU64::new(0),
             live_trim_level: AtomicU8::new(0),
             active_requests: Mutex::new(HashMap::new()),
+            batch_scheduler: oktin_core::batch::BatchScheduler::new(1, 32),
+            arch_desc,
         }
+    }
+
+    fn detect_arch(model_name: &str) -> oktin_loader::arch::ArchDescriptor {
+        let lower = model_name.to_ascii_lowercase();
+        let arch = if lower.contains("qwen3") && lower.contains("moe") {
+            oktin_loader::arch::ModelArch::Qwen3Moe
+        } else if lower.contains("qwen3") {
+            oktin_loader::arch::ModelArch::Qwen3
+        } else if lower.contains("qwen") {
+            oktin_loader::arch::ModelArch::Qwen2
+        } else if lower.contains("gemma") {
+            oktin_loader::arch::ModelArch::Gemma3
+        } else if lower.contains("phi") {
+            oktin_loader::arch::ModelArch::Phi4Mini
+        } else if lower.contains("mistral") || lower.contains("mixtral") {
+            oktin_loader::arch::ModelArch::Mistral
+        } else if lower.contains("deepseek") {
+            oktin_loader::arch::ModelArch::DeepSeek
+        } else if lower.contains("llama") || lower.contains("smollm") {
+            oktin_loader::arch::ModelArch::Llama
+        } else {
+            oktin_loader::arch::ModelArch::Qwen2
+        };
+        arch.descriptor()
     }
 
     pub fn set_governor_mode(&self, mode: oktin_hw::governor::GovernorMode) {
@@ -175,7 +204,7 @@ impl DaemonState {
             let meta = m.metadata();
             list.push(ModelDescriptor {
                 id: self.model_name.clone(),
-                context_len: meta.hidden_size.max(2048),
+                context_len: meta.max_position_embeddings.unwrap_or(2048),
                 quantization: meta
                     .quantization_method
                     .clone()
@@ -282,7 +311,6 @@ fn tokenize_words(text: &str) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(feature = "cuda")]
 fn emit_delta_checked(
     writer: &Arc<Mutex<IpcStream>>,
     req_id: &str,
@@ -320,9 +348,16 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                 }
             }
             #[cfg(feature = "cuda")]
-            if let Ok(mut cg) = state.cuda_engine.lock() {
-                if let Some(ref mut ce) = *cg {
-                    ce.clear_kv();
+            {
+                if let Ok(mut cg) = state.cuda_engine.lock() {
+                    if let Some(ref mut ce) = *cg {
+                        ce.clear_kv();
+                    }
+                }
+                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
+                    if let Some(ref mut de) = *dg {
+                        de.clear_kv();
+                    }
                 }
             }
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
@@ -370,9 +405,7 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                 );
                 return;
             };
-            if let Ok(mut gm) = state.governor_mode.lock() {
-                *gm = new_mode;
-            }
+            state.set_governor_mode(new_mode);
             let plan =
                 oktin_hw::governor::sample_live_plan(new_mode, state.profile.memory.total_mb);
             let _ = write_ndjson_line(
@@ -462,9 +495,16 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                 }
             }
             #[cfg(feature = "cuda")]
-            if let Ok(mut cg) = state.cuda_engine.lock() {
-                if let Some(ref mut ce) = *cg {
-                    ce.set_sampling(cfg);
+            {
+                if let Ok(mut cg) = state.cuda_engine.lock() {
+                    if let Some(ref mut ce) = *cg {
+                        ce.set_sampling(cfg);
+                    }
+                }
+                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
+                    if let Some(ref mut de) = *dg {
+                        de.set_sampling(cfg);
+                    }
                 }
             }
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
@@ -504,10 +544,26 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
 
             let cancel_flag = state.register_request(&req.id);
             let started = Instant::now();
+            // Acquire a scheduler slot (RAII release on exit/cancel/panic).
+            if let Err(reason) = state
+                .batch_scheduler
+                .enqueue(oktin_core::batch::BatchTicket {
+                    request_id: req.id.clone(),
+                    tenant_id: "local".to_string(),
+                    prompt_tokens: prompt.len().div_ceil(4),
+                    max_new_tokens: 512,
+                })
+            {
+                state.unregister_request(&req.id);
+                let _ = write_ndjson_line(writer, &format_error(&req.id, "busy", reason));
+                return;
+            }
+            let _slot_guards = state.batch_scheduler.admit_next_batch();
 
             let token_ids = if let Some(tok) = &state.tokenizer {
-                if prompt.contains("<|im_start|>") {
-                    // Already formatted as multi-turn ChatML (e.g. from oktin-tui); do not double-wrap!
+                let rs = state.arch_desc.chat_role_start;
+                if (!rs.is_empty() && prompt.contains(rs)) || prompt.contains("<|im_start|>") {
+                    // Already formatted as multi-turn chat prompt; do not double-wrap.
                     tok.encode_with_special(prompt)
                 } else {
                     let formatted = tok.format_chatml(None, prompt);
@@ -668,6 +724,10 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
 
                 if let Ok(mut cq) = state.cpu_q4_engine.lock() {
                     if let Some(ref mut ce) = *cq {
+                        ce.set_governor_hints(
+                            state.live_prefill_chunk.load(Ordering::Relaxed),
+                            state.live_yield_ms.load(Ordering::Relaxed),
+                        );
                         let mut ttft_ms: u64 = 0;
                         let mut first = true;
                         let mut cancelled = false;
@@ -687,7 +747,7 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                                 } else {
                                     format!("<tok{tok_id}> ")
                                 };
-                                write_ndjson_line(writer, &format_delta(&req.id, &piece)).is_ok()
+                                emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
                             });
                         state.unregister_request(&req.id);
                         if cancelled {
@@ -751,7 +811,7 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                         } else {
                             format!("<tok{tok_id}> ")
                         };
-                        write_ndjson_line(writer, &format_delta(&req.id, &piece)).is_ok()
+                        emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
                     },
                 );
 
@@ -871,7 +931,7 @@ pub fn resolve_model_file(name_or_path: &str) -> Option<std::path::PathBuf> {
     }
 
     // Check ~/.local/share/oktin/models/<name_or_path>
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let base = Path::new(&home).join(".local/share/oktin/models");
         let candidate_dir = base.join(name_or_path);
         if candidate_dir.is_dir() {
@@ -918,7 +978,7 @@ fn find_tensor_file_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
 /// Discovers all installed models in ~/.local/share/oktin/models/
 pub fn discover_installed_models() -> Vec<(String, std::path::PathBuf, u64)> {
     let mut out = Vec::new();
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
         return out;
     };
     let base = Path::new(&home).join(".local/share/oktin/models");

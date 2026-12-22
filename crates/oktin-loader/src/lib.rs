@@ -97,6 +97,7 @@ pub struct ModelMetadata {
     pub rope_theta: f32,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<u32>,
+    pub max_position_embeddings: Option<u32>,
     pub quantization_method: Option<String>,
 }
 
@@ -157,11 +158,23 @@ pub fn build_oktin_file(
     vocab_size: u32,
     tensors: &[TensorSpec],
 ) -> Vec<u8> {
-    let mut dir_buf = Vec::new();
+    // Pass 1: compute serialized directory byte length so tensor offsets start at the real
+    // 4096-aligned payload base (handles models with >60 tensors whose directory exceeds 4032 bytes).
+    let mut dir_len = DIR_MAGIC.len() + 4;
+    for t in tensors {
+        dir_len += 2 + t.name.len() + 1 + 1 + t.shape.len() * 8 + 8 + 8 + 1;
+        if t.quant_meta.is_some() {
+            dir_len += 4 + 8 + 8;
+        }
+    }
+    let header_and_dir = 64 + dir_len;
+    let payload_base = header_and_dir.div_ceil(4096) * 4096;
+
+    let mut dir_buf = Vec::with_capacity(dir_len);
     dir_buf.extend_from_slice(&DIR_MAGIC);
     dir_buf.extend_from_slice(&(tensors.len() as u32).to_le_bytes());
 
-    let mut current_offset: u64 = 4096;
+    let mut current_offset: u64 = payload_base as u64;
     let mut payload_buf = Vec::new();
 
     for t in tensors {
@@ -174,7 +187,7 @@ pub fn build_oktin_file(
             dir_buf.extend_from_slice(&(dim as u64).to_le_bytes());
         }
 
-        // Align current_offset to 4096 if needed, or align within payload
+        // Align tensor payload start to 4096 bytes.
         let rem = payload_buf.len() % 4096;
         if rem != 0 {
             let pad = 4096 - rem;
@@ -206,13 +219,11 @@ pub fn build_oktin_file(
         64,
     );
 
-    let mut file_buf = Vec::new();
+    let mut file_buf = Vec::with_capacity(payload_base + payload_buf.len());
     file_buf.extend_from_slice(&header.to_bytes());
     file_buf.resize(64, 0);
     file_buf.extend_from_slice(&dir_buf);
-    if file_buf.len() < 4096 {
-        file_buf.resize(4096, 0);
-    }
+    file_buf.resize(payload_base, 0);
     file_buf.extend_from_slice(&payload_buf);
     file_buf
 }
@@ -410,6 +421,7 @@ impl MappedModel {
             rope_theta: 10000.0,
             bos_token_id: None,
             eos_token_id: None,
+            max_position_embeddings: None,
             quantization_method: None,
         };
 
@@ -531,6 +543,13 @@ fn parse_oktin_directory(
     let mut pos = dir_off + 8;
     let count = u32::from_le_bytes(mmap[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
+    // Each directory entry requires at least 21 bytes; reject impossible counts before allocating.
+    let remaining = mmap.len().saturating_sub(pos);
+    if count > remaining / 21 {
+        return Err(LoaderError::InvalidFormat(format!(
+            "tensor directory count {count} exceeds file bounds"
+        )));
+    }
 
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
@@ -803,6 +822,7 @@ impl SafeTensorsLoader {
             rope_theta: 10000.0,
             bos_token_id: None,
             eos_token_id: None,
+            max_position_embeddings: None,
             quantization_method: None,
         };
 
@@ -845,8 +865,16 @@ impl SafeTensorsLoader {
                             .get("bos_token_id")
                             .and_then(JsonValue::as_u64)
                             .map(|v| v as u32);
-                        metadata.eos_token_id = cfg
-                            .get("eos_token_id")
+                        metadata.eos_token_id = cfg.get("eos_token_id").and_then(|v| {
+                            v.as_u64().map(|n| n as u32).or_else(|| {
+                                v.as_array()
+                                    .and_then(|arr| arr.first())
+                                    .and_then(JsonValue::as_u64)
+                                    .map(|n| n as u32)
+                            })
+                        });
+                        metadata.max_position_embeddings = cfg
+                            .get("max_position_embeddings")
                             .and_then(JsonValue::as_u64)
                             .map(|v| v as u32);
                         metadata.quantization_method = cfg
@@ -1109,6 +1137,31 @@ mod tests {
         fs::write(&path, bad_off).expect("write");
         let err = MappedModel::open(&path).unwrap_err();
         assert!(matches!(err, LoaderError::InvalidDataOffset { .. }));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_build_oktin_file_with_large_directory() {
+        let specs: Vec<TensorSpec> = (0..100)
+            .map(|i| TensorSpec {
+                name: format!("model.layers.{i}.self_attn.q_proj.weight"),
+                dtype: TensorDtype::F32,
+                shape: vec![2, 2],
+                data: (i as f32).to_le_bytes().repeat(4),
+                quant_meta: None,
+            })
+            .collect();
+        let bytes = build_oktin_file(2, 100, 16, &specs);
+        let path = temp_model_path("large_dir", "oktin");
+        fs::write(&path, bytes).expect("write");
+        let loader = MappedModel::open(&path).expect("open");
+        assert_eq!(loader.tensor_entries().len(), 100);
+        for i in [0usize, 50, 99] {
+            let name = format!("model.layers.{i}.self_attn.q_proj.weight");
+            let slice = ModelFormatLoader::weights_slice(&loader, &name).expect("slice");
+            let first = f32::from_le_bytes(slice[0..4].try_into().unwrap());
+            assert_eq!(first, i as f32);
+        }
         let _ = fs::remove_file(&path);
     }
 }

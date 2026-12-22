@@ -1,0 +1,10 @@
+[package]
+name = "oktin-rocm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional AMD ROCm/HIP GPU backend for Oktin (CDNA MI300X & RDNA)"
+
+[features]
+default = []
+rocm = []

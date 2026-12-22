@@ -248,12 +248,15 @@ fn handle_http_connection(
 
     // Health check (/health, /healthz, /ping)
     if method == "GET" && (path == "/health" || path == "/healthz" || path == "/ping") {
-        let body: &[u8] = if path == "/health" {
-            b"{\"status\":\"ok\",\"service\":\"oktin-edge\"}"
+        let body = if path == "/health" {
+            format!(
+                "{{\"status\":\"ok\",\"service\":\"oktin-edge\",\"version\":\"{}\"}}",
+                env!("CARGO_PKG_VERSION")
+            )
         } else {
-            b"{\"status\":\"ok\"}"
+            "{\"status\":\"ok\"}".to_string()
         };
-        write_http_response(&mut stream, 200, "OK", "application/json", body)?;
+        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
         return Ok(());
     }
 

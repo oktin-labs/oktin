@@ -14,9 +14,115 @@
 //! - flat, pre-reserved KV cache per layer and a pre-computed RoPE frequency table.
 
 use crate::quant::{dot_q4_g64_row, Q4Matrix, Q4_GROUP_SIZE};
-use oktin_loader::{AdviceHint, ModelFormatLoader};
+use crate::quant_ladder::{f16_bits_to_f32, LadderMatrix, QuantTier};
+use oktin_loader::{AdviceHint, ModelFormatLoader, TensorDtype};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::sync::OnceLock;
+
+/// IEEE-754 round-to-nearest-even conversion from `f32` to `bfloat16` bits.
+#[inline]
+pub fn f32_to_bf16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let exp = (bits >> 23) & 0xFF;
+    if exp == 0xFF {
+        // Preserve Inf/NaN payload as quiet NaN if non-zero mantissa.
+        return if (bits & 0x007F_FFFF) != 0 {
+            ((bits >> 16) as u16) | 0x0040
+        } else {
+            (bits >> 16) as u16
+        };
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7FFF + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+fn to_bf16_bytes<'a>(
+    name: &str,
+    dtype: TensorDtype,
+    raw: &'a [u8],
+) -> Result<Cow<'a, [u8]>, String> {
+    match dtype {
+        TensorDtype::BF16 => Ok(Cow::Borrowed(raw)),
+        TensorDtype::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(format!(
+                    "tensor '{name}' has odd F16 byte length {}",
+                    raw.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            for c in raw.as_chunks::<2>().0 {
+                let f = f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        TensorDtype::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(format!(
+                    "tensor '{name}' has invalid F32 byte length {}",
+                    raw.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for c in raw.as_chunks::<4>().0 {
+                let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        other => Err(format!(
+            "unsupported tensor dtype '{other:?}' for '{name}' on CPU backend (expected BF16, F16, or F32)"
+        )),
+    }
+}
+
+fn decode_tensor_to_f32(name: &str, dtype: TensorDtype, raw: &[u8]) -> Result<Vec<f32>, String> {
+    match dtype {
+        TensorDtype::BF16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(format!(
+                    "tensor '{name}' has odd BF16 byte length {}",
+                    raw.len()
+                ));
+            }
+            Ok(decode_bf16(raw))
+        }
+        TensorDtype::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(format!(
+                    "tensor '{name}' has odd F16 byte length {}",
+                    raw.len()
+                ));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect())
+        }
+        TensorDtype::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(format!(
+                    "tensor '{name}' has invalid F32 byte length {}",
+                    raw.len()
+                ));
+            }
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        }
+        other => Err(format!(
+            "unsupported tensor dtype '{other:?}' for '{name}' on CPU backend (expected BF16, F16, or F32)"
+        )),
+    }
+}
 
 /// Maximum number of prompt tokens processed together in one batched prefill step.
 const PREFILL_CHUNK: usize = 64;
@@ -77,37 +183,54 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
         return argmax(logits);
     }
     let inv_t = 1.0 / cfg.temperature.max(1e-5);
-    let k = if cfg.top_k == 0 || cfg.top_k >= logits.len() {
-        logits.len().min(64)
-    } else {
-        cfg.top_k.min(logits.len())
-    };
-    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
-    let mut min_in_top = f32::NEG_INFINITY;
-    for (i, &val) in logits.iter().enumerate() {
-        if top.len() < k {
-            top.push((i, val));
-            if top.len() == k {
-                top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                min_in_top = top[k - 1].1;
-            }
-        } else if val > min_in_top {
-            top[k - 1] = (i, val);
-            let mut j = k - 1;
-            while j > 0 && top[j].1 > top[j - 1].1 {
-                top.swap(j, j - 1);
-                j -= 1;
-            }
-            min_in_top = top[k - 1].1;
+    let disable_topk = cfg.top_k == 0 || cfg.top_k >= logits.len();
+    let mut top: Vec<(usize, f32)> = if disable_topk {
+        let mut all: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &val)| val.is_finite().then_some((i, val)))
+            .collect();
+        if all.is_empty() {
+            return 0;
         }
-    }
-    if top.len() < k {
-        top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    }
+        all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        all
+    } else {
+        let k = cfg.top_k.min(logits.len());
+        let mut buf: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+        let mut min_in_top = f32::NEG_INFINITY;
+        for (i, &val) in logits.iter().enumerate() {
+            if !val.is_finite() {
+                continue;
+            }
+            if buf.len() < k {
+                buf.push((i, val));
+                if buf.len() == k {
+                    buf.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    min_in_top = buf[k - 1].1;
+                }
+            } else if val > min_in_top {
+                buf[k - 1] = (i, val);
+                let mut j = k - 1;
+                while j > 0 && buf[j].1 > buf[j - 1].1 {
+                    buf.swap(j, j - 1);
+                    j -= 1;
+                }
+                min_in_top = buf[k - 1].1;
+            }
+        }
+        if buf.is_empty() {
+            return 0;
+        }
+        if buf.len() < k {
+            buf.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        buf
+    };
     let max_logit = top[0].1;
     let mut probs: Vec<(usize, f32)> = Vec::with_capacity(top.len());
     let mut sum = 0.0f32;
-    for (idx, val) in top {
+    for (idx, val) in top.drain(..) {
         let p = ((val - max_logit) * inv_t).exp();
         sum += p;
         probs.push((idx, p));
@@ -167,26 +290,48 @@ fn physical_cores() -> usize {
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") else {
-        return logical;
-    };
-    let mut cores = std::collections::HashSet::new();
-    let mut physical_id = String::new();
-    for line in info.lines() {
-        if let Some(v) = line.strip_prefix("physical id") {
-            physical_id = v.trim_start_matches([' ', '\t', ':']).to_string();
-        } else if let Some(v) = line.strip_prefix("core id") {
-            cores.insert((
-                physical_id.clone(),
-                v.trim_start_matches([' ', '\t', ':']).to_string(),
-            ));
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut cores = std::collections::HashSet::new();
+            let mut physical_id = String::new();
+            for line in info.lines() {
+                if let Some(v) = line.strip_prefix("physical id") {
+                    physical_id = v.trim_start_matches([' ', '\t', ':']).to_string();
+                } else if let Some(v) = line.strip_prefix("core id") {
+                    cores.insert((
+                        physical_id.clone(),
+                        v.trim_start_matches([' ', '\t', ':']).to_string(),
+                    ));
+                }
+            }
+            if !cores.is_empty() {
+                return cores.len().min(logical);
+            }
         }
     }
-    if cores.is_empty() {
-        logical
-    } else {
-        cores.len().min(logical)
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.physicalcpu"])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>() {
+                    if n > 0 {
+                        return n.min(logical);
+                    }
+                }
+            }
+        }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if logical > 2 {
+            return (logical / 2).max(1);
+        }
+    }
+    logical
 }
 
 fn has_avx2_fma() -> bool {
@@ -452,6 +597,42 @@ unsafe fn dot_q4_g64_avx2(packed: &[u8], scales: &[f32], even: &[f32], odd: &[f3
     _mm_cvtss_f32(s)
 }
 
+/// Quantization policy for host-resident CPU inference weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuQuantPolicy {
+    Bf16,
+    Fixed(QuantTier),
+    /// Mixed-precision sensitivity-aware policy using `QuantTier::for_tensor`.
+    Auto(QuantTier),
+}
+
+impl CpuQuantPolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "bf16" | "f16" | "fp16" | "none" => Some(Self::Bf16),
+            "auto" => Some(Self::Auto(QuantTier::Q4G64)),
+            other => QuantTier::parse(other).map(Self::Fixed),
+        }
+    }
+
+    pub fn resolve_tensor(self, name: &str, total_layers: usize) -> Option<QuantTier> {
+        match self {
+            Self::Bf16 => None,
+            Self::Fixed(tier) => Some(tier),
+            Self::Auto(bulk) => Some(QuantTier::for_tensor(name, bulk, total_layers)),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Bf16 => "BF16".to_string(),
+            Self::Fixed(tier) => tier.as_str().to_string(),
+            Self::Auto(bulk) => format!("auto ({} bulk + protected Q6/Q8)", bulk.as_str()),
+        }
+    }
+}
+
 /// Host-resident weight matrix `[out_dim, in_dim]`.
 pub enum HostWeight {
     Bf16 {
@@ -460,15 +641,36 @@ pub enum HostWeight {
         in_dim: usize,
     },
     Q4(Q4Matrix),
+    Ladder(LadderMatrix),
 }
 
 impl HostWeight {
     /// Builds a host weight from raw BF16 bytes, quantizing to `Q4_G64` when requested and possible.
     pub fn from_bf16(raw: &[u8], out_dim: usize, in_dim: usize, use_q4: bool) -> Self {
-        if use_q4 && in_dim.is_multiple_of(Q4_GROUP_SIZE) {
-            if let Some(m) = Q4Matrix::from_bf16_bytes(raw, out_dim, in_dim) {
-                return Self::Q4(m);
+        let tier = if use_q4 { Some(QuantTier::Q4G64) } else { None };
+        Self::from_bf16_with_tier(raw, out_dim, in_dim, tier)
+    }
+
+    /// Builds a host weight using an explicit `.oktin` ladder tier (or BF16 when `None`).
+    /// Keeps `Q4_G64` on `Q4Matrix` so AVX-512 VNNI / AVX2 / NEON fast paths stay untouched.
+    pub fn from_bf16_with_tier(
+        raw: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+        tier: Option<QuantTier>,
+    ) -> Self {
+        match tier {
+            Some(QuantTier::Q4G64) if in_dim.is_multiple_of(Q4_GROUP_SIZE) => {
+                if let Some(m) = Q4Matrix::from_bf16_bytes(raw, out_dim, in_dim) {
+                    return Self::Q4(m);
+                }
             }
+            Some(t) if in_dim.is_multiple_of(Q4_GROUP_SIZE) => {
+                if let Some(m) = LadderMatrix::from_bf16_bytes(t, raw, out_dim, in_dim) {
+                    return Self::Ladder(m);
+                }
+            }
+            _ => {}
         }
         Self::Bf16 {
             data: raw[..out_dim * in_dim * 2].to_vec(),
@@ -481,6 +683,7 @@ impl HostWeight {
         match self {
             Self::Bf16 { out_dim, .. } => *out_dim,
             Self::Q4(m) => m.out_dim,
+            Self::Ladder(m) => m.out_dim,
         }
     }
 
@@ -488,6 +691,7 @@ impl HostWeight {
         match self {
             Self::Bf16 { in_dim, .. } => *in_dim,
             Self::Q4(m) => m.in_dim,
+            Self::Ladder(m) => m.in_dim,
         }
     }
 
@@ -495,6 +699,7 @@ impl HostWeight {
         match self {
             Self::Bf16 { data, .. } => data.len(),
             Self::Q4(m) => m.memory_bytes(),
+            Self::Ladder(m) => m.memory_bytes(),
         }
     }
 
@@ -507,7 +712,7 @@ impl HostWeight {
                 let packed = &m.packed[r * ppr..(r + 1) * ppr];
                 let scales = &m.scales[r * gpr..(r + 1) * gpr];
                 #[cfg(target_arch = "x86_64")]
-                {
+                if x.x.len() >= m.in_dim {
                     if has_avx512_vnni() {
                         // SAFETY: AVX-512 VNNI availability checked at runtime; slice lengths match `in_dim`.
                         return unsafe {
@@ -525,6 +730,7 @@ impl HostWeight {
                 }
                 dot_q4_g64_row(packed, scales, &x.x)
             }
+            Self::Ladder(m) => m.dot_row(r, &x.x),
             Self::Bf16 { data, in_dim, .. } => {
                 crate::dot_bf16_row(&data[r * in_dim * 2..(r + 1) * in_dim * 2], &x.x)
             }
@@ -572,6 +778,11 @@ impl HostWeight {
                         out.push((((b >> 4) & 0x0F) as i32 - 8) as f32 * s);
                     }
                 }
+                out
+            }
+            Self::Ladder(m) => {
+                let mut out = vec![0.0f32; m.in_dim];
+                m.dequant_row(r, &mut out);
                 out
             }
             Self::Bf16 { data, in_dim, .. } => data[r * in_dim * 2..(r + 1) * in_dim * 2]
@@ -713,6 +924,21 @@ impl Rope {
 
     fn apply(&self, heads: &mut [f32], pos: usize) {
         let half = self.head_dim / 2;
+        if half <= 128 {
+            let mut sc = [(0.0f32, 1.0f32); 128];
+            for (i, &f) in self.inv_freq.iter().take(half).enumerate() {
+                sc[i] = (pos as f32 * f).sin_cos();
+            }
+            for head in heads.chunks_exact_mut(self.head_dim) {
+                for (i, &(s, c)) in sc[..half].iter().enumerate() {
+                    let x0 = head[i];
+                    let x1 = head[i + half];
+                    head[i] = x0 * c - x1 * s;
+                    head[i + half] = x1 * c + x0 * s;
+                }
+            }
+            return;
+        }
         let sc: Vec<(f32, f32)> = self
             .inv_freq
             .iter()
@@ -730,8 +956,8 @@ impl Rope {
 }
 
 fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / (x.len().max(1) as f32);
-    let inv = 1.0 / (mean_sq + eps).sqrt();
+    let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (x.len().max(1) as f64);
+    let inv = (1.0 / (mean_sq + eps as f64).sqrt()) as f32;
     x.iter().zip(w).map(|(&a, &b)| a * inv * b).collect()
 }
 
@@ -768,6 +994,21 @@ impl CpuLayer {
     /// Loads layer `l` from the model, quantizing projections to `Q4_G64` when `use_q4` is set.
     /// The mmap pages of every tensor are released right after the copy so RSS stays bounded.
     pub fn load(loader: &dyn ModelFormatLoader, l: usize, use_q4: bool) -> Result<Self, String> {
+        let policy = if use_q4 {
+            CpuQuantPolicy::Fixed(QuantTier::Q4G64)
+        } else {
+            CpuQuantPolicy::Bf16
+        };
+        Self::load_with_policy(loader, l, loader.metadata().layer_count as usize, policy)
+    }
+
+    /// Loads layer `l` using a full [`CpuQuantPolicy`] (supports `Q2_I64`–`Q8_G64`, `auto`, `bf16`).
+    pub fn load_with_policy(
+        loader: &dyn ModelFormatLoader,
+        l: usize,
+        total_layers: usize,
+        policy: CpuQuantPolicy,
+    ) -> Result<Self, String> {
         let entries = loader.tensor_entries();
         let read = |name: &str| -> Result<&[u8], String> {
             loader
@@ -781,18 +1022,20 @@ impl CpuLayer {
                 .find(|e| e.name == name)
                 .ok_or_else(|| format!("missing tensor: {name}"))?;
             let bytes = read(&name)?;
+            let bf16 = to_bf16_bytes(&name, e.dtype, bytes)?;
             let (out_dim, in_dim) = match e.shape.as_slice() {
                 [o, i] => (*o, *i),
-                _ => (1, bytes.len() / 2),
+                _ => (1, bf16.len() / 2),
             };
-            let w = HostWeight::from_bf16(bytes, out_dim, in_dim, use_q4);
+            let tier = policy.resolve_tensor(&name, total_layers);
+            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier);
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             Ok(w)
         };
         let vec_opt = |suffix: &str| -> Result<Option<Vec<f32>>, String> {
             let name = format!("model.layers.{l}.{suffix}");
-            if entries.iter().any(|e| e.name == name) {
-                Ok(Some(decode_bf16(read(&name)?)))
+            if let Some(e) = entries.iter().find(|e| e.name == name) {
+                Ok(Some(decode_tensor_to_f32(&name, e.dtype, read(&name)?)?))
             } else {
                 Ok(None)
             }
@@ -1096,6 +1339,8 @@ pub struct CpuResidentEngine {
     pub repetition_penalty: f32,
     pub repetition_window: usize,
     pub sampling: SamplingConfig,
+    prefill_chunk: usize,
+    yield_ms: u64,
     rng_state: u64,
 }
 
@@ -1106,8 +1351,23 @@ impl CpuResidentEngine {
         max_seq: usize,
         use_q4: bool,
     ) -> Result<Self, String> {
+        let policy = if use_q4 {
+            CpuQuantPolicy::Fixed(QuantTier::Q4G64)
+        } else {
+            CpuQuantPolicy::Bf16
+        };
+        Self::load_with_policy(loader, max_seq, policy)
+    }
+
+    /// Loads every tensor into RAM using a full [`CpuQuantPolicy`] (`Q2_I64`–`Q8_G64`, `auto`, `bf16`).
+    pub fn load_with_policy(
+        loader: &dyn ModelFormatLoader,
+        max_seq: usize,
+        policy: CpuQuantPolicy,
+    ) -> Result<Self, String> {
         let cfg = CpuModelConfig::from_loader(loader, max_seq)?;
         let entries = loader.tensor_entries();
+        let n_layers = loader.metadata().layer_count as usize;
         let find = |cands: &[&str]| -> Result<String, String> {
             cands
                 .iter()
@@ -1116,10 +1376,16 @@ impl CpuResidentEngine {
                 .ok_or_else(|| format!("missing tensor: {}", cands.join(", ")))
         };
         let matrix = |name: &str, out_dim: usize, in_dim: usize| -> Result<HostWeight, String> {
+            let e = entries
+                .iter()
+                .find(|e| e.name == name)
+                .ok_or_else(|| format!("missing tensor: {name}"))?;
             let bytes = loader
                 .weights_slice(name)
-                .map_err(|e| format!("read {name}: {e}"))?;
-            let w = HostWeight::from_bf16(bytes, out_dim, in_dim, use_q4);
+                .map_err(|err| format!("read {name}: {err}"))?;
+            let bf16 = to_bf16_bytes(name, e.dtype, bytes)?;
+            let tier = policy.resolve_tensor(name, n_layers);
+            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier);
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(w)
         };
@@ -1127,19 +1393,24 @@ impl CpuResidentEngine {
         let embed_name = find(&["model.embed_tokens.weight", "embed_tokens.weight"])?;
         let embed = matrix(&embed_name, cfg.vocab, cfg.hidden)?;
         let norm_name = find(&["model.norm.weight", "norm.weight"])?;
-        let final_norm = decode_bf16(
+        let norm_entry = entries
+            .iter()
+            .find(|e| e.name == norm_name)
+            .ok_or_else(|| format!("missing tensor: {norm_name}"))?;
+        let final_norm = decode_tensor_to_f32(
+            &norm_name,
+            norm_entry.dtype,
             loader
                 .weights_slice(&norm_name)
                 .map_err(|e| format!("read {norm_name}: {e}"))?,
-        );
+        )?;
         let lm_head = if entries.iter().any(|e| e.name == "lm_head.weight") {
             Some(matrix("lm_head.weight", cfg.vocab, cfg.hidden)?)
         } else {
             None
         };
-        let n_layers = loader.metadata().layer_count as usize;
         let layers = (0..n_layers)
-            .map(|l| CpuLayer::load(loader, l, use_q4))
+            .map(|l| CpuLayer::load_with_policy(loader, l, n_layers, policy))
             .collect::<Result<Vec<_>, _>>()?;
         let rope = Rope::new(cfg.head_dim, cfg.rope_theta);
         Ok(Self {
@@ -1153,8 +1424,15 @@ impl CpuResidentEngine {
             repetition_penalty: DEFAULT_REPETITION_PENALTY,
             repetition_window: DEFAULT_REPETITION_WINDOW,
             sampling: SamplingConfig::default(),
+            prefill_chunk: PREFILL_CHUNK,
+            yield_ms: 0,
             rng_state: 42,
         })
+    }
+
+    pub fn set_governor_hints(&mut self, prefill_chunk: usize, yield_ms: u64) {
+        self.prefill_chunk = prefill_chunk.clamp(8, 256);
+        self.yield_ms = yield_ms.min(10);
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -1176,8 +1454,8 @@ impl CpuResidentEngine {
         self.rng_state = cfg.seed;
     }
 
-    /// Feeds `tokens` at positions `start_pos..` and returns the next token.
-    fn forward_tokens(&mut self, tokens: &[u32], start_pos: usize) -> u32 {
+    /// Feeds `tokens` at positions `start_pos..` and optionally computes next token logits.
+    fn forward_tokens(&mut self, tokens: &[u32], start_pos: usize, compute_logits: bool) -> u32 {
         let h = self.cfg.hidden;
         let mut hidden = Vec::with_capacity(tokens.len() * h);
         for &tok in tokens {
@@ -1190,6 +1468,9 @@ impl CpuResidentEngine {
             &self.cfg,
             &self.rope,
         );
+        if !compute_logits {
+            return 0;
+        }
 
         let last = &hidden[(tokens.len() - 1) * h..];
         let normed = [PreparedInput::new(rmsnorm(
@@ -1203,7 +1484,7 @@ impl CpuResidentEngine {
             .unwrap_or(&self.embed)
             .matmul(&normed, &mut logits);
         if self.repetition_penalty > 1.0 {
-            let win = self.repetition_window.min(DEFAULT_REPETITION_WINDOW);
+            let win = self.repetition_window;
             let start = self.cached_tokens.len().saturating_sub(win);
             apply_repetition_penalty(
                 &mut logits,
@@ -1230,9 +1511,20 @@ impl CpuResidentEngine {
             return (0, 0, 0);
         }
         let max_seq = self.cfg.max_seq;
+        let sink_buf: Vec<u32>;
         let prompt: &[u32] = if prompt_tokens.len() >= max_seq {
             self.clear_kv();
-            &prompt_tokens[prompt_tokens.len() - max_seq.saturating_sub(128).max(1)..]
+            let keep_recent = max_seq.saturating_sub(128).max(16);
+            let mut sink = crate::kv_sink::StreamingKvSink::new(4, keep_recent);
+            for (idx, &tok) in prompt_tokens.iter().enumerate() {
+                sink.push(tok, idx < 4);
+            }
+            sink_buf = sink
+                .ordered_rope_positions()
+                .into_iter()
+                .map(|(slot, _)| slot.token_id)
+                .collect();
+            &sink_buf
         } else {
             prompt_tokens
         };
@@ -1251,13 +1543,18 @@ impl CpuResidentEngine {
         }
 
         let new_prefill = prompt.len() - common;
+        let chunk_sz = self.prefill_chunk.max(1);
         let mut next = 0u32;
         let mut pos = common;
         while pos < prompt.len() {
-            let end = (pos + PREFILL_CHUNK).min(prompt.len());
-            next = self.forward_tokens(&prompt[pos..end], pos);
+            let end = (pos + chunk_sz).min(prompt.len());
+            let is_last_chunk = end == prompt.len();
             self.cached_tokens.extend_from_slice(&prompt[pos..end]);
+            next = self.forward_tokens(&prompt[pos..end], pos, is_last_chunk);
             pos = end;
+            if !is_last_chunk && self.yield_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.yield_ms));
+            }
         }
 
         let mut generated = 0usize;
@@ -1271,7 +1568,9 @@ impl CpuResidentEngine {
             if !on_token(next) {
                 break;
             }
-            next = self.forward_tokens(&[next], cur);
+            if step + 1 < max_new_tokens {
+                next = self.forward_tokens(&[next], cur, true);
+            }
         }
         (common, new_prefill, generated)
     }
@@ -1379,5 +1678,24 @@ mod tests {
                 "top_k=2 must pick from top 2: got {tok}"
             );
         }
+
+        // top_k == 0 disables top-k truncation (must not cap at 64).
+        let mut wide = vec![-100.0f32; 128];
+        wide[120] = 10.0;
+        let no_topk = SamplingConfig {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 0,
+            ..Default::default()
+        };
+        assert_eq!(sample_logits(&wide, &no_topk, &mut rng2), 120);
+
+        // NaN logits must be ignored rather than winning argmax/sampling.
+        let with_nan = vec![f32::NAN, 1.0, 5.0, f32::NEG_INFINITY];
+        assert_eq!(
+            sample_logits(&with_nan, &SamplingConfig::default(), &mut rng2),
+            2
+        );
+        assert_eq!(sample_logits(&with_nan, &no_topk, &mut rng2), 2);
     }
 }

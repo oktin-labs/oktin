@@ -47,10 +47,13 @@ impl JsonValue {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut parser = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = parser.parse_value()?;
     parser.skip_ws();
@@ -63,6 +66,7 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -119,11 +123,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
         self.next_byte(); // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.next_byte();
+            self.depth -= 1;
             return Ok(JsonValue::Object(map));
         }
 
@@ -147,15 +156,21 @@ impl<'a> Parser<'a> {
                 _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
             }
         }
+        self.depth -= 1;
         Ok(JsonValue::Object(map))
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
         self.next_byte(); // '['
         let mut arr = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.next_byte();
+            self.depth -= 1;
             return Ok(JsonValue::Array(arr));
         }
 
@@ -169,6 +184,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
             }
         }
+        self.depth -= 1;
         Ok(JsonValue::Array(arr))
     }
 
@@ -202,7 +218,31 @@ impl<'a> Parser<'a> {
                             let hex_str = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
                             let code = u32::from_str_radix(hex_str, 16)
                                 .map_err(|e| format!("bad unicode hex: {e}"))?;
-                            let ch = char::from_u32(code)
+                            let scalar = if (0xD800..=0xDBFF).contains(&code) {
+                                // Decode UTF-16 surrogate pair.
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(
+                                        "missing low surrogate in unicode escape".to_string()
+                                    );
+                                }
+                                self.pos += 2;
+                                let lo_hex = self
+                                    .bytes
+                                    .get(self.pos..self.pos + 4)
+                                    .ok_or_else(|| "short low surrogate escape".to_string())?;
+                                self.pos += 4;
+                                let lo_str =
+                                    std::str::from_utf8(lo_hex).map_err(|e| e.to_string())?;
+                                let lo = u32::from_str_radix(lo_str, 16)
+                                    .map_err(|e| format!("bad low surrogate hex: {e}"))?;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return Err("invalid low surrogate codepoint".to_string());
+                                }
+                                0x10000 + (((code - 0xD800) << 10) | (lo - 0xDC00))
+                            } else {
+                                code
+                            };
+                            let ch = char::from_u32(scalar)
                                 .ok_or_else(|| "invalid unicode codepoint".to_string())?;
                             out.push(ch);
                         }
@@ -247,5 +287,24 @@ impl<'a> Parser<'a> {
             .parse()
             .map_err(|e| format!("invalid number '{s}': {e}"))?;
         Ok(JsonValue::Number(n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_surrogate_pair_and_depth_limit() {
+        let val = parse_json(r#"{"emoji":"\uD83D\uDE00"}"#).expect("surrogate pair");
+        assert_eq!(
+            val.as_object()
+                .and_then(|m| m.get("emoji"))
+                .and_then(JsonValue::as_str),
+            Some("😀")
+        );
+
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_json(&deep).is_err());
     }
 }

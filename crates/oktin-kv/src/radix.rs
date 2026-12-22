@@ -170,7 +170,7 @@ impl RadixPrefixTree {
                     children: split_children,
                     parent,
                     slot_id: if ends_here { Some(slot_id) } else { None },
-                    ref_count: 0,
+                    ref_count: self.nodes[child_id].ref_count,
                     last_access: now,
                 });
                 self.nodes[child_id].parent = Some(split_id);
@@ -290,5 +290,19 @@ mod tests {
             tree.evict_to_budget(0);
         }
         assert_eq!(tree.nodes.len(), cap_before);
+    }
+
+    #[test]
+    fn test_radix_split_preserves_pinned_ref_count() {
+        let mut tree = RadixPrefixTree::new();
+        let n1 = tree.insert(&[1, 2, 3, 4, 5], 10);
+        tree.pin(n1);
+        // Diverge to force split of pinned node n1.
+        let _n2 = tree.insert(&[1, 2, 3, 9, 8], 20);
+        // Even before unpinning, evict_to_budget evicts only the unpinned [9, 8] leaf (2 tokens).
+        assert_eq!(tree.evict_to_budget(0), 2);
+        assert_eq!(tree.longest_match(&[1, 2, 3, 4, 5]).matched_tokens, 5);
+        tree.unpin(n1);
+        assert_eq!(tree.evict_to_budget(0), 5);
     }
 }

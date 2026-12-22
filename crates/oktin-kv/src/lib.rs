@@ -45,22 +45,36 @@ impl QuantizedPayload {
         match quant {
             KvQuantization::F32 => QuantizedPayload::F32(values.to_vec()),
             KvQuantization::Q8 => {
-                let max_abs = values.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                let max_abs = values
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .fold(0.0f32, |acc, &v| acc.max(v.abs()));
                 let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
                 let data = values
                     .iter()
-                    .map(|&v| (v / scale).round().clamp(-127.0, 127.0) as i8)
+                    .map(|&v| {
+                        if v.is_finite() {
+                            (v / scale).round().clamp(-127.0, 127.0) as i8
+                        } else {
+                            0
+                        }
+                    })
                     .collect();
                 QuantizedPayload::Q8 { scale, data }
             }
             KvQuantization::Q4 => {
-                let max_abs = values.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                let max_abs = values
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .fold(0.0f32, |acc, &v| acc.max(v.abs()));
                 let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 7.0 };
                 let mut packed = Vec::with_capacity(values.len().div_ceil(2));
                 for chunk in values.chunks(2) {
-                    let q0 = ((chunk[0] / scale).round().clamp(-7.0, 7.0) as i8 + 8) as u8;
+                    let v0 = if chunk[0].is_finite() { chunk[0] } else { 0.0 };
+                    let q0 = ((v0 / scale).round().clamp(-7.0, 7.0) as i8 + 8) as u8;
                     let q1 = if chunk.len() > 1 {
-                        ((chunk[1] / scale).round().clamp(-7.0, 7.0) as i8 + 8) as u8
+                        let v1 = if chunk[1].is_finite() { chunk[1] } else { 0.0 };
+                        ((v1 / scale).round().clamp(-7.0, 7.0) as i8 + 8) as u8
                     } else {
                         8
                     };
@@ -143,6 +157,10 @@ impl QuantizedPayload {
                     return None;
                 }
                 let len = u32::from_le_bytes(bytes[1..5].try_into().ok()?) as usize;
+                let data_bytes = len.checked_mul(4)?;
+                if bytes.len() < 5usize.checked_add(data_bytes)? {
+                    return None;
+                }
                 let mut v = Vec::with_capacity(len);
                 let mut idx = 5;
                 for _ in 0..len {

@@ -259,9 +259,6 @@ mod ffi {
     extern "C" {
         pub fn oktin_cuda_device_count() -> i32;
         pub fn oktin_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
-        pub fn oktin_cuda_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
-        pub fn oktin_cuda_free(dev_ptr: *mut c_void) -> i32;
-        pub fn oktin_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn oktin_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn oktin_cuda_synchronize() -> i32;
         pub fn oktin_cuda_reset_device() -> i32;
@@ -350,13 +347,9 @@ impl CudaDevice {
         seq_len: usize,
         scale: f32,
     ) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
         use std::ffi::c_void;
         let out_len = num_heads * head_dim;
-        let mut d_q: *mut c_void = std::ptr::null_mut();
-        let mut d_k: *mut c_void = std::ptr::null_mut();
-        let mut d_v: *mut c_void = std::ptr::null_mut();
-        let mut d_out: *mut c_void = std::ptr::null_mut();
-
         unsafe {
             let chk = |rc: i32| {
                 if rc == 0 {
@@ -365,38 +358,25 @@ impl CudaDevice {
                     Err(CudaError::KernelError(rc))
                 }
             };
-            chk(ffi::oktin_cuda_malloc(&mut d_q, std::mem::size_of_val(q)))?;
-            chk(ffi::oktin_cuda_malloc(
-                &mut d_k,
-                std::mem::size_of_val(k_cache),
-            ))?;
-            chk(ffi::oktin_cuda_malloc(
-                &mut d_v,
-                std::mem::size_of_val(v_cache),
-            ))?;
-            chk(ffi::oktin_cuda_malloc(&mut d_out, out_len * 4))?;
-
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_q,
-                q.as_ptr() as *const c_void,
+            let d_q = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                q.as_ptr() as *const u8,
                 std::mem::size_of_val(q),
             ))?;
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_k,
-                k_cache.as_ptr() as *const c_void,
+            let d_k = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                k_cache.as_ptr() as *const u8,
                 std::mem::size_of_val(k_cache),
             ))?;
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_v,
-                v_cache.as_ptr() as *const c_void,
+            let d_v = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                v_cache.as_ptr() as *const u8,
                 std::mem::size_of_val(v_cache),
             ))?;
+            let d_out = DeviceBuf::alloc(out_len * 4)?;
 
             chk(ffi::oktin_gqa_attention_kv(
-                d_q as *const f32,
-                d_k as *const f32,
-                d_v as *const f32,
-                d_out as *mut f32,
+                d_q.as_f32_ptr(),
+                d_k.as_f32_ptr(),
+                d_v.as_f32_ptr(),
+                d_out.as_f32_ptr(),
                 num_heads as i32,
                 num_kv_heads as i32,
                 head_dim as i32,
@@ -408,14 +388,9 @@ impl CudaDevice {
             let mut out = vec![0.0f32; out_len];
             chk(ffi::oktin_cuda_memcpy_d2h(
                 out.as_mut_ptr() as *mut c_void,
-                d_out,
+                d_out.as_ptr(),
                 out_len * 4,
             ))?;
-
-            let _ = ffi::oktin_cuda_free(d_q);
-            let _ = ffi::oktin_cuda_free(d_k);
-            let _ = ffi::oktin_cuda_free(d_v);
-            let _ = ffi::oktin_cuda_free(d_out);
             Ok(out)
         }
     }
@@ -445,11 +420,9 @@ impl DeviceBackend for CudaDevice {
         hidden: usize,
         eps: f32,
     ) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
         use std::ffi::c_void;
         let rows = x.len() / hidden.max(1);
-        let mut d_x: *mut c_void = std::ptr::null_mut();
-        let mut d_w: *mut c_void = std::ptr::null_mut();
-        let mut d_out: *mut c_void = std::ptr::null_mut();
         unsafe {
             let chk = |rc: i32| {
                 if rc == 0 {
@@ -458,28 +431,20 @@ impl DeviceBackend for CudaDevice {
                     Err(CudaError::KernelError(rc))
                 }
             };
-            chk(ffi::oktin_cuda_malloc(&mut d_x, std::mem::size_of_val(x)))?;
-            chk(ffi::oktin_cuda_malloc(
-                &mut d_w,
-                std::mem::size_of_val(weight_bf16),
-            ))?;
-            chk(ffi::oktin_cuda_malloc(&mut d_out, std::mem::size_of_val(x)))?;
-
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_x,
-                x.as_ptr() as *const c_void,
+            let d_x = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                x.as_ptr() as *const u8,
                 std::mem::size_of_val(x),
             ))?;
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_w,
-                weight_bf16.as_ptr() as *const c_void,
+            let d_w = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                weight_bf16.as_ptr() as *const u8,
                 std::mem::size_of_val(weight_bf16),
             ))?;
+            let d_out = DeviceBuf::alloc(std::mem::size_of_val(x))?;
 
             chk(ffi::oktin_bf16_rmsnorm(
-                d_x as *const f32,
-                d_w,
-                d_out as *mut f32,
+                d_x.as_f32_ptr(),
+                d_w.as_ptr(),
+                d_out.as_f32_ptr(),
                 rows as i32,
                 hidden as i32,
                 eps,
@@ -489,13 +454,9 @@ impl DeviceBackend for CudaDevice {
             let mut out = vec![0.0f32; x.len()];
             chk(ffi::oktin_cuda_memcpy_d2h(
                 out.as_mut_ptr() as *mut c_void,
-                d_out,
+                d_out.as_ptr(),
                 std::mem::size_of_val(x),
             ))?;
-
-            let _ = ffi::oktin_cuda_free(d_x);
-            let _ = ffi::oktin_cuda_free(d_w);
-            let _ = ffi::oktin_cuda_free(d_out);
             Ok(out)
         }
     }
@@ -521,10 +482,8 @@ impl DeviceBackend for CudaDevice {
         out_dim: usize,
         in_dim: usize,
     ) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
         use std::ffi::c_void;
-        let mut d_w: *mut c_void = std::ptr::null_mut();
-        let mut d_x: *mut c_void = std::ptr::null_mut();
-        let mut d_out: *mut c_void = std::ptr::null_mut();
         let out_len = batch * out_dim;
         unsafe {
             let chk = |rc: i32| {
@@ -534,28 +493,20 @@ impl DeviceBackend for CudaDevice {
                     Err(CudaError::KernelError(rc))
                 }
             };
-            chk(ffi::oktin_cuda_malloc(
-                &mut d_w,
+            let d_w = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                weight_bf16.as_ptr() as *const u8,
                 std::mem::size_of_val(weight_bf16),
             ))?;
-            chk(ffi::oktin_cuda_malloc(&mut d_x, std::mem::size_of_val(x)))?;
-            chk(ffi::oktin_cuda_malloc(&mut d_out, out_len * 4))?;
-
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_w,
-                weight_bf16.as_ptr() as *const c_void,
-                std::mem::size_of_val(weight_bf16),
-            ))?;
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_x,
-                x.as_ptr() as *const c_void,
+            let d_x = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                x.as_ptr() as *const u8,
                 std::mem::size_of_val(x),
             ))?;
+            let d_out = DeviceBuf::alloc(out_len * 4)?;
 
             chk(ffi::oktin_bf16_gemv_matmul(
-                d_w,
-                d_x as *const f32,
-                d_out as *mut f32,
+                d_w.as_ptr(),
+                d_x.as_f32_ptr(),
+                d_out.as_f32_ptr(),
                 batch as i32,
                 out_dim as i32,
                 in_dim as i32,
@@ -565,13 +516,9 @@ impl DeviceBackend for CudaDevice {
             let mut out = vec![0.0f32; out_len];
             chk(ffi::oktin_cuda_memcpy_d2h(
                 out.as_mut_ptr() as *mut c_void,
-                d_out,
+                d_out.as_ptr(),
                 out_len * 4,
             ))?;
-
-            let _ = ffi::oktin_cuda_free(d_w);
-            let _ = ffi::oktin_cuda_free(d_x);
-            let _ = ffi::oktin_cuda_free(d_out);
             Ok(out)
         }
     }
@@ -597,8 +544,8 @@ impl DeviceBackend for CudaDevice {
         pos: usize,
         theta: f32,
     ) -> Result<(), CudaError> {
+        use crate::resident::DeviceBuf;
         use std::ffi::c_void;
-        let mut d_vec: *mut c_void = std::ptr::null_mut();
         unsafe {
             let chk = |rc: i32| {
                 if rc == 0 {
@@ -607,17 +554,12 @@ impl DeviceBackend for CudaDevice {
                     Err(CudaError::KernelError(rc))
                 }
             };
-            chk(ffi::oktin_cuda_malloc(
-                &mut d_vec,
-                std::mem::size_of_val(vec),
-            ))?;
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_vec,
-                vec.as_ptr() as *const c_void,
+            let d_vec = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                vec.as_ptr() as *const u8,
                 std::mem::size_of_val(vec),
             ))?;
             chk(ffi::oktin_rope_apply(
-                d_vec as *mut f32,
+                d_vec.as_f32_ptr(),
                 num_heads as i32,
                 head_dim as i32,
                 pos as i32,
@@ -626,10 +568,9 @@ impl DeviceBackend for CudaDevice {
             chk(ffi::oktin_cuda_synchronize())?;
             chk(ffi::oktin_cuda_memcpy_d2h(
                 vec.as_mut_ptr() as *mut c_void,
-                d_vec,
+                d_vec.as_ptr(),
                 std::mem::size_of_val(vec),
             ))?;
-            let _ = ffi::oktin_cuda_free(d_vec);
             Ok(())
         }
     }
@@ -641,11 +582,9 @@ impl DeviceBackend for CudaDevice {
 
     #[cfg(feature = "cuda")]
     fn swiglu_silu_mul(&self, gate: &[f32], up: &[f32]) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
         use std::ffi::c_void;
         let n = gate.len().min(up.len());
-        let mut d_g: *mut c_void = std::ptr::null_mut();
-        let mut d_u: *mut c_void = std::ptr::null_mut();
-        let mut d_out: *mut c_void = std::ptr::null_mut();
         unsafe {
             let chk = |rc: i32| {
                 if rc == 0 {
@@ -654,24 +593,20 @@ impl DeviceBackend for CudaDevice {
                     Err(CudaError::KernelError(rc))
                 }
             };
-            chk(ffi::oktin_cuda_malloc(&mut d_g, n * 4))?;
-            chk(ffi::oktin_cuda_malloc(&mut d_u, n * 4))?;
-            chk(ffi::oktin_cuda_malloc(&mut d_out, n * 4))?;
+            let d_g = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                gate.as_ptr() as *const u8,
+                n * 4,
+            ))?;
+            let d_u = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                up.as_ptr() as *const u8,
+                n * 4,
+            ))?;
+            let d_out = DeviceBuf::alloc(n * 4)?;
 
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_g,
-                gate.as_ptr() as *const c_void,
-                n * 4,
-            ))?;
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_u,
-                up.as_ptr() as *const c_void,
-                n * 4,
-            ))?;
             chk(ffi::oktin_swiglu_silu_mul(
-                d_g as *const f32,
-                d_u as *const f32,
-                d_out as *mut f32,
+                d_g.as_f32_ptr(),
+                d_u.as_f32_ptr(),
+                d_out.as_f32_ptr(),
                 n as i32,
             ))?;
             chk(ffi::oktin_cuda_synchronize())?;
@@ -679,13 +614,9 @@ impl DeviceBackend for CudaDevice {
             let mut out = vec![0.0f32; n];
             chk(ffi::oktin_cuda_memcpy_d2h(
                 out.as_mut_ptr() as *mut c_void,
-                d_out,
+                d_out.as_ptr(),
                 n * 4,
             ))?;
-
-            let _ = ffi::oktin_cuda_free(d_g);
-            let _ = ffi::oktin_cuda_free(d_u);
-            let _ = ffi::oktin_cuda_free(d_out);
             Ok(out)
         }
     }
@@ -697,9 +628,8 @@ impl DeviceBackend for CudaDevice {
 
     #[cfg(feature = "cuda")]
     fn argmax_sample(&self, logits: &[f32]) -> Result<u32, CudaError> {
+        use crate::resident::DeviceBuf;
         use std::ffi::c_void;
-        let mut d_logits: *mut c_void = std::ptr::null_mut();
-        let mut d_idx: *mut c_void = std::ptr::null_mut();
         unsafe {
             let chk = |rc: i32| {
                 if rc == 0 {
@@ -708,30 +638,23 @@ impl DeviceBackend for CudaDevice {
                     Err(CudaError::KernelError(rc))
                 }
             };
-            chk(ffi::oktin_cuda_malloc(
-                &mut d_logits,
+            let d_logits = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                logits.as_ptr() as *const u8,
                 std::mem::size_of_val(logits),
             ))?;
-            chk(ffi::oktin_cuda_malloc(&mut d_idx, 4))?;
-            chk(ffi::oktin_cuda_memcpy_h2d(
-                d_logits,
-                logits.as_ptr() as *const c_void,
-                std::mem::size_of_val(logits),
-            ))?;
+            let d_idx = DeviceBuf::alloc(4)?;
             chk(ffi::oktin_argmax_sample(
-                d_logits as *const f32,
+                d_logits.as_f32_ptr(),
                 logits.len() as i32,
-                d_idx as *mut u32,
+                d_idx.as_ptr() as *mut u32,
             ))?;
             chk(ffi::oktin_cuda_synchronize())?;
             let mut idx: u32 = 0;
             chk(ffi::oktin_cuda_memcpy_d2h(
                 &mut idx as *mut u32 as *mut c_void,
-                d_idx,
+                d_idx.as_ptr(),
                 4,
             ))?;
-            let _ = ffi::oktin_cuda_free(d_logits);
-            let _ = ffi::oktin_cuda_free(d_idx);
             Ok(idx)
         }
     }

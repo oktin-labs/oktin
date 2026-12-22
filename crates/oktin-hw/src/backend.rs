@@ -139,21 +139,47 @@ pub struct VulkanPreflight {
 
 impl VulkanPreflight {
     /// Parses `vulkaninfo --summary` output into a structured preflight result.
+    /// Scans all GPU entries and prefers a real hardware GPU over software rasterizers
+    /// (`llvmpipe`, `lavapipe`, `swiftshader`) when multiple devices are reported.
     pub fn parse_vulkaninfo(summary: &str) -> Self {
-        let mut api_version = String::new();
-        let mut device_name = String::new();
+        let mut devices: Vec<(String, String)> = Vec::new();
+        let mut cur_api = String::new();
+        let mut cur_name = String::new();
+        let flush = |devices: &mut Vec<(String, String)>, api: &mut String, name: &mut String| {
+            if !api.is_empty() && !name.is_empty() {
+                devices.push((std::mem::take(api), std::mem::take(name)));
+            } else {
+                api.clear();
+                name.clear();
+            }
+        };
         for line in summary.lines() {
             let trimmed = line.trim();
-            if api_version.is_empty() && trimmed.starts_with("apiVersion") {
+            if trimmed.starts_with("GPU") && trimmed.ends_with(':') {
+                flush(&mut devices, &mut cur_api, &mut cur_name);
+            } else if cur_api.is_empty() && trimmed.starts_with("apiVersion") {
                 if let Some((_, val)) = trimmed.split_once('=') {
-                    api_version = val.trim().to_string();
+                    cur_api = val.trim().to_string();
                 }
-            } else if device_name.is_empty() && trimmed.starts_with("deviceName") {
+            } else if cur_name.is_empty() && trimmed.starts_with("deviceName") {
                 if let Some((_, val)) = trimmed.split_once('=') {
-                    device_name = val.trim().to_string();
+                    cur_name = val.trim().to_string();
                 }
             }
         }
+        flush(&mut devices, &mut cur_api, &mut cur_name);
+
+        let is_software = |name: &str| {
+            let l = name.to_ascii_lowercase();
+            l.contains("llvmpipe") || l.contains("lavapipe") || l.contains("swiftshader")
+        };
+        let (api_version, device_name) = devices
+            .iter()
+            .find(|(_, n)| !is_software(n))
+            .or_else(|| devices.first())
+            .cloned()
+            .unwrap_or_default();
+
         let meets_1_3 = api_version
             .split('.')
             .take(2)
@@ -364,6 +390,18 @@ GPU0:
         assert!(old_vk.available);
         assert!(!old_vk.meets_vulkan_1_3);
         assert!(!old_vk.fp64_free_ready);
+
+        let mixed = "\
+GPU0:
+    apiVersion = 1.3.296
+    deviceName = llvmpipe (LLVM 17.0.6, 256 bits)
+GPU1:
+    apiVersion = 1.4.303
+    deviceName = AMD Radeon RX 7900 XTX
+";
+        let vk_hw = VulkanPreflight::parse_vulkaninfo(mixed);
+        assert_eq!(vk_hw.device_name, "AMD Radeon RX 7900 XTX");
+        assert!(vk_hw.fp64_free_ready);
     }
 
     #[test]

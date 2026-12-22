@@ -19,16 +19,19 @@ pub fn build_orthogonal_hadamard_matrix(n: usize, seed: u64) -> Vec<f32> {
 }
 
 /// Applies block-Hadamard rotation (`block_size` power-of-two, typically 64) to a flat weight row.
+/// If `row.len()` is not a multiple of `block_size`, the tail block is kept padded to `block_size`
+/// so orthogonality and L2 norm are preserved without truncating rotated energy.
 pub fn rotate_weight_row_quarot(row: &[f32], block_size: usize, seed: u64) -> Vec<f32> {
     assert!(block_size.is_power_of_two() && block_size > 0);
-    let mut out = Vec::with_capacity(row.len());
+    let padded_len = row.len().div_ceil(block_size) * block_size;
+    let mut out = Vec::with_capacity(padded_len);
     for (blk_idx, chunk) in row.chunks(block_size).enumerate() {
         let mut buf = vec![0.0f32; block_size];
         for (i, &v) in chunk.iter().enumerate() {
             buf[i] = v * rademacher_sign(seed ^ (blk_idx as u64), i);
         }
         fwht_in_place(&mut buf);
-        out.extend_from_slice(&buf[..chunk.len()]);
+        out.extend_from_slice(&buf);
     }
     out
 }
@@ -63,5 +66,13 @@ mod tests {
         let peak_before = row.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
         let peak_after = rot.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(peak_after < peak_before * 0.4);
+
+        // Unaligned tail must preserve L2 norm (no energy truncation).
+        let unaligned: Vec<f32> = (0..75).map(|i| (i as f32 * 0.13).sin()).collect();
+        let rot_u = rotate_weight_row_quarot(&unaligned, 64, 99);
+        assert_eq!(rot_u.len(), 128);
+        let norm_in: f64 = unaligned.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let norm_out: f64 = rot_u.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        assert!((norm_in - norm_out).abs() < 1e-3);
     }
 }

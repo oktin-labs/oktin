@@ -89,25 +89,41 @@ impl PersistentPool {
             let rem_clone = Arc::clone(&remaining);
 
             let job: PoolJob = Box::new(move || {
+                struct Countdown(Arc<(Mutex<usize>, Condvar)>);
+                impl Drop for Countdown {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        if let Ok(mut guard) = lock.lock() {
+                            *guard = guard.saturating_sub(1);
+                            if *guard == 0 {
+                                cvar.notify_all();
+                            }
+                        }
+                    }
+                }
+                let _done = Countdown(rem_clone);
                 // SAFETY: Each chunk is disjoint and `out` + `f` outlive the barrier wait below.
                 let slice =
                     unsafe { std::slice::from_raw_parts_mut(chunk_ptr as *mut T, chunk_len) };
                 let func = unsafe { &*(f_ptr as *const F) };
                 func(r_offset, slice);
-
-                let (lock, cvar) = &*rem_clone;
-                if let Ok(mut guard) = lock.lock() {
-                    *guard -= 1;
-                    if *guard == 0 {
-                        cvar.notify_all();
-                    }
-                }
             });
 
             // SAFETY: We transmute `'a` lifetime away only because we block on `remaining` before returning.
             let static_job: PoolJob = unsafe { std::mem::transmute(job) };
-            if let Ok(tx) = self.tx.lock() {
-                let _ = tx.send(static_job);
+            let sent = self
+                .tx
+                .lock()
+                .map(|tx| tx.send(static_job).is_ok())
+                .unwrap_or(false);
+            if !sent {
+                let (lock, cvar) = &*remaining;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = guard.saturating_sub(1);
+                    if *guard == 0 {
+                        cvar.notify_all();
+                    }
+                }
             }
         }
 
@@ -126,7 +142,7 @@ impl PersistentPool {
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_bf16_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-    let n = vec.len();
+    let n = vec.len().min(row_bytes.len() / 2);
     let mut i = 0usize;
     let mut acc = _mm256_setzero_ps();
     let raw_ptr = row_bytes.as_ptr();
@@ -158,7 +174,7 @@ unsafe fn dot_bf16_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_f32_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-    let n = vec.len();
+    let n = vec.len().min(row_bytes.len() / 4);
     let mut i = 0usize;
     let mut acc = _mm256_setzero_ps();
     let raw_ptr = row_bytes.as_ptr() as *const f32;
@@ -430,16 +446,11 @@ fn decode_tensor_f32(
                 .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect())
         }
-        TensorDtype::Q8_0 => Ok(raw.iter().map(|&b| (b as i8) as f32 / 127.0).collect()),
-        TensorDtype::Q4_0 | TensorDtype::Int4Awq | TensorDtype::Int4Gptq | TensorDtype::MlxQ4 => {
-            let mut out = Vec::with_capacity(raw.len() * 2);
-            for &byte in raw {
-                let lo = ((byte & 0x0f) as i8) - 8;
-                let hi = (((byte >> 4) & 0x0f) as i8) - 8;
-                out.push(lo as f32 / 7.0);
-                out.push(hi as f32 / 7.0);
-            }
-            Ok(out)
+        TensorDtype::Q8_0 | TensorDtype::Q4_0 | TensorDtype::Int4Awq | TensorDtype::Int4Gptq | TensorDtype::MlxQ4 => {
+            Err(EngineError::ModelSliceError(format!(
+                "tensor '{}' uses raw quantized dtype {:?} without group scales in TransformerEngine fallback; load via resident CPU/CUDA engine",
+                entry.name, entry.dtype
+            )))
         }
     }
 }
@@ -618,12 +629,15 @@ pub fn apply_rope_half(x: &mut [f32], pos: usize, head_dim: usize, theta: f32) {
 }
 
 pub fn argmax(logits: &[f32]) -> usize {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(idx, _)| idx)
-        .unwrap_or(0)
+    let mut best = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &x) in logits.iter().enumerate() {
+        if x.is_finite() && x > best_v {
+            best_v = x;
+            best = i;
+        }
+    }
+    best
 }
 
 /// Reads Linux Pressure Stall Information (PSI) for memory (/proc/pressure/memory).
@@ -801,9 +815,11 @@ impl TransformerEngine {
             }
         }
 
-        // Estimate footprint: working state buffer + KV cache blocks
-        let bytes_per_token = self.hidden_size * std::mem::size_of::<f32>();
-        let estimated_kv_bytes = token_count * bytes_per_token;
+        // Estimate footprint: K + V across all transformer layers (f32 fallback layout)
+        let bytes_per_token_per_layer = 2 * self.hidden_size * std::mem::size_of::<f32>();
+        let estimated_kv_bytes = token_count
+            .saturating_mul(bytes_per_token_per_layer)
+            .saturating_mul(self.layer_count.max(1));
         let estimated_working_mb = ((estimated_kv_bytes + 2 * 1024 * 1024) / (1024 * 1024)) as u64;
 
         if self.hot_ram_budget_mb > 0 && estimated_working_mb > self.hot_ram_budget_mb {

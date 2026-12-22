@@ -1,0 +1,571 @@
+//! Optional Vulkan 1.3 FP64-free GPU compute backend for Oktin.
+//!
+//! Dynamically loads `libvulkan.so.1` / `vulkan-1.dll` via `ash` (`loaded` feature) and
+//! dispatches `backends/vulkan/{q4_gemv,rmsnorm}.comp` compiled to SPIR-V at build time.
+
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VulkanError {
+    NotCompiledWithVulkan,
+    LoaderError(String),
+    NoDeviceFound,
+    NoComputeQueue,
+    NoMemoryType,
+    DriverError(String),
+}
+
+impl fmt::Display for VulkanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCompiledWithVulkan => write!(
+                f,
+                "Oktin was built without '--features vulkan'. Rebuild with: cargo build --release -p oktin-daemon --features vulkan"
+            ),
+            Self::LoaderError(m) => write!(f, "Vulkan loader error: {m}"),
+            Self::NoDeviceFound => write!(f, "no compatible Vulkan 1.3 GPU device found"),
+            Self::NoComputeQueue => write!(f, "Vulkan GPU exposes no compute queue family"),
+            Self::NoMemoryType => write!(f, "no host-visible coherent Vulkan memory type found"),
+            Self::DriverError(m) => write!(f, "Vulkan driver error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for VulkanError {}
+
+pub fn is_compiled() -> bool {
+    cfg!(feature = "vulkan")
+}
+
+#[cfg(feature = "vulkan")]
+mod runtime {
+    use super::VulkanError;
+    use ash::vk;
+    use std::ffi::CStr;
+
+    const Q4_GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4_gemv.spv"));
+    const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
+
+    fn bytes_to_words(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    pub struct VulkanComputeDevice {
+        _entry: ash::Entry,
+        instance: ash::Instance,
+        device: ash::Device,
+        queue: vk::Queue,
+        queue_family_index: u32,
+        mem_props: vk::PhysicalDeviceMemoryProperties,
+        cmd_pool: vk::CommandPool,
+        q4_dsl: vk::DescriptorSetLayout,
+        q4_pl: vk::PipelineLayout,
+        q4_pipe: vk::Pipeline,
+        rms_dsl: vk::DescriptorSetLayout,
+        rms_pl: vk::PipelineLayout,
+        rms_pipe: vk::Pipeline,
+        pub device_name: String,
+    }
+
+    impl VulkanComputeDevice {
+        pub fn new() -> Result<Self, VulkanError> {
+            // SAFETY: dynamically loads the system Vulkan loader (libvulkan.so.1 / vulkan-1.dll).
+            let entry = unsafe { ash::Entry::load() }
+                .map_err(|e| VulkanError::LoaderError(e.to_string()))?;
+            let app_name = c"oktin";
+            let app_info = vk::ApplicationInfo::default()
+                .application_name(app_name)
+                .application_version(vk::make_api_version(0, 0, 1, 1))
+                .api_version(vk::API_VERSION_1_3);
+            let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+            let instance = unsafe { entry.create_instance(&create_info, None) }
+                .map_err(|e| VulkanError::DriverError(format!("create_instance: {e}")))?;
+
+            let pdevs = unsafe { instance.enumerate_physical_devices() }.map_err(|e| {
+                VulkanError::DriverError(format!("enumerate_physical_devices: {e}"))
+            })?;
+            if pdevs.is_empty() {
+                unsafe { instance.destroy_instance(None) };
+                return Err(VulkanError::NoDeviceFound);
+            }
+
+            // Pick best hardware GPU: discrete > integrated > other > CPU (llvmpipe/lavapipe).
+            let mut best: Option<(u32, vk::PhysicalDevice, u32, String)> = None;
+            for pdev in pdevs {
+                let props = unsafe { instance.get_physical_device_properties(pdev) };
+                let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                    .to_string_lossy()
+                    .to_string();
+                let qfams = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+                let Some(qfi) = qfams
+                    .iter()
+                    .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                else {
+                    continue;
+                };
+                let score = match props.device_type {
+                    vk::PhysicalDeviceType::DISCRETE_GPU => 4,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+                    vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+                    vk::PhysicalDeviceType::OTHER => 1,
+                    _ => 0,
+                };
+                if best.as_ref().is_none_or(|b| score > b.0) {
+                    best = Some((score, pdev, qfi as u32, name));
+                }
+            }
+            let Some((_, pdev, queue_family_index, device_name)) = best else {
+                unsafe { instance.destroy_instance(None) };
+                return Err(VulkanError::NoComputeQueue);
+            };
+
+            let priorities = [1.0f32];
+            let qci = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(queue_family_index)
+                .queue_priorities(&priorities)];
+            let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci);
+            let device = unsafe { instance.create_device(pdev, &dci, None) }
+                .map_err(|e| VulkanError::DriverError(format!("create_device: {e}")))?;
+            let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
+            let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
+
+            let pool_ci = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(queue_family_index)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+            let cmd_pool = unsafe { device.create_command_pool(&pool_ci, None) }
+                .map_err(|e| VulkanError::DriverError(format!("create_command_pool: {e}")))?;
+
+            let (q4_dsl, q4_pl, q4_pipe) = Self::build_pipeline(&device, Q4_GEMV_SPV, 4, 8)?;
+            let (rms_dsl, rms_pl, rms_pipe) = Self::build_pipeline(&device, RMSNORM_SPV, 3, 8)?;
+
+            Ok(Self {
+                _entry: entry,
+                instance,
+                device,
+                queue,
+                queue_family_index,
+                mem_props,
+                cmd_pool,
+                q4_dsl,
+                q4_pl,
+                q4_pipe,
+                rms_dsl,
+                rms_pl,
+                rms_pipe,
+                device_name,
+            })
+        }
+
+        fn build_pipeline(
+            device: &ash::Device,
+            spv_bytes: &[u8],
+            num_bindings: u32,
+            push_const_bytes: u32,
+        ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), VulkanError>
+        {
+            let words = bytes_to_words(spv_bytes);
+            let sm_ci = vk::ShaderModuleCreateInfo::default().code(&words);
+            let sm = unsafe { device.create_shader_module(&sm_ci, None) }
+                .map_err(|e| VulkanError::DriverError(format!("create_shader_module: {e}")))?;
+
+            let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..num_bindings)
+                .map(|b| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(b)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+            let dsl = unsafe { device.create_descriptor_set_layout(&dsl_ci, None) }
+                .map_err(|e| VulkanError::DriverError(format!("create_dsl: {e}")))?;
+
+            let pc_ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .offset(0)
+                .size(push_const_bytes)];
+            let set_layouts = [dsl];
+            let pl_ci = vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&set_layouts)
+                .push_constant_ranges(&pc_ranges);
+            let pl = unsafe { device.create_pipeline_layout(&pl_ci, None) }
+                .map_err(|e| VulkanError::DriverError(format!("create_pipeline_layout: {e}")))?;
+
+            let entry_name = c"main";
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(sm)
+                .name(entry_name);
+            let cp_ci = [vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(pl)];
+            let pipe =
+                unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_ci, None) }
+                    .map_err(|(_, e)| {
+                        VulkanError::DriverError(format!("create_compute_pipeline: {e}"))
+                    })?[0];
+            unsafe { device.destroy_shader_module(sm, None) };
+            Ok((dsl, pl, pipe))
+        }
+
+        fn find_host_coherent_mem(&self, type_bits: u32) -> Result<u32, VulkanError> {
+            let required =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            for i in 0..self.mem_props.memory_type_count {
+                if (type_bits & (1 << i)) != 0
+                    && self.mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(required)
+                {
+                    return Ok(i);
+                }
+            }
+            Err(VulkanError::NoMemoryType)
+        }
+
+        fn create_host_buffer(
+            &self,
+            size: usize,
+            init: Option<&[u8]>,
+        ) -> Result<(vk::Buffer, vk::DeviceMemory), VulkanError> {
+            let alloc_size = size.max(16) as u64;
+            let bci = vk::BufferCreateInfo::default()
+                .size(alloc_size)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buf = unsafe { self.device.create_buffer(&bci, None) }
+                .map_err(|e| VulkanError::DriverError(format!("create_buffer: {e}")))?;
+            let req = unsafe { self.device.get_buffer_memory_requirements(buf) };
+            let mem_idx = self.find_host_coherent_mem(req.memory_type_bits)?;
+            let ai = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_idx);
+            let mem = unsafe { self.device.allocate_memory(&ai, None) }
+                .map_err(|e| VulkanError::DriverError(format!("allocate_memory: {e}")))?;
+            unsafe {
+                self.device
+                    .bind_buffer_memory(buf, mem, 0)
+                    .map_err(|e| VulkanError::DriverError(format!("bind_buffer_memory: {e}")))?;
+                if let Some(src) = init {
+                    let ptr = self
+                        .device
+                        .map_memory(mem, 0, alloc_size, vk::MemoryMapFlags::empty())
+                        .map_err(|e| VulkanError::DriverError(format!("map_memory: {e}")))?;
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), ptr as *mut u8, src.len());
+                    self.device.unmap_memory(mem);
+                }
+            }
+            Ok((buf, mem))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_and_read(
+            &self,
+            dsl: vk::DescriptorSetLayout,
+            pl: vk::PipelineLayout,
+            pipe: vk::Pipeline,
+            bufs: &[(vk::Buffer, u64)],
+            push_consts: &[u8],
+            groups_x: u32,
+            out_buf_mem: vk::DeviceMemory,
+            out_len_bytes: usize,
+        ) -> Result<Vec<u8>, VulkanError> {
+            let pool_sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(bufs.len() as u32)];
+            let dp_ci = vk::DescriptorPoolCreateInfo::default()
+                .pool_sizes(&pool_sizes)
+                .max_sets(1);
+            let dpool = unsafe { self.device.create_descriptor_pool(&dp_ci, None) }
+                .map_err(|e| VulkanError::DriverError(format!("create_descriptor_pool: {e}")))?;
+            let set_layouts = [dsl];
+            let ds_ai = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dpool)
+                .set_layouts(&set_layouts);
+            let dset = unsafe { self.device.allocate_descriptor_sets(&ds_ai) }
+                .map_err(|e| VulkanError::DriverError(format!("allocate_descriptor_sets: {e}")))?
+                [0];
+
+            let infos: Vec<vk::DescriptorBufferInfo> = bufs
+                .iter()
+                .map(|&(b, r)| {
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(b)
+                        .offset(0)
+                        .range(r)
+                })
+                .collect();
+            let writes: Vec<vk::WriteDescriptorSet<'_>> = infos
+                .iter()
+                .enumerate()
+                .map(|(i, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(dset)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+
+            let cb_ai = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cb = unsafe { self.device.allocate_command_buffers(&cb_ai) }
+                .map_err(|e| VulkanError::DriverError(format!("alloc_cmd: {e}")))?[0];
+
+            let bi = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            unsafe {
+                self.device
+                    .begin_command_buffer(cb, &bi)
+                    .map_err(|e| VulkanError::DriverError(format!("begin_cmd: {e}")))?;
+                self.device
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                self.device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pl,
+                    0,
+                    &[dset],
+                    &[],
+                );
+                self.device.cmd_push_constants(
+                    cb,
+                    pl,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push_consts,
+                );
+                self.device.cmd_dispatch(cb, groups_x, 1, 1);
+                self.device
+                    .end_command_buffer(cb)
+                    .map_err(|e| VulkanError::DriverError(format!("end_cmd: {e}")))?;
+
+                let fence = self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|e| VulkanError::DriverError(format!("create_fence: {e}")))?;
+                let submits =
+                    [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb))];
+                self.device
+                    .queue_submit(self.queue, &submits, fence)
+                    .map_err(|e| VulkanError::DriverError(format!("queue_submit: {e}")))?;
+                self.device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(|e| VulkanError::DriverError(format!("wait_for_fences: {e}")))?;
+
+                let mut out = vec![0u8; out_len_bytes];
+                let ptr = self
+                    .device
+                    .map_memory(
+                        out_buf_mem,
+                        0,
+                        out_len_bytes.max(16) as u64,
+                        vk::MemoryMapFlags::empty(),
+                    )
+                    .map_err(|e| VulkanError::DriverError(format!("map_out: {e}")))?;
+                std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), out_len_bytes);
+                self.device.unmap_memory(out_buf_mem);
+
+                self.device.destroy_fence(fence, None);
+                self.device.free_command_buffers(self.cmd_pool, &[cb]);
+                self.device.destroy_descriptor_pool(dpool, None);
+                Ok(out)
+            }
+        }
+
+        pub fn q4_g64_gemv(
+            &self,
+            packed: &[u8],
+            scales: &[f32],
+            x: &[f32],
+            out_dim: usize,
+            in_dim: usize,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let s_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    scales.as_ptr() as *const u8,
+                    std::mem::size_of_val(scales),
+                )
+            };
+            let x_bytes = unsafe {
+                std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x))
+            };
+            let y_len = out_dim * 4;
+            let (bw, mw) = self.create_host_buffer(packed.len(), Some(packed))?;
+            let (bs, ms) = self.create_host_buffer(s_bytes.len(), Some(s_bytes))?;
+            let (bx, mx) = self.create_host_buffer(x_bytes.len(), Some(x_bytes))?;
+            let (by, my) = self.create_host_buffer(y_len, None)?;
+
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(out_dim as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(in_dim as u32).to_le_bytes());
+            let res = self.dispatch_and_read(
+                self.q4_dsl,
+                self.q4_pl,
+                self.q4_pipe,
+                &[
+                    (bw, packed.len().max(16) as u64),
+                    (bs, s_bytes.len().max(16) as u64),
+                    (bx, x_bytes.len().max(16) as u64),
+                    (by, y_len.max(16) as u64),
+                ],
+                &pc,
+                out_dim as u32,
+                my,
+                y_len,
+            );
+            unsafe {
+                for (b, m) in [(bw, mw), (bs, ms), (bx, mx), (by, my)] {
+                    self.device.destroy_buffer(b, None);
+                    self.device.free_memory(m, None);
+                }
+            }
+            let raw = res?;
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        }
+
+        pub fn rmsnorm_f32(&self, x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>, VulkanError> {
+            let n = x.len().min(w.len());
+            let byte_len = n * 4;
+            let x_bytes = unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, byte_len) };
+            let w_bytes = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, byte_len) };
+            let (bx, mx) = self.create_host_buffer(byte_len, Some(x_bytes))?;
+            let (bw, mw) = self.create_host_buffer(byte_len, Some(w_bytes))?;
+            let (by, my) = self.create_host_buffer(byte_len, None)?;
+
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&eps.to_le_bytes());
+            let res = self.dispatch_and_read(
+                self.rms_dsl,
+                self.rms_pl,
+                self.rms_pipe,
+                &[
+                    (bx, byte_len.max(16) as u64),
+                    (bw, byte_len.max(16) as u64),
+                    (by, byte_len.max(16) as u64),
+                ],
+                &pc,
+                1,
+                my,
+                byte_len,
+            );
+            unsafe {
+                for (b, m) in [(bx, mx), (bw, mw), (by, my)] {
+                    self.device.destroy_buffer(b, None);
+                    self.device.free_memory(m, None);
+                }
+            }
+            let raw = res?;
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        }
+
+        pub fn queue_family_index(&self) -> u32 {
+            self.queue_family_index
+        }
+    }
+
+    impl Drop for VulkanComputeDevice {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.device.device_wait_idle();
+                self.device.destroy_pipeline(self.q4_pipe, None);
+                self.device.destroy_pipeline_layout(self.q4_pl, None);
+                self.device.destroy_descriptor_set_layout(self.q4_dsl, None);
+                self.device.destroy_pipeline(self.rms_pipe, None);
+                self.device.destroy_pipeline_layout(self.rms_pl, None);
+                self.device
+                    .destroy_descriptor_set_layout(self.rms_dsl, None);
+                self.device.destroy_command_pool(self.cmd_pool, None);
+                self.device.destroy_device(None);
+                self.instance.destroy_instance(None);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "vulkan")]
+pub use runtime::VulkanComputeDevice;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vulkan_feature_gate_and_live_parity() {
+        #[cfg(not(feature = "vulkan"))]
+        assert!(!is_compiled());
+
+        #[cfg(feature = "vulkan")]
+        {
+            assert!(is_compiled());
+            let Ok(dev) = VulkanComputeDevice::new() else {
+                eprintln!(
+                    "No Vulkan 1.3 compute GPU present on this runner; skipping live parity."
+                );
+                return;
+            };
+            eprintln!(
+                "Testing live Vulkan 1.3 compute on: {} (queue_family={})",
+                dev.device_name,
+                dev.queue_family_index()
+            );
+
+            // Q4_G64 GEMV parity against CPU reference
+            let (out_dim, in_dim) = (8usize, 128usize);
+            let mut raw_bf16 = Vec::with_capacity(out_dim * in_dim * 2);
+            for i in 0..(out_dim * in_dim) {
+                let v = ((i as f32) * 0.09).sin() * 0.7;
+                let bf = (v.to_bits() >> 16) as u16;
+                raw_bf16.extend_from_slice(&bf.to_le_bytes());
+            }
+            let mat = oktin_core::quant::Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim)
+                .expect("Q4Matrix");
+            let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.11).cos()).collect();
+            let cpu_y = mat.matvec(&x);
+            let gpu_y = dev
+                .q4_g64_gemv(&mat.packed, &mat.scales, &x, out_dim, in_dim)
+                .expect("vulkan q4_g64_gemv");
+            for (r, (&c, &g)) in cpu_y.iter().zip(gpu_y.iter()).enumerate() {
+                assert!(
+                    (c - g).abs() < 1e-3,
+                    "q4_g64_gemv row {r} mismatch: cpu={c} gpu={g}"
+                );
+            }
+
+            // RMSNorm parity against CPU reference
+            let hidden = 128usize;
+            let xr: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.07).sin()).collect();
+            let wr: Vec<f32> = (0..hidden)
+                .map(|i| 0.5 + ((i as f32) * 0.05).cos() * 0.3)
+                .collect();
+            let cpu_rms = oktin_core::rms_norm_weighted(&xr, &wr, 1e-6);
+            let gpu_rms = dev.rmsnorm_f32(&xr, &wr, 1e-6).expect("vulkan rmsnorm");
+            for (i, (&c, &g)) in cpu_rms.iter().zip(gpu_rms.iter()).enumerate() {
+                assert!(
+                    (c - g).abs() < 1e-4,
+                    "rmsnorm[{i}] mismatch: cpu={c} gpu={g}"
+                );
+            }
+        }
+    }
+}

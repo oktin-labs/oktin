@@ -7,6 +7,7 @@
 $ErrorActionPreference = "Stop"
 
 $InstallDir = if ($env:OKTIN_INSTALL_DIR) { $env:OKTIN_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "oktin\bin" }
+$Backend = if ($env:OKTIN_BACKEND) { $env:OKTIN_BACKEND.ToLower() } else { "auto" }
 $RepoUrl = if ($env:OKTIN_REPO_URL) { $env:OKTIN_REPO_URL } else { "https://github.com/oktin-labs/oktin.git" }
 $Ref = if ($env:OKTIN_REF) { $env:OKTIN_REF } else { "main" }
 
@@ -32,8 +33,33 @@ try {
 
     Push-Location $WorkDir
     try {
-        Write-Host "==> Building oktin and oktin-edge (release)..."
-        cargo build --release -p oktin-daemon -p oktin-edge
+        $Detected = @()
+        if ($Backend -eq "auto") {
+            if (Get-Command nvcc -ErrorAction SilentlyContinue) {
+                $Detected += "cuda"
+            }
+            $HasShaderCompiler = (Get-Command glslangValidator -ErrorAction SilentlyContinue) -or (Get-Command glslc -ErrorAction SilentlyContinue)
+            $HasVulkanDll = Test-Path (Join-Path $env:SystemRoot "System32\vulkan-1.dll")
+            if ($HasShaderCompiler -and $HasVulkanDll) {
+                $Detected += "vulkan"
+            }
+        } elseif ($Backend -ne "cpu") {
+            $Detected = $Backend -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        }
+
+        $DaemonArgs = @("build", "--release", "-p", "oktin-daemon")
+        if ($Detected.Count -gt 0) {
+            $FeatureStr = ($Detected -join ",")
+            $DaemonArgs += @("--features", $FeatureStr)
+            Write-Host "==> Building oktin (release, features=$FeatureStr)..."
+        } else {
+            Write-Host "==> Building oktin (release, CPU)..."
+        }
+        & cargo @DaemonArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        Write-Host "==> Building oktin-edge (release)..."
+        cargo build --release -p oktin-edge
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null

@@ -23,10 +23,26 @@ cargo deny check
 
 If you are working on an optional GPU backend enabled on your system, also run its feature-gated clippy and parity tests before submitting a PR.
 
+## Branching & Fork Workflow
+
+Oktin keeps `oktin-labs/oktin` protected by using a **two-branch fork model**:
+
+- **`main`** — stable, release-ready code. Protected: requires PR + CI green + code-owner review, squash-merge only, no force-push or direct commits.
+- **`dev`** — active integration branch. All feature/fix PRs from forks target `dev` first.
+- **Releases** — promote `dev` → `main` via a release PR once all matrix checks and benchmarks pass, then tag `vX.Y.Z`.
+
+### Local Remote Setup (Fork)
+```bash
+git remote add upstream https://github.com/oktin-labs/oktin.git
+git remote set-url origin https://github.com/<your-username>/oktin.git
+git fetch --all --prune
+```
+Create feature branches from `upstream/dev`, open PRs against `oktin-labs/oktin:dev`, and report security vulnerabilities privately per [`SECURITY.md`](SECURITY.md).
+
 ## Areas Looking for Contributors
 
-- **macOS / Apple Silicon (Metal & Unified Memory)** — validate and wire the experimental `backends/metal/q4_gemv.metal` shader and unified-memory KV cache.
+- **macOS / Apple Silicon (Metal & Unified Memory)** — benchmark and expand `crates/oktin-metal` (`--features metal`) and `backends/metal/q4_gemv.metal`.
 - **Windows (MSVC & ARM64)** — validate native packaging, `nvcc.exe` CUDA builds, and `GlobalMemoryStatusEx` / EcoQoS behavior.
-- **AMD / Intel (ROCm / Vulkan)** — compile and benchmark `backends/vulkan/*.comp` (FP64-free) and `backends/rocm/q4_gemv.hip` via `tools/verify/`.
-- **Model Architectures** — Qwen3 (QK-norm / MoE), Gemma 3, Phi-4-mini, and Mistral.
-- **Quantization & Performance** — tuned `Q4_G32` / `Q8_0` kernels and graph-captured speculative verification.
+- **AMD / Intel (ROCm / Vulkan)** — benchmark `crates/oktin-rocm` (`--features rocm`) and `crates/oktin-vulkan` (`--features vulkan`).
+- **Model Architectures** — Qwen3 (MoE), Gemma 3, Phi-4-mini, and Mistral.
+- **Quantization & Performance** — tuned `Q4_G32` / `Q8_0` kernels, `imatrix`/QuaRot integration, and graph-captured speculative verification.

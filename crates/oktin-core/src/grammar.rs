@@ -6,10 +6,12 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Container {
     ObjectExpectKeyOrEnd,
+    ObjectExpectKey,
     ObjectExpectColon,
     ObjectExpectValue,
     ObjectExpectCommaOrEnd,
     ArrayExpectValueOrEnd,
+    ArrayExpectValue,
     ArrayExpectCommaOrEnd,
 }
 
@@ -24,6 +26,8 @@ enum Mode {
     InNumber {
         seen_dot: bool,
         seen_exp: bool,
+        seen_exp_sign: bool,
+        leading_zero: bool,
         need_digit: bool,
     },
     InLiteral {
@@ -62,7 +66,16 @@ impl JsonConstraint {
 
     /// Returns true when the stream so far forms a complete, valid JSON value/object.
     pub fn is_complete(&self) -> bool {
-        self.mode == Mode::Done && self.stack.is_empty()
+        if !self.stack.is_empty() {
+            return false;
+        }
+        match self.mode {
+            Mode::Done => true,
+            Mode::InNumber {
+                need_digit: false, ..
+            } => !self.require_object,
+            _ => false,
+        }
     }
 
     /// Returns true if `b` is allowed as the next byte without breaking JSON validity.
@@ -118,7 +131,7 @@ impl JsonConstraint {
                 }
                 Mode::Value
             }
-            Some(Container::ArrayExpectValueOrEnd) => {
+            Some(Container::ArrayExpectValueOrEnd | Container::ArrayExpectValue) => {
                 if let Some(top) = self.stack.last_mut() {
                     *top = Container::ArrayExpectCommaOrEnd;
                 }
@@ -200,12 +213,20 @@ impl JsonConstraint {
             Mode::InNumber {
                 seen_dot,
                 seen_exp,
+                seen_exp_sign,
+                leading_zero,
                 need_digit,
             } => {
                 if b.is_ascii_digit() {
+                    if leading_zero && !seen_dot && !seen_exp {
+                        return false;
+                    }
+                    let next_leading_zero = need_digit && !seen_dot && !seen_exp && b == b'0';
                     self.mode = Mode::InNumber {
                         seen_dot,
                         seen_exp,
+                        seen_exp_sign,
+                        leading_zero: next_leading_zero,
                         need_digit: false,
                     };
                     true
@@ -213,15 +234,26 @@ impl JsonConstraint {
                     self.mode = Mode::InNumber {
                         seen_dot: true,
                         seen_exp: false,
+                        seen_exp_sign: false,
+                        leading_zero: false,
                         need_digit: true,
                     };
                     true
-                } else if (matches!(b, b'e' | b'E') && !seen_exp && !need_digit)
-                    || (matches!(b, b'+' | b'-') && seen_exp && need_digit)
-                {
+                } else if matches!(b, b'e' | b'E') && !seen_exp && !need_digit {
                     self.mode = Mode::InNumber {
                         seen_dot,
                         seen_exp: true,
+                        seen_exp_sign: false,
+                        leading_zero: false,
+                        need_digit: true,
+                    };
+                    true
+                } else if matches!(b, b'+' | b'-') && seen_exp && need_digit && !seen_exp_sign {
+                    self.mode = Mode::InNumber {
+                        seen_dot,
+                        seen_exp: true,
+                        seen_exp_sign: true,
+                        leading_zero: false,
                         need_digit: true,
                     };
                     true
@@ -269,6 +301,17 @@ impl JsonConstraint {
                             }
                             return false;
                         }
+                        Container::ObjectExpectKey => {
+                            if b == b'"' {
+                                self.mode = Mode::InString {
+                                    escaped: false,
+                                    unicode_rem: 0,
+                                    for_key: true,
+                                };
+                                return true;
+                            }
+                            return false;
+                        }
                         Container::ObjectExpectColon => {
                             if b == b':' {
                                 if let Some(last) = self.stack.last_mut() {
@@ -281,7 +324,7 @@ impl JsonConstraint {
                         Container::ObjectExpectCommaOrEnd => {
                             if b == b',' {
                                 if let Some(last) = self.stack.last_mut() {
-                                    *last = Container::ObjectExpectKeyOrEnd;
+                                    *last = Container::ObjectExpectKey;
                                 }
                                 return true;
                             }
@@ -295,7 +338,7 @@ impl JsonConstraint {
                         Container::ArrayExpectCommaOrEnd => {
                             if b == b',' {
                                 if let Some(last) = self.stack.last_mut() {
-                                    *last = Container::ArrayExpectValueOrEnd;
+                                    *last = Container::ArrayExpectValue;
                                 }
                                 return true;
                             }
@@ -338,14 +381,28 @@ impl JsonConstraint {
                         self.mode = Mode::InNumber {
                             seen_dot: false,
                             seen_exp: false,
+                            seen_exp_sign: false,
+                            leading_zero: false,
                             need_digit: true,
                         };
                         true
                     }
-                    b'0'..=b'9' => {
+                    b'0' => {
                         self.mode = Mode::InNumber {
                             seen_dot: false,
                             seen_exp: false,
+                            seen_exp_sign: false,
+                            leading_zero: true,
+                            need_digit: false,
+                        };
+                        true
+                    }
+                    b'1'..=b'9' => {
+                        self.mode = Mode::InNumber {
+                            seen_dot: false,
+                            seen_exp: false,
+                            seen_exp_sign: false,
+                            leading_zero: false,
                             need_digit: false,
                         };
                         true
@@ -419,5 +476,25 @@ mod tests {
         assert!(!g.advance_str("trux"));
         assert!(g.advance_str("true}"));
         assert!(g.is_complete());
+    }
+
+    #[test]
+    fn test_rfc8259_number_and_trailing_comma_rejections() {
+        for bad in [
+            r#"{"a":1,}"#,
+            r#"{"a":[1,]}"#,
+            r#"{"a":007}"#,
+            r#"{"a":1e+-2}"#,
+            r#"{"a":1e+++2}"#,
+        ] {
+            let mut g = JsonConstraint::object();
+            assert!(!g.advance_str(bad), "should reject invalid JSON: {bad}");
+        }
+        let mut num = JsonConstraint::any_value();
+        assert!(num.advance_str("42"));
+        assert!(num.is_complete());
+        let mut zero_ok = JsonConstraint::any_value();
+        assert!(zero_ok.advance_str("0.5"));
+        assert!(zero_ok.is_complete());
     }
 }

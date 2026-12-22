@@ -12,13 +12,17 @@ path = "src/main.rs"
 [features]
 default = []
 cuda = ["oktin-cuda/cuda"]
+rocm = ["oktin-rocm/rocm"]
+metal = ["oktin-metal/metal"]
+vulkan = ["oktin-vulkan/vulkan"]
 
 [dependencies]
 oktin-core = { path = "../oktin-core" }
-oktin-ctx = { path = "../oktin-ctx" }
 oktin-cuda = { path = "../oktin-cuda" }
 oktin-hw = { path = "../oktin-hw" }
 oktin-ipc = { path = "../oktin-ipc" }
-oktin-kv = { path = "../oktin-kv" }
 oktin-loader = { path = "../oktin-loader" }
+oktin-metal = { path = "../oktin-metal" }
+oktin-rocm = { path = "../oktin-rocm" }
 oktin-tui = { path = "../oktin-tui" }
+oktin-vulkan = { path = "../oktin-vulkan" }

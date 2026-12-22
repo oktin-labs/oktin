@@ -31,14 +31,14 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 - **Fairness notes:**
   - Oktin quantizes SafeTensors in-situ to **`Q4_G64`** (symmetric 4-bit, group size 64). `llama-server`, `Ollama`, and `KoboldCpp` run the exact same **`Q4_K_M` GGUF** weights.
   - Decode speed and TTFT are reported separately. Latest live H2H (`ctx=2048`, `temp=0`, `max_tokens=256`, continuous 150 ms power sampling):
-    - **`Qwen2.5-Coder-1.5B` GPU:** Oktin **`169.16 tok/s`** (`+17.5%` vs `llama-server b13562` `143.92 tok/s`, `+48.6%` vs `Ollama 0.32.5` `113.82 tok/s`), warm TTFT **`6.1 ms`** (`2.26×` faster vs `llama-server`), `1056 MiB` VRAM, `287 MiB` RSS, `0.40 MJ/Mtok`.
-    - **`Qwen2.5-3B-Instruct` GPU (`k8v4`):** Oktin **`91.01 tok/s`** (`+13.3%` vs `llama-server b13562` `80.33 tok/s`, `+29.5%` vs `Ollama 0.32.5` `70.30 tok/s`), warm TTFT **`11.2 ms`** (`1.94×` faster vs `llama-server`), `1830 MiB` VRAM, `288 MiB` RSS, `0.71 MJ/Mtok`.
+    - **`Qwen2.5-Coder-1.5B` GPU:** Oktin **`169.60 tok/s`** (`+18.6%` vs `llama-server b13562` `143.06 tok/s`, `+49.3%` vs `Ollama 0.32.5` `113.56 tok/s`), warm TTFT **`6.1 ms`** (`2.44×` faster vs `llama-server`), `1054 MiB` VRAM, `288 MiB` RSS, `0.41 MJ/Mtok`, SLO `3/3`.
+    - **`Qwen2.5-3B-Instruct` GPU (`k8v4`):** Oktin **`91.41 tok/s`** (`+13.5%` vs `llama-server b13562` `80.54 tok/s`, `+31.9%` vs `Ollama 0.32.5` `69.31 tok/s`), warm TTFT **`11.2 ms`** (`2.07×` faster vs `llama-server`), `1828 MiB` VRAM, `290 MiB` RSS, `0.77 MJ/Mtok`, SLO `3/3`.
 
 ### Where Oktin Still Loses (Honest Trade-Offs)
 
-- **Cold first-request TTFT vs `llama-server b13562`:** `llama-server` is currently faster on cold prefill (`56.7 ms` vs `63.7 ms` on `1.5B`; `72.9 ms` vs `106.6 ms` on `3B`).
+- **Cold first-request TTFT vs `llama-server b13562`:** `llama-server` is currently faster on cold prefill (`63.9 ms` vs `70.2 ms` on `1.5B`; `71.9 ms` vs `120.4 ms` on `3B`).
 - **High-concurrency datacenter serving:** `vLLM` and `SGLang` remain the right choice for 50+ concurrent enterprise requests on H100/A100 GPUs.
-- **Non-CUDA GPU compute:** `Metal`, `Vulkan 1.3`, and `ROCm` shaders are preflighted/validated (`glslangValidator` green for Vulkan SPIR-V), not yet wired as full end-to-end execution backends.
+- **Non-CUDA GPU full decode parity:** `oktin-vulkan` is live-verified for GEMV + RMSNorm compute; `oktin-rocm` and `oktin-metal` are implemented and awaiting physical AMD/Apple Silicon benchmark runs. Full multi-layer resident autoregressive decode loops currently execute on CUDA and CPU.
 - **Extreme low-bit quality (`Q2_I64`):** Marked experimental until real WikiText-2 PPL/KL calibration receipts are embedded.
 
 ### Qwen2.5-3B-Instruct (3.09B, 36 layers — Sharded SafeTensors vs GGUF on 4 GB VRAM)
@@ -56,20 +56,19 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 <details>
 <summary>Raw benchmark tables (3B, 1.5B, BF16 vs Q4_G64, and v0.1.1/v0.2 upgrades)</summary>
 
-#### Qwen2.5-3B-Instruct — GPU Full Offload (`36/0` layers)
-| Engine | Format / Quant | Cold TTFT | Warm TTFT (Median) | Decode (Median) | Run Range | Active VRAM |
+#### Qwen2.5-3B-Instruct — GPU Full Offload (`36/0` layers, latest H2H)
+| Engine | Format / Quant | Cold TTFT | Warm TTFT (Median) | Decode (Median) | Run Range | Active VRAM / RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Oktin `v0.1.0`** | SafeTensors `Q4_G64` | `267.1 ms` | **`11.1 ms`** *(2.91x faster)* | **`90.20 tok/s`** | `90.03–90.24` | **`1868 MiB`** *(1635 engine)* |
-| `llama-server b13562` | GGUF `Q4_K_M` | **`102.4 ms`** | `32.3 ms` | `77.19 tok/s` | `76.75–77.83` | `2519 MiB` |
-| `Ollama 0.32.5` | GGUF `Q4_K_M` | `3696.9 ms` | `210.4 ms` | `60.21 tok/s` | `58.80–62.38` | — |
-| `KoboldCpp 1.126.2` | GGUF `Q4_K_M` | `368.9 ms` | `522.6 ms` | `43.53 tok/s` | `42.64–45.08` | `2757 MiB` |
+| **Oktin `v0.1.1`** | SafeTensors `Q4_G64` (`k8v4`) | `120.4 ms` | **`11.2 ms`** *(2.07× faster)* | **`91.41 tok/s`** | `91.36–91.42` | **`1828 MiB`** / **`290 MiB`** |
+| `llama-server b13562` | GGUF `Q4_K_M` | **`71.9 ms`** | `23.2 ms` | `80.54 tok/s` | `80.02–80.67` | `2086 MiB` / `699 MiB` |
+| `Ollama 0.32.5` | GGUF `Q4_K_M` | `248.4 ms` | `176.8 ms` | `69.31 tok/s` | `66.80–70.82` | `2086 MiB` / `763 MiB` |
 
-#### Qwen2.5-Coder-1.5B-Instruct — GPU / Hybrid / CPU
-| Profile | Oktin `v0.1.0` (`Q4_G64`) | `llama-server b13562` (`Q4_K_M`) | `Ollama 0.32.5` (`Q4_K_M`) | `KoboldCpp 1.126.2` (`Q4_K_M`) |
+#### Qwen2.5-Coder-1.5B-Instruct — GPU (latest H2H) / Hybrid / CPU
+| Profile | Oktin `v0.1.1` (`Q4_G64`) | `llama-server b13562` (`Q4_K_M`) | `Ollama 0.32.5` (`Q4_K_M`) | `KoboldCpp 1.126.2` (`Q4_K_M`) |
 | :--- | :---: | :---: | :---: | :---: |
-| **GPU (`28/0`) Decode** | **`162.07 tok/s`** (`1046 MiB`) | `144.21 tok/s` (`1156 MiB`) | `112.62 tok/s` | `49.08 tok/s` (`1910 MiB`) |
-| **GPU (`28/0`) Cold TTFT** | `140.5 ms` | **`50.4 ms`** | — | — |
-| **GPU (`28/0`) Warm HTTP TTFT** | **`6.4 ms`** *(8.0 ms CLI)* | `15.2 ms` | `174.6 ms` | `523.9 ms` |
+| **GPU (`28/0`) Decode** | **`169.60 tok/s`** (`1054 MiB` / `288 MiB` RSS) | `143.06 tok/s` (`1154 MiB` / `627 MiB` RSS) | `113.56 tok/s` (`1152 MiB` / `697 MiB` RSS) | `49.08 tok/s` (`1910 MiB`) |
+| **GPU (`28/0`) Cold TTFT** | `70.2 ms` | **`63.9 ms`** | `248.5 ms` | — |
+| **GPU (`28/0`) Warm HTTP TTFT** | **`6.1 ms`** *(2.44× faster)* | `14.9 ms` | `166.2 ms` | `523.9 ms` |
 | **Hybrid (`18/10`) Decode** | **`50.86 tok/s`** (`746 MiB`) | `43.09 tok/s` (`840 MiB`) | `39.62 tok/s` | `38.12 tok/s` (`1580 MiB`) |
 | **CPU (`6 cores`) Decode** | **`20.01 tok/s`** (`892 MB RSS`) | `19.06 tok/s` | `18.12 tok/s` | `17.05 tok/s` |
 
@@ -182,22 +181,24 @@ curl -X POST http://127.0.0.1:8080/v1/trim
 | `crates/oktin-cuda` | Optional NVIDIA GPU backend (`build.rs` auto-detect across `CUDA_HOME`/`CUDA_PATH`/`PATH`/versioned `/usr/local/cuda*`), graph replay, `cp.async` prefill, `Q8`/`K8V4` KV caches, NVRTC PTX disk-cache helper |
 | `crates/oktin-kv`, `crates/oktin-ctx`, `crates/oktin-ipc` | Radix KV prefix cache, context compaction, `0600` UDS (Unix) / authenticated loopback TCP (Windows) NDJSON IPC |
 | `crates/oktin-tui`, `crates/oktin-daemon`, `sidecars/oktin-edge` | Interactive `ratatui` TUI, daemon/CLI binary, OpenAI + Anthropic compatible HTTP/SSE gateway with Prometheus `/metrics` |
-| `backends/{vulkan,metal,rocm}`, `tools/verify` | Experimental non-CUDA shader kernels (FP64-free Vulkan 1.3, Metal MSL, ROCm HIP) and hardware verification scripts |
+| `crates/oktin-rocm`, `crates/oktin-metal`, `crates/oktin-vulkan`, `backends/{rocm,metal,vulkan}` | Optional cross-platform GPU backends (AMD ROCm/HIP, Apple Silicon Metal unified memory, Vulkan 1.3 FP64-free compute) gated behind `--features rocm\|metal\|vulkan` |
 
 ---
 
 ## Roadmap & Platform Support
 
-- **Verified in CI (5-target matrix):**
-  - **Linux x86\_64** (`AVX-512 VNNI` / `AVX2+FMA` + optional NVIDIA GPU acceleration)
-  - **Linux ARM64 / SBC** (`NEON` kernel + runtime `dotprod`/`fp16`/`i8mm`/`sve2` detection; Raspberry Pi 4/5, RK3588, Jetson Orin)
-  - **macOS Apple Silicon** (native `aarch64` NEON + `QoS` governor + unified-memory accounting)
-  - **Windows x86\_64 & Windows 11 ARM64** (MSVC build, loopback IPC, `EcoQoS` governor)
-- **Planned / seeking contributors:**
-  - **Apple Silicon Metal** GPU compute backend
-  - **AMD / Intel (Vulkan 1.3 / ROCm `hiprtc`)** GPU compute backends
-  - **NVRTC runtime JIT** (zero-`nvcc` binary distribution) & **`--parallel N`** batched multi-client decode
-  - **Full GPU forward parity** for Qwen3 (QK-norm / MoE), Gemma 3, Phi-4-mini, and Mistral (QK-norm already supported on CPU)
+- **Verified in CI (5-target matrix) & Local Hardware:**
+  - **Linux x86\_64:** `AVX-512 VNNI` / `AVX2+FMA`, full `Q2_I64`–`Q8_G64` ladder + QuaRot, CUDA (`sm_75+`, QK-Norm, `Q8`/`K8V4` KV caches), and live-verified **Vulkan 1.3** FP64-free compute (`oktin-vulkan`).
+  - **Linux ARM64 / SBC:** `NEON` + `dotprod` (`vdotq_s32`) Q4 kernel + runtime `fp16`/`i8mm`/`sve2` detection (Raspberry Pi 4/5, RK3588, Jetson Orin).
+  - **macOS Apple Silicon:** native `aarch64` `NEON`/`dotprod` + `QoS` governor + unified-memory accounting + `oktin-metal` Objective-C Metal backend (`--features metal`, CI-checked on `macos-latest`).
+  - **Windows x86\_64 & Windows 11 ARM64:** MSVC build, loopback IPC, `EcoQoS` governor, auto-detected CUDA/Vulkan in `install.ps1`.
+- **Implemented & Ready for Cloud / Target Hardware Validation:**
+  - **AMD ROCm / HIP (`oktin-rocm`, `--features rocm`):** wavefront-32/64 HIP kernels + auto-detected `hipcc`/`rocminfo` build (awaiting MI300X / RDNA cloud benchmark).
+  - **Apple Silicon Metal (`oktin-metal`, `--features metal`):** zero-copy `MTLResourceStorageModeShared` bridge (awaiting M1–M5 hardware benchmark).
+- **Next Milestone / Seeking Contributors:**
+  - Full resident multi-layer GPU decode loops on Vulkan / ROCm / Metal (extending current GEMV + RMSNorm + kernel primitives to full autoregressive decode parity with CUDA).
+  - NVRTC runtime JIT (zero-`nvcc` distribution) and continuous multi-sequence GPU batching.
+  - Native MoE expert caching and Flash/SSD streaming wired into the daemon for >32B models on constrained RAM.
 
 ---
 

@@ -504,8 +504,26 @@ impl Drop for DeviceBuf {
     }
 }
 
+/// IEEE-754 round-to-nearest-even conversion from `f32` to `bfloat16` bits.
+#[cfg(feature = "cuda")]
+#[inline]
+pub fn f32_to_bf16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let exp = (bits >> 23) & 0xFF;
+    if exp == 0xFF {
+        return if (bits & 0x007F_FFFF) != 0 {
+            ((bits >> 16) as u16) | 0x0040
+        } else {
+            (bits >> 16) as u16
+        };
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
+}
+
 /// Symmetric group-wise Q4 (group_size = 64) quantizer for BF16 weight bytes `[out_dim, in_dim]`.
-/// Returns `(packed_u8, scales_f32)`.
+/// Returns `(packed_u8, scales_f32)` with scales pre-rounded to BF16 (round-to-nearest-even) so
+/// quantized nibbles match the exact effective scale stored on GPU.
 #[cfg(feature = "cuda")]
 pub fn quantize_bf16_to_q4_g64(
     raw_bf16: &[u8],
@@ -536,20 +554,25 @@ pub fn quantize_bf16_to_q4_g64(
                 let mut max_abs = 0.0f32;
                 for k in 0..64 {
                     let b = (base + k) * 2;
-                    let v = bf16_to_f32(row_bytes[b], row_bytes[b + 1]).abs();
+                    let vf = bf16_to_f32(row_bytes[b], row_bytes[b + 1]);
+                    let v = if vf.is_finite() { vf.abs() } else { 0.0 };
                     if v > max_abs {
                         max_abs = v;
                     }
                 }
-                let scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
-                let inv_scale = 1.0 / scale;
-                row_scales[g] = scale;
+                let raw_scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
+                let scale_bf16 = f32_to_bf16_bits(raw_scale);
+                let eff_scale = f32::from_bits((scale_bf16 as u32) << 16).max(1e-30);
+                let inv_scale = 1.0 / eff_scale;
+                row_scales[g] = eff_scale;
 
                 for pair in 0..32 {
                     let b0 = (base + pair * 2) * 2;
                     let b1 = (base + pair * 2 + 1) * 2;
-                    let v0 = bf16_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
-                    let v1 = bf16_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
+                    let v0_raw = bf16_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
+                    let v1_raw = bf16_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
+                    let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
+                    let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
                     let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
                     let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
                     row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
@@ -589,7 +612,7 @@ impl DeviceWeight {
         let (packed, scales) = quantize_bf16_to_q4_g64(raw, out_dim, in_dim);
         let mut scales_bf16 = Vec::with_capacity(scales.len() * 2);
         for s in scales {
-            let bits = (s.to_bits() >> 16) as u16;
+            let bits = f32_to_bf16_bits(s);
             scales_bf16.extend_from_slice(&bits.to_le_bytes());
         }
         Some((packed, scales_bf16))
@@ -730,8 +753,10 @@ pub struct ResidentLayerWeights {
     pub in_norm: DeviceBuf,
     pub q_w: DeviceWeight,
     pub q_b: Option<DeviceBuf>,
+    pub q_norm: Option<DeviceBuf>,
     pub k_w: DeviceWeight,
     pub k_b: Option<DeviceBuf>,
+    pub k_norm: Option<DeviceBuf>,
     pub v_w: DeviceWeight,
     pub v_b: Option<DeviceBuf>,
     pub o_w: DeviceWeight,
@@ -1085,9 +1110,26 @@ impl ResidentCudaEngine {
     }
 
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
+        let penalty_changed = (self.repetition_penalty - cfg.repeat_penalty).abs() > 1e-6;
         self.sampling = cfg;
         self.repetition_penalty = cfg.repeat_penalty;
         self.rng_state = cfg.seed;
+        if penalty_changed {
+            // Repetition penalty is baked into captured CUDA graph kernel args; rebuild lazily.
+            unsafe {
+                if !self.cuda_graph_exec.is_null() || !self.cuda_graph.is_null() {
+                    let _ = oktin_cuda_graph_destroy(self.cuda_graph, self.cuda_graph_exec);
+                    self.cuda_graph = std::ptr::null_mut();
+                    self.cuda_graph_exec = std::ptr::null_mut();
+                }
+                if !self.cuda_graph_head_exec.is_null() || !self.cuda_graph_head.is_null() {
+                    let _ =
+                        oktin_cuda_graph_destroy(self.cuda_graph_head, self.cuda_graph_head_exec);
+                    self.cuda_graph_head = std::ptr::null_mut();
+                    self.cuda_graph_head_exec = std::ptr::null_mut();
+                }
+            }
+        }
     }
 
     pub fn set_cpu_layers(&mut self, cpu_layers: Vec<CpuLayer>) {
@@ -1462,6 +1504,27 @@ impl ResidentCudaEngine {
                             cfg.kv_dim as i32,
                         ))?;
                     }
+                }
+
+                if let Some(ref qn) = layer.q_norm {
+                    chk(oktin_bf16_rmsnorm(
+                        self.d_q.as_f32_ptr(),
+                        qn.as_ptr(),
+                        self.d_q.as_f32_ptr(),
+                        cfg.num_heads as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_eps,
+                    ))?;
+                }
+                if let Some(ref kn) = layer.k_norm {
+                    chk(oktin_bf16_rmsnorm(
+                        self.d_k.as_f32_ptr(),
+                        kn.as_ptr(),
+                        self.d_k.as_f32_ptr(),
+                        cfg.num_kv_heads as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_eps,
+                    ))?;
                 }
 
                 if self.kv_quant == KvQuantMode::K8V4 {
@@ -2494,6 +2557,26 @@ impl ResidentCudaEngine {
                             cfg.kv_dim as i32,
                         ))?;
                     }
+                    if let Some(ref qn) = layer.q_norm {
+                        chk(oktin_bf16_rmsnorm(
+                            b_q.as_f32_ptr(),
+                            qn.as_ptr(),
+                            b_q.as_f32_ptr(),
+                            (m * cfg.num_heads) as i32,
+                            cfg.head_dim as i32,
+                            cfg.rms_eps,
+                        ))?;
+                    }
+                    if let Some(ref kn) = layer.k_norm {
+                        chk(oktin_bf16_rmsnorm(
+                            b_k.as_f32_ptr(),
+                            kn.as_ptr(),
+                            b_k.as_f32_ptr(),
+                            (m * cfg.num_kv_heads) as i32,
+                            cfg.head_dim as i32,
+                            cfg.rms_eps,
+                        ))?;
+                    }
                     if self.kv_quant == KvQuantMode::K8V4 {
                         chk(oktin_rope_kv_append_k8v4_batch(
                             b_q.as_f32_ptr(),
@@ -2911,6 +2994,27 @@ impl ResidentCudaEngine {
                         self.d_v.as_f32_ptr(),
                         b.as_ptr(),
                         cfg.kv_dim as i32,
+                    ))?;
+                }
+
+                if let Some(ref qn) = layer.q_norm {
+                    chk(oktin_bf16_rmsnorm(
+                        self.d_q.as_f32_ptr(),
+                        qn.as_ptr(),
+                        self.d_q.as_f32_ptr(),
+                        cfg.num_heads as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_eps,
+                    ))?;
+                }
+                if let Some(ref kn) = layer.k_norm {
+                    chk(oktin_bf16_rmsnorm(
+                        self.d_k.as_f32_ptr(),
+                        kn.as_ptr(),
+                        self.d_k.as_f32_ptr(),
+                        cfg.num_kv_heads as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_eps,
                     ))?;
                 }
 
@@ -3385,6 +3489,26 @@ impl ResidentCudaEngine {
                         b.as_ptr(),
                         m as i32,
                         cfg.kv_dim as i32,
+                    ))?;
+                }
+                if let Some(ref qn) = layer.q_norm {
+                    chk(oktin_bf16_rmsnorm(
+                        sc.b_q.as_f32_ptr(),
+                        qn.as_ptr(),
+                        sc.b_q.as_f32_ptr(),
+                        (m * cfg.num_heads) as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_eps,
+                    ))?;
+                }
+                if let Some(ref kn) = layer.k_norm {
+                    chk(oktin_bf16_rmsnorm(
+                        sc.b_k.as_f32_ptr(),
+                        kn.as_ptr(),
+                        sc.b_k.as_f32_ptr(),
+                        (m * cfg.num_kv_heads) as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_eps,
                     ))?;
                 }
                 if self.kv_quant == KvQuantMode::K8V4 {
@@ -3863,6 +3987,9 @@ impl ResidentCudaEngine {
             let committed_end = cur_len + accepted + 1;
             for &t in &verify_input[..accepted + 1] {
                 self.cached_tokens.push(t);
+            }
+            if stop && accepted < draft_tokens.len() && prev_tok != verify_input[accepted] {
+                self.cached_tokens.push(prev_tok);
             }
             self.truncate_kv(committed_end);
             draft.truncate_kv(committed_end);

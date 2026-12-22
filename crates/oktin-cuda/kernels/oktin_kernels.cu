@@ -549,6 +549,7 @@ int oktin_gqa_attention_kv_bf16(
     int seq_len,
     float scale
 ) {
+    if (head_dim <= 0 || head_dim > 256) return -1;
     kernel_gqa_attention_kv_bf16<<<num_heads, 256, 0, decode_stream()>>>(
         d_q,
         (const __nv_bfloat16*)d_k_cache_bf16,
@@ -574,10 +575,11 @@ int oktin_gqa_attention_kv(
     int seq_len,
     float scale
 ) {
+    if (head_dim <= 0 || head_dim > 256) return -1;
     int threads = 1;
     while (threads < head_dim) threads <<= 1;
     if (threads > 256) threads = 256;
-    kernel_gqa_attention_kv<<<num_heads, 256>>>(
+    kernel_gqa_attention_kv<<<num_heads, 256, 0, decode_stream()>>>(
         d_q, d_k_cache, d_v_cache, d_out, num_heads, num_kv_heads, head_dim, seq_len, scale
     );
     return (int)cudaGetLastError();
@@ -749,7 +751,7 @@ __global__ void kernel_kv_append_f32(
 int oktin_kv_append_f32(float* d_cache, const float* d_src, int pos, int kv_dim) {
     int threads = 256;
     int blocks = (kv_dim + threads - 1) / threads;
-    kernel_kv_append_f32<<<blocks, threads>>>(d_cache, d_src, pos, kv_dim);
+    kernel_kv_append_f32<<<blocks, threads, 0, decode_stream()>>>(d_cache, d_src, pos, kv_dim);
     return (int)cudaGetLastError();
 }
 
@@ -1353,6 +1355,25 @@ __global__ void kernel_embed_lookup_q4_g(
     }
 }
 
+__global__ void kernel_embed_lookup_q4(
+    const uint8_t* __restrict__ table_q4,
+    const __nv_bfloat16* __restrict__ scales_bf16,
+    int token_id,
+    int hidden,
+    float* __restrict__ out
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < hidden) {
+        int tid = token_id < 0 ? 0 : token_id;
+        int packed_per_row = hidden >> 1;
+        int groups_per_row = hidden >> 6;
+        uint8_t byte = table_q4[(size_t)tid * packed_per_row + (i >> 1)];
+        int q = (i & 1) ? (((byte >> 4) & 0x0F) - 8) : ((byte & 0x0F) - 8);
+        float s = oktin_bf16_to_f32(scales_bf16[(size_t)tid * groups_per_row + (i >> 6)]);
+        out[i] = (float)q * s;
+    }
+}
+
 int oktin_embed_lookup_q4(
     const uint8_t* d_table_q4,
     const void* d_scales_bf16,
@@ -1360,14 +1381,11 @@ int oktin_embed_lookup_q4(
     int hidden,
     float* d_out
 ) {
-    // Non-graph lookup helper for Hybrid mode (small overhead, single token)
-    static int* s_params = nullptr;
-    if (!s_params) cudaMalloc(&s_params, sizeof(int));
-    cudaMemcpyAsync(s_params, &token_id, sizeof(int), cudaMemcpyHostToDevice, decode_stream());
+    if (token_id < 0 || hidden <= 0) return -1;
     int threads = 256;
     int blocks = (hidden + threads - 1) / threads;
-    kernel_embed_lookup_q4_g<<<blocks, threads, 0, decode_stream()>>>(
-        d_table_q4, (const __nv_bfloat16*)d_scales_bf16, s_params, token_id + 1, hidden, d_out
+    kernel_embed_lookup_q4<<<blocks, threads, 0, decode_stream()>>>(
+        d_table_q4, (const __nv_bfloat16*)d_scales_bf16, token_id, hidden, d_out
     );
     return (int)cudaGetLastError();
 }
@@ -1558,6 +1576,7 @@ int oktin_gqa_attention_kv_bf16_g(
     const int* d_params,
     float scale
 ) {
+    if (head_dim <= 0 || head_dim > 256) return -1;
     kernel_gqa_attention_kv_bf16_g<<<num_heads, 256, 0, decode_stream()>>>(
         d_q,
         (const __nv_bfloat16*)d_k_cache_bf16,
@@ -1735,6 +1754,7 @@ int oktin_gqa_attention_kv_bf16_q8_g(
     const int* d_params,
     float scale
 ) {
+    if (head_dim <= 0 || head_dim > 256 || (head_dim & 63) != 0) return -1;
     kernel_gqa_attention_kv_bf16_q8_g<<<num_heads, 256, 0, decode_stream()>>>(
         d_q,
         (const __nv_bfloat16*)d_k_cache_bf16,
@@ -2804,6 +2824,7 @@ int oktin_gqa_attention_kv_bf16_batch(
     int num_heads, int num_kv_heads, int head_dim, float scale
 ) {
     if (batch_m <= 0) return 0;
+    if (head_dim <= 0 || head_dim > 256) return -1;
     dim3 grid(num_heads, batch_m);
     kernel_gqa_attention_kv_bf16_batch<<<grid, 256, 0, decode_stream()>>>(
         d_q,
@@ -2822,8 +2843,9 @@ __device__ __forceinline__ float block_reduce_max_abs_kv(float v, float* s_buf, 
     int lane = tid & 31;
     int wid = tid >> 5;
     int n_warps = (half_dim + 31) >> 5;
+    unsigned mask = __activemask();
     for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
+        v = fmaxf(v, __shfl_xor_sync(mask, v, off));
     }
     if (lane == 0) s_buf[wid] = v;
     __syncthreads();
@@ -3108,6 +3130,7 @@ int oktin_gqa_attention_kv_q8_g(
     float* d_out,
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
+    if (head_dim <= 0 || head_dim > 256) return -1;
     kernel_gqa_attention_kv_q8_g<<<num_heads, 256, 0, decode_stream()>>>(
         d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales, d_out,
         num_heads, num_kv_heads, head_dim, d_params, scale
@@ -3222,6 +3245,7 @@ int oktin_gqa_attention_kv_q8_batch(
     int num_heads, int num_kv_heads, int head_dim, float scale
 ) {
     if (batch_m <= 0) return 0;
+    if (head_dim <= 0 || head_dim > 256) return -1;
     dim3 grid(num_heads, batch_m);
     kernel_gqa_attention_kv_q8_batch<<<grid, 256, 0, decode_stream()>>>(
         d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
@@ -3657,6 +3681,7 @@ int oktin_gqa_attention_kv_k8v4_g(
     float* d_out,
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
+    if (head_dim <= 0 || head_dim > 256) return -1;
     kernel_gqa_attention_kv_k8v4_g<<<num_heads, 256, 0, decode_stream()>>>(
         d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales, d_out,
         num_heads, num_kv_heads, head_dim, d_params, scale
@@ -3776,6 +3801,7 @@ int oktin_gqa_attention_kv_k8v4_batch(
     int num_heads, int num_kv_heads, int head_dim, float scale
 ) {
     if (batch_m <= 0) return 0;
+    if (head_dim <= 0 || head_dim > 256) return -1;
     dim3 grid(num_heads, batch_m);
     kernel_gqa_attention_kv_k8v4_batch<<<grid, 256, 0, decode_stream()>>>(
         d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,

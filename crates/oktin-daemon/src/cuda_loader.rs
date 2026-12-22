@@ -46,7 +46,7 @@ fn to_bf16_bytes<'a>(
             let mut out = Vec::with_capacity(raw.len());
             for chunk in raw.as_chunks::<2>().0 {
                 let f = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-                let bf = (f.to_bits() >> 16) as u16;
+                let bf = oktin_cuda::resident::f32_to_bf16_bits(f);
                 out.extend_from_slice(&bf.to_le_bytes());
             }
             Ok(std::borrow::Cow::Owned(out))
@@ -58,7 +58,7 @@ fn to_bf16_bytes<'a>(
             let mut out = Vec::with_capacity(raw.len() / 2);
             for chunk in raw.as_chunks::<4>().0 {
                 let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let bf = (f.to_bits() >> 16) as u16;
+                let bf = oktin_cuda::resident::f32_to_bf16_bits(f);
                 out.extend_from_slice(&bf.to_le_bytes());
             }
             Ok(std::borrow::Cow::Owned(out))
@@ -258,8 +258,10 @@ pub fn load_resident_cuda_with_options(
             in_norm: upload_buf(&[&format!("model.layers.{l}.input_layernorm.weight")])?,
             q_w: upload_weight(&[&format!("model.layers.{l}.self_attn.q_proj.weight")])?,
             q_b: upload_opt_buf(&format!("model.layers.{l}.self_attn.q_proj.bias"))?,
+            q_norm: upload_opt_buf(&format!("model.layers.{l}.self_attn.q_norm.weight"))?,
             k_w: upload_weight(&[&format!("model.layers.{l}.self_attn.k_proj.weight")])?,
             k_b: upload_opt_buf(&format!("model.layers.{l}.self_attn.k_proj.bias"))?,
+            k_norm: upload_opt_buf(&format!("model.layers.{l}.self_attn.k_norm.weight"))?,
             v_w: upload_weight(&[&format!("model.layers.{l}.self_attn.v_proj.weight")])?,
             v_b: upload_opt_buf(&format!("model.layers.{l}.self_attn.v_proj.bias"))?,
             o_w: upload_weight(&[&format!("model.layers.{l}.self_attn.o_proj.weight")])?,

@@ -39,10 +39,21 @@ jobs:
         run: cargo test --workspace
       - name: Build release binaries
         run: cargo build --release -p oktin-daemon -p oktin-edge
-      - name: Validate Vulkan SPIR-V shaders (Linux x86_64)
+      - name: Validate Vulkan 1.3 compute backend & shaders (Linux x86_64)
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
           glslangValidator -V --target-env vulkan1.3 backends/vulkan/q4_gemv.comp -o /tmp/q4_gemv.spv
           glslangValidator -V --target-env vulkan1.3 backends/vulkan/rmsnorm.comp -o /tmp/rmsnorm.spv
           rm -f /tmp/q4_gemv.spv /tmp/rmsnorm.spv
+          cargo check -p oktin-vulkan -p oktin-daemon --features vulkan
+      - name: Validate Metal compute backend & shader syntax (macOS)
+        if: matrix.os == 'macos-latest'
+        run: |
+          cargo check -p oktin-metal -p oktin-daemon --features metal
+          if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            xcrun -sdk macosx metal -c backends/metal/q4_gemv.metal -o /tmp/q4_gemv.air
+            rm -f /tmp/q4_gemv.air
+          else
+            echo "Metal toolchain not installed on runner; skipping shader compile check."
+          fi

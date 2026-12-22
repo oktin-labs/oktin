@@ -157,7 +157,7 @@ pub fn save_q4_cache(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = path.with_extension("oktin.tmp");
+    let tmp_path = path.with_extension(format!("oktin.{}.tmp", std::process::id()));
     let mut payload_hash: u64 = 0xcbf2_9ce4_8422_2325;
 
     {
@@ -214,7 +214,7 @@ pub fn default_q4_cache_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
         return PathBuf::from(xdg).join("oktin").join("q4_cache");
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return PathBuf::from(home)
             .join(".cache")
             .join("oktin")

@@ -9,6 +9,9 @@ members = [
     "crates/oktin-ctx",
     "crates/oktin-tui",
     "crates/oktin-cuda",
+    "crates/oktin-rocm",
+    "crates/oktin-metal",
+    "crates/oktin-vulkan",
     "crates/oktin-daemon",
     "sidecars/oktin-edge",
 ]

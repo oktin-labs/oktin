@@ -115,24 +115,52 @@ fn extract_layer_index(name: &str) -> Option<usize> {
     rest.split('.').next()?.parse::<usize>().ok()
 }
 
-/// Minimal IEEE-754 `f16` encode/decode helpers (zero external deps).
+/// IEEE-754 binary16 encode (round-to-nearest-even with subnormal preservation).
 #[inline]
 pub fn f32_to_f16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
     let mant = bits & 0x007F_FFFF;
+
     if exp == 0xFF {
         return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
     }
-    let e = exp - 127 + 15;
+
+    let mut e = exp - 127 + 15;
     if e >= 31 {
         return sign | 0x7C00;
     }
+
     if e <= 0 {
-        return sign;
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let sticky = m & ((1u32 << (shift - 1)) - 1);
+        let mut sub = m >> shift;
+        if (m & half) != 0 && (sticky != 0 || (sub & 1) != 0) {
+            sub += 1;
+        }
+        return sign | (sub as u16);
     }
-    sign | ((e as u16) << 10) | ((mant >> 13) as u16)
+
+    let mut h_mant = (mant >> 13) as u16;
+    let round_bit = mant & 0x1000;
+    let sticky = mant & 0x0FFF;
+    if round_bit != 0 && (sticky != 0 || (h_mant & 1) != 0) {
+        h_mant += 1;
+        if h_mant == 0x0400 {
+            h_mant = 0;
+            e += 1;
+            if e >= 31 {
+                return sign | 0x7C00;
+            }
+        }
+    }
+    sign | ((e as u16) << 10) | h_mant
 }
 
 #[inline]
@@ -160,9 +188,23 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | exp32 | (mant << 13))
 }
 
-/// Non-linear 16-entry symmetric codebook for `Q4_I64` (normalized to `[-1.0, 1.0]`).
+/// Exact NormalFloat4 (NF4, QLoRA NeurIPS 2023) codebook for `Q4_I64` (normalized to `[-1.0, 1.0]`).
 const Q4_I64_CODEBOOK: [f32; 16] = [
-    -1.0, -0.76, -0.58, -0.44, -0.32, -0.22, -0.13, -0.05, 0.0, 0.05, 0.13, 0.22, 0.32, 0.44, 0.62,
+    -1.0,
+    -0.6961928,
+    -0.52507305,
+    -0.3949175,
+    -0.28444138,
+    -0.18477343,
+    -0.091050036,
+    0.0,
+    0.0795803,
+    0.1609302,
+    0.2461123,
+    0.33791524,
+    0.44070983,
+    0.562617,
+    0.72295684,
     1.0,
 ];
 
@@ -191,7 +233,11 @@ pub fn quantize_block(tier: QuantTier, src: &[f32; LADDER_GROUP_SIZE]) -> Vec<u8
         }
     }
     let src = &clean;
-    let scale = if max_abs == 0.0 { 1.0 } else { max_abs };
+    if max_abs == 0.0 {
+        // Exact zero block across all tiers (prevents mid-riser Q2/Q3 from decoding to non-zero).
+        return vec![0u8; tier.block_bytes()];
+    }
+    let scale = max_abs;
     let scale_f16 = f32_to_f16_bits(scale);
     let eff_scale = f16_bits_to_f32(scale_f16);
     let eff_scale = if eff_scale.is_finite() {
@@ -258,10 +304,11 @@ pub fn quantize_block(tier: QuantTier, src: &[f32; LADDER_GROUP_SIZE]) -> Vec<u8
             }
         }
         QuantTier::Q3I64 => {
-            let s = eff_scale / 3.0;
+            // Symmetric 8-level mid-riser grid: {-3.5, -2.5, ..., +3.5} * (eff_scale / 3.5).
+            let step = eff_scale / 3.5;
             let mut vals = [0u8; LADDER_GROUP_SIZE];
             for (i, &v) in src.iter().enumerate() {
-                vals[i] = ((v / s).round().clamp(-3.0, 3.0) as i8 + 4) as u8;
+                vals[i] = (v / step + 3.5).round().clamp(0.0, 7.0) as u8;
             }
             // Pack 8 x 3-bit values into 3 bytes (24 bits).
             for chunk in vals.as_chunks::<8>().0 {
@@ -274,11 +321,12 @@ pub fn quantize_block(tier: QuantTier, src: &[f32; LADDER_GROUP_SIZE]) -> Vec<u8
             }
         }
         QuantTier::Q2I64 => {
-            let s = eff_scale / 1.0;
+            // Symmetric 4-level mid-riser grid: {-1.5, -0.5, +0.5, +1.5} * (eff_scale / 1.5).
+            let step = eff_scale / 1.5;
             for chunk in src.as_chunks::<4>().0 {
                 let mut b = 0u8;
                 for (j, &v) in chunk.iter().enumerate() {
-                    let q = ((v / s).round().clamp(-1.0, 1.0) as i8 + 1) as u8;
+                    let q = (v / step + 1.5).round().clamp(0.0, 3.0) as u8;
                     b |= (q & 0x03) << (j * 2);
                 }
                 out.push(b);
@@ -351,25 +399,140 @@ pub fn dequantize_block(tier: QuantTier, block: &[u8]) -> Option<[f32; LADDER_GR
             }
         }
         QuantTier::Q3I64 => {
-            let s = eff_scale / 3.0;
+            let step = eff_scale / 3.5;
             for (gi, chunk) in data.as_chunks::<3>().0.iter().take(8).enumerate() {
                 let acc = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]);
                 for j in 0..8 {
-                    let q = ((acc >> (j * 3)) & 0x07) as i8 - 4;
-                    out[gi * 8 + j] = (q as f32) * s;
+                    let q = ((acc >> (j * 3)) & 0x07) as f32 - 3.5;
+                    out[gi * 8 + j] = q * step;
                 }
             }
         }
         QuantTier::Q2I64 => {
+            let step = eff_scale / 1.5;
             for (i, &b) in data.iter().take(16).enumerate() {
                 for j in 0..4 {
-                    let q = ((b >> (j * 2)) & 0x03) as i8 - 1;
-                    out[i * 4 + j] = (q as f32) * eff_scale;
+                    let q = ((b >> (j * 2)) & 0x03) as f32 - 1.5;
+                    out[i * 4 + j] = q * step;
                 }
             }
         }
     }
     Some(out)
+}
+
+/// Host-resident quantized weight matrix for any `.oktin` ladder tier (`Q2_I64`–`Q8_G64`).
+///
+/// Each row stores `in_dim / 64` contiguous fixed-size blocks (`tier.block_bytes()` bytes each).
+#[derive(Debug, Clone)]
+pub struct LadderMatrix {
+    pub tier: QuantTier,
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub blocks: Vec<u8>,
+}
+
+impl LadderMatrix {
+    /// Quantizes raw little-endian BF16 weights (`[out_dim, in_dim]`) into `tier`.
+    /// Returns `None` if `in_dim` is not a multiple of `LADDER_GROUP_SIZE` or `raw` is too short.
+    pub fn from_bf16_bytes(
+        tier: QuantTier,
+        raw: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Option<Self> {
+        if out_dim == 0 || in_dim == 0 || !in_dim.is_multiple_of(LADDER_GROUP_SIZE) {
+            return None;
+        }
+        let expected_bytes = out_dim.checked_mul(in_dim)?.checked_mul(2)?;
+        if raw.len() < expected_bytes {
+            return None;
+        }
+        let gpr = in_dim / LADDER_GROUP_SIZE;
+        let bpb = tier.block_bytes();
+        let total_blocks = out_dim.checked_mul(gpr)?;
+        let mut blocks = Vec::with_capacity(total_blocks.checked_mul(bpb)?);
+        let mut grp = [0.0f32; LADDER_GROUP_SIZE];
+
+        for row in 0..out_dim {
+            let row_byte_base = row * in_dim * 2;
+            for g in 0..gpr {
+                let g_base = row_byte_base + g * LADDER_GROUP_SIZE * 2;
+                for (i, slot) in grp.iter_mut().enumerate() {
+                    let b0 = raw[g_base + i * 2];
+                    let b1 = raw[g_base + i * 2 + 1];
+                    *slot = f32::from_bits((u16::from_le_bytes([b0, b1]) as u32) << 16);
+                }
+                blocks.extend_from_slice(&quantize_block(tier, &grp));
+            }
+        }
+        Some(Self {
+            tier,
+            out_dim,
+            in_dim,
+            blocks,
+        })
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Dequantizes row `row` into `dst` (must have length `self.in_dim`).
+    pub fn dequant_row(&self, row: usize, dst: &mut [f32]) {
+        debug_assert_eq!(dst.len(), self.in_dim);
+        let gpr = self.in_dim / LADDER_GROUP_SIZE;
+        let bpb = self.tier.block_bytes();
+        let row_base = row * gpr * bpb;
+        for g in 0..gpr {
+            let blk = &self.blocks[row_base + g * bpb..row_base + (g + 1) * bpb];
+            if let Some(vals) = dequantize_block(self.tier, blk) {
+                dst[g * LADDER_GROUP_SIZE..(g + 1) * LADDER_GROUP_SIZE].copy_from_slice(&vals);
+            } else {
+                dst[g * LADDER_GROUP_SIZE..(g + 1) * LADDER_GROUP_SIZE].fill(0.0);
+            }
+        }
+    }
+
+    /// Computes dot product between quantized row `row` and `f32` activation slice `x`.
+    #[inline]
+    pub fn dot_row(&self, row: usize, x: &[f32]) -> f32 {
+        let gpr = self.in_dim / LADDER_GROUP_SIZE;
+        let bpb = self.tier.block_bytes();
+        let row_base = row * gpr * bpb;
+        if self.tier == QuantTier::Q8G64 {
+            // Fast inline Q8_G64 dot product avoiding temporary block allocation.
+            let mut sum = 0.0f32;
+            for g in 0..gpr {
+                let blk = &self.blocks[row_base + g * bpb..row_base + (g + 1) * bpb];
+                let scale = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                if !scale.is_finite() {
+                    continue;
+                }
+                let s = scale / 127.0;
+                let xg = &x[g * LADDER_GROUP_SIZE..(g + 1) * LADDER_GROUP_SIZE];
+                let mut gsum = 0.0f32;
+                for i in 0..LADDER_GROUP_SIZE {
+                    gsum += (blk[2 + i] as i8 as f32) * xg[i];
+                }
+                sum += gsum * s;
+            }
+            return sum;
+        }
+        let mut sum = 0.0f32;
+        for g in 0..gpr {
+            let blk = &self.blocks[row_base + g * bpb..row_base + (g + 1) * bpb];
+            if let Some(vals) = dequantize_block(self.tier, blk) {
+                let xg = &x[g * LADDER_GROUP_SIZE..(g + 1) * LADDER_GROUP_SIZE];
+                let mut gsum = 0.0f32;
+                for i in 0..LADDER_GROUP_SIZE {
+                    gsum += vals[i] * xg[i];
+                }
+                sum += gsum;
+            }
+        }
+        sum
+    }
 }
 
 /// Exact-fit bits-per-weight (`bpw`) budget plan filling available VRAM/RAM safely.
@@ -424,6 +587,67 @@ pub fn plan_exact_fit_bpw(
         effective_bpw,
         estimated_weight_mb: est_mb,
         fits_budget: false,
+    }
+}
+
+/// Weight quantization fidelity metrics accumulated in `f64`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeightFidelityReport {
+    pub rmse: f32,
+    pub sqnr_db: f32,
+    pub cosine_sim: f32,
+    pub max_abs_err: f32,
+}
+
+/// Evaluates weight reconstruction fidelity between reference and dequantized 64-element blocks.
+pub fn eval_weight_fidelity(
+    ref_blocks: &[[f32; LADDER_GROUP_SIZE]],
+    rec_blocks: &[[f32; LADDER_GROUP_SIZE]],
+) -> WeightFidelityReport {
+    let n_blocks = ref_blocks.len().min(rec_blocks.len());
+    if n_blocks == 0 {
+        return WeightFidelityReport {
+            rmse: 0.0,
+            sqnr_db: 120.0,
+            cosine_sim: 1.0,
+            max_abs_err: 0.0,
+        };
+    }
+    let mut signal_energy = 0.0f64;
+    let mut rec_energy = 0.0f64;
+    let mut noise_energy = 0.0f64;
+    let mut dot = 0.0f64;
+    let mut max_abs_err = 0.0f64;
+    let mut count = 0usize;
+    for (rb, qb) in ref_blocks.iter().zip(rec_blocks.iter()).take(n_blocks) {
+        for (&a, &b) in rb.iter().zip(qb.iter()) {
+            let af = a as f64;
+            let bf = b as f64;
+            let diff = af - bf;
+            signal_energy += af * af;
+            rec_energy += bf * bf;
+            noise_energy += diff * diff;
+            dot += af * bf;
+            max_abs_err = max_abs_err.max(diff.abs());
+            count += 1;
+        }
+    }
+    let rmse = (noise_energy / count.max(1) as f64).sqrt() as f32;
+    let sqnr_db = if noise_energy <= 1e-30 {
+        120.0
+    } else {
+        (10.0 * (signal_energy.max(1e-30) / noise_energy).log10()) as f32
+    };
+    let cosine_sim = if signal_energy > 0.0 && rec_energy > 0.0 {
+        (dot / (signal_energy * rec_energy).sqrt()) as f32
+    } else {
+        1.0
+    };
+    WeightFidelityReport {
+        rmse,
+        sqnr_db,
+        cosine_sim,
+        max_abs_err: max_abs_err as f32,
     }
 }
 
@@ -629,5 +853,133 @@ mod tests {
         let tight = plan_exact_fit_bpw(7_600_000_000, 1500, 128);
         assert!(!tight.fits_budget);
         assert_eq!(tight.bulk_tier, QuantTier::Q2I64);
+    }
+
+    #[test]
+    fn test_ladder_matrix_matvec_all_tiers() {
+        let out_dim = 4usize;
+        let in_dim = 128usize;
+        let mut f32_w = Vec::with_capacity(out_dim * in_dim);
+        let mut bf16_raw = Vec::with_capacity(out_dim * in_dim * 2);
+        for i in 0..(out_dim * in_dim) {
+            let v = ((i as f32) * 0.13).sin() * 0.8;
+            let bits = v.to_bits() & 0xFFFF_0000;
+            f32_w.push(f32::from_bits(bits));
+            bf16_raw.extend_from_slice(&((bits >> 16) as u16).to_le_bytes());
+        }
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let ref_dot: Vec<f32> = (0..out_dim)
+            .map(|r| {
+                f32_w[r * in_dim..(r + 1) * in_dim]
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(a, b)| a * b)
+                    .sum()
+            })
+            .collect();
+
+        let err_for = |tier: QuantTier| -> (f32, f32) {
+            let m = LadderMatrix::from_bf16_bytes(tier, &bf16_raw, out_dim, in_dim).expect("mat");
+            assert_eq!(
+                m.memory_bytes(),
+                out_dim * (in_dim / 64) * tier.block_bytes()
+            );
+            let mut row_buf = vec![0.0f32; in_dim];
+            m.dequant_row(0, &mut row_buf);
+            assert!(row_buf.iter().all(|v| v.is_finite()));
+            let row_mse: f64 = row_buf
+                .iter()
+                .zip(f32_w[..in_dim].iter())
+                .map(|(&a, &b)| {
+                    let d = (a - b) as f64;
+                    d * d
+                })
+                .sum();
+            let row_rmse = (row_mse / in_dim as f64).sqrt() as f32;
+            let mut max_err = 0.0f32;
+            for (r, &ref_v) in ref_dot.iter().enumerate() {
+                let got = m.dot_row(r, &x);
+                assert!(got.is_finite());
+                max_err = max_err.max((got - ref_v).abs());
+            }
+            (max_err, row_rmse)
+        };
+
+        let (e8, r8) = err_for(QuantTier::Q8G64);
+        let (e6, r6) = err_for(QuantTier::Q6G64);
+        let (e5, r5) = err_for(QuantTier::Q5G64);
+        let (e4, r4) = err_for(QuantTier::Q4G64);
+        let (e4i, _) = err_for(QuantTier::Q4I64);
+        let (e3, r3) = err_for(QuantTier::Q3I64);
+        let (e2, r2) = err_for(QuantTier::Q2I64);
+        assert!(
+            e8 < 0.05 && e6 < 0.2 && e5 < 0.4 && e4 < 0.8 && e4i < 1.2 && e3 < 1.5 && e2 < 2.0,
+            "e8={e8} e6={e6} e5={e5} e4={e4} e4i={e4i} e3={e3} e2={e2}"
+        );
+        assert!(
+            r8 < r6 && r6 < r5 && r5 < r4 && r4 < r3 && r3 < r2,
+            "r8={r8} r6={r6} r5={r5} r4={r4} r3={r3} r2={r2}"
+        );
+    }
+
+    #[test]
+    fn test_f16_round_to_nearest_even_and_subnormals() {
+        // Subnormals must be preserved (not flushed to zero).
+        for &v in &[1e-5f32, 1e-6f32, 5.96e-8f32] {
+            let bits = f32_to_f16_bits(v);
+            assert_ne!(bits & 0x7FFF, 0, "subnormal {v} flushed to zero");
+            let rt = f16_bits_to_f32(bits);
+            assert!((rt - v).abs() < 1e-6);
+        }
+        // Round-to-nearest-even must beat truncation on values near upper midpoint.
+        let near_up = 1.0 + (1.0 / 1024.0) * 0.75;
+        let rt_up = f16_bits_to_f32(f32_to_f16_bits(near_up));
+        assert!((rt_up - (1.0 + 1.0 / 1024.0)).abs() < 1e-7);
+
+        // Inf and NaN round-trip cleanly.
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::INFINITY)).is_infinite());
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NEG_INFINITY)).is_infinite());
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+    }
+
+    #[test]
+    fn test_weight_fidelity_sqnr_monotonic() {
+        let mut src = [0.0f32; LADDER_GROUP_SIZE];
+        for (i, slot) in src.iter_mut().enumerate() {
+            *slot = ((i as f32) / 31.5 - 1.0) * 0.9;
+        }
+        let sqnr = |tier: QuantTier| -> f32 {
+            let blk = quantize_block(tier, &src);
+            let rec = dequantize_block(tier, &blk).expect("dequant");
+            eval_weight_fidelity(&[src], &[rec]).sqnr_db
+        };
+        let s8 = sqnr(QuantTier::Q8G64);
+        let s6 = sqnr(QuantTier::Q6G64);
+        let s5 = sqnr(QuantTier::Q5G64);
+        let s4 = sqnr(QuantTier::Q4G64);
+        let s3 = sqnr(QuantTier::Q3I64);
+        let s2 = sqnr(QuantTier::Q2I64);
+        assert!(s8 > s6 && s6 > s5 && s5 > s4 && s4 > s3 && s3 > s2);
+    }
+
+    #[test]
+    fn test_all_zero_blocks_reconstruct_exact_zero_all_tiers() {
+        let zeros = [0.0f32; LADDER_GROUP_SIZE];
+        for tier in [
+            QuantTier::Q8G64,
+            QuantTier::Q6G64,
+            QuantTier::Q5G64,
+            QuantTier::Q4G64,
+            QuantTier::Q4I64,
+            QuantTier::Q3I64,
+            QuantTier::Q2I64,
+        ] {
+            let blk = quantize_block(tier, &zeros);
+            assert_eq!(blk.len(), tier.block_bytes());
+            let rec = dequantize_block(tier, &blk).expect("dequant zero");
+            for (i, &v) in rec.iter().enumerate() {
+                assert_eq!(v, 0.0, "{tier:?}[{i}] = {v}, expected exact 0.0");
+            }
+        }
     }
 }

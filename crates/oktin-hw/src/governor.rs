@@ -209,6 +209,34 @@ pub fn detect_core_topology(logical_cores: usize) -> CoreTopology {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let sysctl_usize = |key: &str| -> Option<usize> {
+            let out = std::process::Command::new("sysctl")
+                .args(["-n", key])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        };
+        if let (Some(p), Some(e)) = (
+            sysctl_usize("hw.perflevel0.physicalcpu"),
+            sysctl_usize("hw.perflevel1.physicalcpu"),
+        ) {
+            if p > 0 && e > 0 {
+                return CoreTopology {
+                    logical_cores,
+                    big_cores: p,
+                    little_cores: e,
+                };
+            }
+        }
+    }
     CoreTopology {
         logical_cores,
         big_cores: logical_cores.max(1),
