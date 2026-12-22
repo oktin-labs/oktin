@@ -208,7 +208,7 @@ fn read_daemon_or_self_rss_mb() -> u64 {
 
 fn discover_local_models(ram_budget_mb: u64) -> Vec<ModelOption> {
     let mut found = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let base = Path::new(&home).join(".local/share/oktin/models");
         if let Ok(entries) = std::fs::read_dir(base) {
             for entry in entries.flatten() {
@@ -520,11 +520,13 @@ impl TuiApp {
             }
             "/load" | "/use" => {
                 if let Some(target) = parts.get(1) {
-                    let preset_path = std::env::var_os("HOME").map(|h| {
-                        Path::new(&h)
-                            .join(".config/oktin/presets")
-                            .join(format!("{target}.conf"))
-                    });
+                    let preset_path = std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(|h| {
+                            Path::new(&h)
+                                .join(".config/oktin/presets")
+                                .join(format!("{target}.conf"))
+                        });
                     if let Some(pp) = preset_path.filter(|p| p.is_file()) {
                         if let Ok(content) = std::fs::read_to_string(&pp) {
                             for line in content.lines() {
@@ -760,7 +762,9 @@ impl TuiApp {
                 } else {
                     &safe_name
                 };
-                if let Some(home) = std::env::var_os("HOME") {
+                if let Some(home) =
+                    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+                {
                     let dir = Path::new(&home).join(".config/oktin/presets");
                     if std::fs::create_dir_all(&dir).is_ok() {
                         let path = dir.join(format!("{name}.conf"));
