@@ -42,8 +42,8 @@ All engines were benchmarked on the **same machine**, **same prompt**, **`ctx=20
 
 - **Cold first-request TTFT vs `llama-server b13562`:** `llama-server` is currently faster on cold prefill (`63.9 ms` vs `70.2 ms` on `1.5B`; `71.9 ms` vs `120.4 ms` on `3B`).
 - **High-concurrency datacenter serving:** `vLLM` and `SGLang` remain the right choice for 50+ concurrent enterprise requests on H100/A100 GPUs.
-- **Non-CUDA GPU full decode parity:** `oktin-vulkan` is live-verified for GEMV + RMSNorm compute; `oktin-rocm` and `oktin-metal` are implemented and awaiting physical AMD/Apple Silicon benchmark runs. Full multi-layer resident autoregressive decode loops currently execute on CUDA and CPU.
-- **Extreme low-bit quality (`Q2_I64`):** Marked experimental until real WikiText-2 PPL/KL calibration receipts are embedded.
+- **Non-CUDA GPU full decode parity:** `oktin-vulkan` is live-verified for GEMV + RMSNorm + multi-layer resident residual compute (`VulkanResidentModel`); `oktin-rocm` and `oktin-metal` expose matching resident weight APIs (`RocmResidentWeight` / `MetalResidentWeight`) and await physical AMD/Apple Silicon benchmark runs. Full autoregressive transformer decode loops currently execute on CUDA and CPU.
+- **Extreme low-bit quality (`Q2_I64` / `E8P`):** `Q2_I64` remains experimental until full WikiText-2 PPL/KL calibration receipts are embedded. Optional 2-bit `E8P` (`--features quant-e8p`) is unit-tested against naive 2-bit RTN on Gaussian and outlier vectors. On `smollm2-360m-instruct` (15 steps), uniform `Q4_G64` logit-KL eval reports `kl_mean=0.983495` (`top1_agree=66.67%`, `ppl_delta=+44.9271`), confirming small models benefit from sensitivity-aware layer protection.
 
 ### Qwen2.5-3B-Instruct (3.09B, 36 layers — Sharded SafeTensors vs GGUF on 4 GB VRAM)
 
@@ -130,7 +130,10 @@ oktin doctor
 # Pull a SafeTensors model from Hugging Face (single-file or sharded)
 oktin pull Qwen/Qwen2.5-3B-Instruct
 
-# Run a one-shot prompt (auto-selects best device, defaults to Q4_G64)
+# Run a one-shot prompt (auto-pulls owner/repo from Hugging Face if missing locally; defaults to Q4_G64)
+oktin run Qwen/Qwen2.5-3B-Instruct "Explain Rust ownership in two concise sentences."
+
+# Or run a locally cached model directly
 oktin run qwen2.5-3b-instruct "Explain Rust ownership in two concise sentences."
 
 # Launch the interactive terminal UI
@@ -142,7 +145,8 @@ oktin ps
 oktin status              # daemon ping, models, and live Elastic Governor telemetry
 oktin mode dedicated      # live hot-switch: auto | shared | dedicated (zero model reload)
 oktin tune --mode auto    # recommend quant tier, KV mode, and prefill settings for this host
-oktin eval-kl             # synthetic F32 ramp sanity-eval for the Q2_I64–Q8_G64 ladder
+oktin eval-kl --model qwen2.5-3b-instruct           # logit-level KL, top-1 agreement & PPL delta (BF16 vs Q4_G64)
+oktin eval-kl --model qwen2.5-3b-instruct --quick   # fast 64-block weight reconstruction table
 oktin launch claude       # print local config for opencode | claude | pi | hermes | openclaw
 oktin trim                # reclaim KV/scratch memory without unloading weights
 oktin calibrate qwen2.5-3b-instruct --dry-run
@@ -192,17 +196,17 @@ curl -X POST http://127.0.0.1:8080/v1/trim
 ## Roadmap & Platform Support
 
 - **Verified in CI (5-target matrix) & Local Hardware:**
-  - **Linux x86\_64:** `AVX-512 VNNI` / `AVX2+FMA`, full `Q2_I64`–`Q8_G64` ladder + QuaRot, CUDA (`sm_75+`, QK-Norm, `Q8`/`K8V4` KV caches), and live-verified **Vulkan 1.3** FP64-free compute (`oktin-vulkan`).
+  - **Linux x86\_64:** `AVX-512 VNNI` / `AVX2+FMA`, full `Q2_I64`–`Q8_G64` ladder + QuaRot + optional `--features quant-e8p` 2-bit `E8` lattice, CUDA (`sm_75+`, QK-Norm, `Q8`/`K8V4` KV caches, per-layer cooperative prefill cancel, optional `--features nvrtc`), and live-verified **Vulkan 1.3** FP64-free compute with `VulkanResidentModel` multi-layer residual parity (`oktin-vulkan`).
+  - **Runtime & Storage Wiring:** `kv_turbo` (opt-in `--kv-quant turbo`), `kv_sink` (`StreamingLLM`), `moe_cache` (`MoeExpertCache` bypassed cleanly on dense models), `flash_stream` (contiguous SSD/flash planner with `EPERM`/`EINVAL` fallback), `bitnet_158` (strict metadata gate), `.oktin` v2 header metadata (backward-compatible with v1), and `fuzz_oktin_cache` fuzz target.
   - **Linux ARM64 / SBC:** `NEON` + `dotprod` (`vdotq_s32`) Q4 kernel + runtime `fp16`/`i8mm`/`sve2` detection (Raspberry Pi 4/5, RK3588, Jetson Orin).
   - **macOS Apple Silicon:** native `aarch64` `NEON`/`dotprod` + `QoS` governor + unified-memory accounting + `oktin-metal` Objective-C Metal backend (`--features metal`, CI-checked on `macos-latest`).
   - **Windows x86\_64 & Windows 11 ARM64:** MSVC build, loopback IPC, `EcoQoS` governor, auto-detected CUDA/Vulkan in `install.ps1`.
 - **Implemented & Ready for Cloud / Target Hardware Validation:**
-  - **AMD ROCm / HIP (`oktin-rocm`, `--features rocm`):** wavefront-32/64 HIP kernels + auto-detected `hipcc`/`rocminfo` build (awaiting MI300X / RDNA cloud benchmark).
-  - **Apple Silicon Metal (`oktin-metal`, `--features metal`):** zero-copy `MTLResourceStorageModeShared` bridge (awaiting M1–M5 hardware benchmark).
+  - **AMD ROCm / HIP (`oktin-rocm`, `--features rocm`):** wavefront-32/64 HIP kernels, `RocmResidentWeight`, and auto-detected `hipcc`/`rocminfo` build (awaiting MI300X / RDNA cloud benchmark).
+  - **Apple Silicon Metal (`oktin-metal`, `--features metal`):** zero-copy `MTLResourceStorageModeShared` bridge and `MetalResidentWeight` (awaiting M1–M5 hardware benchmark).
 - **Next Milestone / Seeking Contributors:**
-  - Full resident multi-layer GPU decode loops on Vulkan / ROCm / Metal (extending current GEMV + RMSNorm + kernel primitives to full autoregressive decode parity with CUDA).
-  - NVRTC runtime JIT (zero-`nvcc` distribution) and continuous multi-sequence GPU batching.
-  - Native MoE expert caching and Flash/SSD streaming wired into the daemon for >32B models on constrained RAM.
+  - Full autoregressive attention/MLP decode loops on Vulkan / ROCm / Metal to match CUDA end-to-end.
+  - Continuous multi-sequence GPU batching and external Hugging Face `huggingface.js` (`local-apps.ts`) PR after `v0.1.2` release.
 
 ---
 

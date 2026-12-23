@@ -146,6 +146,49 @@ pub fn rmsnorm_f32(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>, MetalErro
     Ok(out)
 }
 
+/// Resident Q4_G64 weight wrapper for Apple Silicon Unified Memory decode.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub struct MetalResidentWeight {
+    packed: Vec<u8>,
+    scales: Vec<f32>,
+    pub out_dim: usize,
+    pub in_dim: usize,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl MetalResidentWeight {
+    pub fn upload(packed: Vec<u8>, scales: Vec<f32>, out_dim: usize, in_dim: usize) -> Self {
+        Self {
+            packed,
+            scales,
+            out_dim,
+            in_dim,
+        }
+    }
+
+    pub fn gemv(&self, x: &[f32]) -> Result<Vec<f32>, MetalError> {
+        q4_g64_gemv(&self.packed, &self.scales, x, self.out_dim, self.in_dim)
+    }
+}
+
+/// Returns honest compile/runtime status for `--device metal` diagnostics.
+pub fn backend_status_report() -> String {
+    if !cfg!(target_os = "macos") {
+        return "Metal: unavailable on this OS (macOS Apple Silicon only)".to_string();
+    }
+    if !is_compiled() {
+        return "Metal: not compiled (rebuild with --features metal on macOS)".to_string();
+    }
+    if available() {
+        format!(
+            "Metal: compiled and available ({} MiB recommended working set)",
+            recommended_working_set_bytes() / (1024 * 1024)
+        )
+    } else {
+        "Metal: compiled, no Metal GPU device detected".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

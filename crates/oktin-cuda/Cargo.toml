@@ -8,6 +8,7 @@ description = "Clean-room CUDA backend for Oktin targeting NVIDIA GPUs (sm_75+) 
 [features]
 default = []
 cuda = ["dep:oktin-core", "dep:rayon"]
+nvrtc = ["cuda"]
 
 [dependencies]
 oktin-core = { path = "../oktin-core", optional = true }

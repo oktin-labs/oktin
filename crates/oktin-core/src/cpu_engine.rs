@@ -1342,6 +1342,10 @@ pub struct CpuResidentEngine {
     prefill_chunk: usize,
     yield_ms: u64,
     rng_state: u64,
+    pub moe_cache: crate::moe_cache::MoeExpertCache,
+    pub use_turbo_kv: bool,
+    pub is_native_ternary: bool,
+    pub cold_stream_plan: Option<crate::flash_stream::NeuronBundlePlan>,
 }
 
 impl CpuResidentEngine {
@@ -1368,6 +1372,42 @@ impl CpuResidentEngine {
         let cfg = CpuModelConfig::from_loader(loader, max_seq)?;
         let entries = loader.tensor_entries();
         let n_layers = loader.metadata().layer_count as usize;
+        let is_moe = entries.iter().any(|e| {
+            e.name.contains("experts.")
+                || e.name.contains("block_sparse_moe")
+                || e.name.contains(".mlp.gate.")
+        });
+        let is_native_ternary = loader
+            .metadata()
+            .quantization_method
+            .as_deref()
+            .is_some_and(crate::bitnet_158::is_native_ternary_arch);
+        let total_model_bytes: usize = entries
+            .iter()
+            .map(|e| loader.weights_slice(&e.name).map(|b| b.len()).unwrap_or(0))
+            .sum();
+        let profile = oktin_hw::profile::OktinDeviceProfile::detect(
+            oktin_hw::governor::GovernorMode::Auto,
+            None,
+        );
+        let hot_ram_budget =
+            (profile.mem_budget.hot_ram_budget_mb as usize).saturating_mul(1024 * 1024);
+        let cold_stream_plan = if hot_ram_budget > 0 && total_model_bytes > hot_ram_budget {
+            let (plan, warn) = crate::flash_stream::plan_neuron_bundle_read(
+                profile.storage_class,
+                profile.page_size,
+                profile.fs_sector_size,
+                0,
+                total_model_bytes.min(512 * 1024),
+                None,
+            );
+            if let Some(msg) = warn {
+                eprintln!("[oktin flash_stream] {msg}");
+            }
+            Some(plan)
+        } else {
+            None
+        };
         let find = |cands: &[&str]| -> Result<String, String> {
             cands
                 .iter()
@@ -1427,7 +1467,55 @@ impl CpuResidentEngine {
             prefill_chunk: PREFILL_CHUNK,
             yield_ms: 0,
             rng_state: 42,
+            moe_cache: crate::moe_cache::MoeExpertCache::new(is_moe, 8),
+            use_turbo_kv: false,
+            is_native_ternary,
+            cold_stream_plan,
         })
+    }
+
+    /// Enables or disables opt-in `Fast-TurboQuant` FWHT KV rotation over `k8v4`.
+    pub fn set_turbo_kv(&mut self, enabled: bool) {
+        self.use_turbo_kv = enabled;
+    }
+
+    /// Compresses a single KV head vector using deterministic per-layer FWHT + Rademacher rotation.
+    pub fn turbo_kv_quantize_head(layer_idx: usize, head: &[f32]) -> (Vec<i8>, f32, u64) {
+        let seed = 0x517c_c1b7_2722_0a95u64 ^ (layer_idx as u64);
+        let rotated = crate::kv_turbo::turbo_rotate(head, seed);
+        let (q, scale) = crate::kv_turbo::quantize_rotated_i8(&rotated);
+        (q, scale, seed)
+    }
+
+    /// Plans a contiguous flash/SSD layer read with explicit `EPERM`/`EINVAL` fallback support.
+    pub fn plan_cold_layer_stream(
+        storage: oktin_hw::profile::StorageClass,
+        page_size: usize,
+        sector_size: usize,
+        offset: usize,
+        payload_bytes: usize,
+        simulated_direct_err: Option<&str>,
+    ) -> (crate::flash_stream::NeuronBundlePlan, Option<String>) {
+        crate::flash_stream::plan_neuron_bundle_read(
+            storage,
+            page_size,
+            sector_size,
+            offset,
+            payload_bytes,
+            simulated_direct_err,
+        )
+    }
+
+    /// Executes a native BitNet b1.58 ternary matvec strictly gated by checkpoint metadata.
+    pub fn run_ternary_matvec_checked(
+        arch_name: &str,
+        packed: &[u8],
+        x: &[f32],
+        out_dim: usize,
+        in_dim: usize,
+        scale: f32,
+    ) -> Result<Vec<f32>, crate::bitnet_158::BitNetError> {
+        crate::bitnet_158::matvec_ternary_checked(arch_name, packed, x, out_dim, in_dim, scale)
     }
 
     pub fn set_governor_hints(&mut self, prefill_chunk: usize, yield_ms: u64) {
@@ -1452,6 +1540,34 @@ impl CpuResidentEngine {
         self.sampling = cfg;
         self.repetition_penalty = cfg.repeat_penalty;
         self.rng_state = cfg.seed;
+    }
+
+    /// Feeds `tokens` at `start_pos..` and returns raw logits for the final token.
+    pub fn forward_logits(&mut self, tokens: &[u32], start_pos: usize) -> Vec<f32> {
+        let h = self.cfg.hidden;
+        let mut hidden = Vec::with_capacity(tokens.len() * h);
+        for &tok in tokens {
+            hidden.extend(self.embed.row_f32(tok as usize % self.cfg.vocab));
+        }
+        forward_layers(
+            &mut self.layers,
+            &mut hidden,
+            start_pos,
+            &self.cfg,
+            &self.rope,
+        );
+        let last = &hidden[(tokens.len() - 1) * h..];
+        let normed = [PreparedInput::new(rmsnorm(
+            last,
+            &self.final_norm,
+            self.cfg.rms_eps,
+        ))];
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        self.lm_head
+            .as_ref()
+            .unwrap_or(&self.embed)
+            .matmul(&normed, &mut logits);
+        logits
     }
 
     /// Feeds `tokens` at positions `start_pos..` and optionally computes next token logits.
@@ -1697,5 +1813,64 @@ mod tests {
             2
         );
         assert_eq!(sample_logits(&with_nan, &no_topk, &mut rng2), 2);
+    }
+
+    #[test]
+    fn test_t07_engine_wiring_helpers() {
+        // U1: Fast-TurboQuant KV head compression roundtrip & memory savings
+        let head: Vec<f32> = (0..128)
+            .map(|i| ((i as f32) * 0.19).sin() * if i == 5 { 6.0 } else { 0.7 })
+            .collect();
+        let (q, sc, seed) = CpuResidentEngine::turbo_kv_quantize_head(3, &head);
+        assert_eq!(q.len(), 128);
+        assert!(q.len() < std::mem::size_of_val(head.as_slice()));
+        let dq = crate::kv_turbo::dequantize_rotated_i8(&q, sc);
+        let rec = crate::kv_turbo::turbo_unrotate(&dq, head.len(), seed);
+        let rmse = (head
+            .iter()
+            .zip(rec.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / head.len() as f32)
+            .sqrt();
+        assert!(rmse < 0.05, "turbo KV RMSE too high: {rmse}");
+
+        // U2: Flash streamer EPERM/EINVAL fallback plan
+        let (plan, warn) = CpuResidentEngine::plan_cold_layer_stream(
+            oktin_hw::profile::StorageClass::Nvme,
+            4096,
+            512,
+            8192,
+            128 * 1024,
+            Some("EPERM"),
+        );
+        assert!(warn.is_some());
+        assert_eq!(
+            plan.strategy,
+            oktin_hw::profile::IoStrategy::PosixPreadMadvise
+        );
+        assert_eq!(plan.bundle_offset % 4096, 0);
+
+        // BitNet b1.58: refuse dense model cleanly, accept native ternary
+        let packed = crate::bitnet_158::pack_ternary_2bit(&[1, -1, 0, 1]);
+        assert!(CpuResidentEngine::run_ternary_matvec_checked(
+            "Qwen2ForCausalLM",
+            &packed,
+            &[1.0, 2.0, 3.0, 4.0],
+            1,
+            4,
+            1.0,
+        )
+        .is_err());
+        let y = CpuResidentEngine::run_ternary_matvec_checked(
+            "BitNetForCausalLM",
+            &packed,
+            &[1.0, 2.0, 3.0, 4.0],
+            1,
+            4,
+            1.0,
+        )
+        .expect("native ternary");
+        assert!((y[0] - 3.0).abs() < 1e-6);
     }
 }

@@ -2479,6 +2479,10 @@ impl ResidentCudaEngine {
                 }
 
                 for (i, layer) in self.layers.iter().enumerate() {
+                    if i > 0 && is_cancelled() {
+                        let _ = oktin_cuda_synchronize();
+                        return Ok(None);
+                    }
                     let prev_proj = if i == 0 {
                         std::ptr::null()
                     } else {

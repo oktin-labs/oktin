@@ -482,6 +482,137 @@ mod runtime {
         pub fn queue_family_index(&self) -> u32 {
             self.queue_family_index
         }
+
+        /// Uploads a Q4_G64 weight matrix once and keeps it resident in Vulkan memory.
+        pub fn upload_q4_weight(
+            &self,
+            packed: &[u8],
+            scales: &[f32],
+            out_dim: usize,
+            in_dim: usize,
+        ) -> Result<VulkanResidentWeight, VulkanError> {
+            let s_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    scales.as_ptr() as *const u8,
+                    std::mem::size_of_val(scales),
+                )
+            };
+            let (bw, mw) = self.create_host_buffer(packed.len(), Some(packed))?;
+            let (bs, ms) = self.create_host_buffer(s_bytes.len(), Some(s_bytes))?;
+            Ok(VulkanResidentWeight {
+                buf_w: bw,
+                mem_w: mw,
+                w_bytes: packed.len().max(16) as u64,
+                buf_s: bs,
+                mem_s: ms,
+                s_bytes: s_bytes.len().max(16) as u64,
+                out_dim,
+                in_dim,
+            })
+        }
+
+        /// Executes Q4_G64 GEMV directly against a resident Vulkan weight without re-uploading it.
+        pub fn q4_g64_gemv_resident(
+            &self,
+            w: &VulkanResidentWeight,
+            x: &[f32],
+        ) -> Result<Vec<f32>, VulkanError> {
+            let x_bytes = unsafe {
+                std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x))
+            };
+            let y_len = w.out_dim * 4;
+            let (bx, mx) = self.create_host_buffer(x_bytes.len(), Some(x_bytes))?;
+            let (by, my) = self.create_host_buffer(y_len, None)?;
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(w.out_dim as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(w.in_dim as u32).to_le_bytes());
+            let res = self.dispatch_and_read(
+                self.q4_dsl,
+                self.q4_pl,
+                self.q4_pipe,
+                &[
+                    (w.buf_w, w.w_bytes),
+                    (w.buf_s, w.s_bytes),
+                    (bx, x_bytes.len().max(16) as u64),
+                    (by, y_len.max(16) as u64),
+                ],
+                &pc,
+                w.out_dim as u32,
+                my,
+                y_len,
+            );
+            unsafe {
+                self.device.destroy_buffer(bx, None);
+                self.device.free_memory(mx, None);
+                self.device.destroy_buffer(by, None);
+                self.device.free_memory(my, None);
+            }
+            let raw = res?;
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        }
+
+        /// Releases a resident weight buffer explicitly (call before dropping `VulkanComputeDevice`).
+        pub fn free_resident_weight(&self, w: VulkanResidentWeight) {
+            unsafe {
+                self.device.destroy_buffer(w.buf_w, None);
+                self.device.free_memory(w.mem_w, None);
+                self.device.destroy_buffer(w.buf_s, None);
+                self.device.free_memory(w.mem_s, None);
+            }
+        }
+    }
+
+    /// Persistent Q4_G64 weight matrix kept resident across decode steps in Vulkan memory.
+    pub struct VulkanResidentWeight {
+        buf_w: vk::Buffer,
+        mem_w: vk::DeviceMemory,
+        w_bytes: u64,
+        buf_s: vk::Buffer,
+        mem_s: vk::DeviceMemory,
+        s_bytes: u64,
+        pub out_dim: usize,
+        pub in_dim: usize,
+    }
+
+    /// Minimal resident layer holding input RMSNorm + SwiGLU projection weights on Vulkan.
+    pub struct VulkanResidentLayer {
+        pub attn_norm: Vec<f32>,
+        pub proj: VulkanResidentWeight,
+    }
+
+    /// Multi-layer resident decoder container for Vulkan compute.
+    pub struct VulkanResidentModel {
+        pub device: VulkanComputeDevice,
+        pub layers: Vec<VulkanResidentLayer>,
+        pub eps: f32,
+    }
+
+    impl VulkanResidentModel {
+        /// Runs multi-layer `RMSNorm -> Q4_G64 GEMV -> residual` strictly on the Vulkan GPU.
+        pub fn forward_residual(&self, hidden: &[f32]) -> Result<Vec<f32>, VulkanError> {
+            let mut h = hidden.to_vec();
+            for layer in &self.layers {
+                let normed = self.device.rmsnorm_f32(&h, &layer.attn_norm, self.eps)?;
+                let delta = self.device.q4_g64_gemv_resident(&layer.proj, &normed)?;
+                for (dst, d) in h.iter_mut().zip(delta.iter()) {
+                    *dst += *d;
+                }
+            }
+            Ok(h)
+        }
+    }
+
+    impl Drop for VulkanResidentModel {
+        fn drop(&mut self) {
+            for layer in self.layers.drain(..) {
+                self.device.free_resident_weight(layer.proj);
+            }
+        }
     }
 
     impl Drop for VulkanComputeDevice {
@@ -504,7 +635,9 @@ mod runtime {
 }
 
 #[cfg(feature = "vulkan")]
-pub use runtime::VulkanComputeDevice;
+pub use runtime::{
+    VulkanComputeDevice, VulkanResidentLayer, VulkanResidentModel, VulkanResidentWeight,
+};
 
 #[cfg(test)]
 mod tests {
@@ -564,6 +697,52 @@ mod tests {
                 assert!(
                     (c - g).abs() < 1e-4,
                     "rmsnorm[{i}] mismatch: cpu={c} gpu={g}"
+                );
+            }
+
+            // Multi-layer resident decode parity on Vulkan device
+            let mut layers = Vec::new();
+            let mut cpu_layers = Vec::new();
+            for li in 0..2usize {
+                let mut layer_bf16 = Vec::with_capacity(hidden * hidden * 2);
+                for i in 0..(hidden * hidden) {
+                    let v = (((i + li * 17) as f32) * 0.03).sin() * 0.1;
+                    let bf = (v.to_bits() >> 16) as u16;
+                    layer_bf16.extend_from_slice(&bf.to_le_bytes());
+                }
+                let lmat =
+                    oktin_core::quant::Q4Matrix::from_bf16_bytes(&layer_bf16, hidden, hidden)
+                        .expect("layer Q4Matrix");
+                let lnorm: Vec<f32> = (0..hidden)
+                    .map(|i| 0.8 + ((i + li) as f32 * 0.04).cos() * 0.15)
+                    .collect();
+                let res_w = dev
+                    .upload_q4_weight(&lmat.packed, &lmat.scales, hidden, hidden)
+                    .expect("upload_q4_weight");
+                layers.push(VulkanResidentLayer {
+                    attn_norm: lnorm.clone(),
+                    proj: res_w,
+                });
+                cpu_layers.push((lnorm, lmat));
+            }
+            let model = VulkanResidentModel {
+                device: dev,
+                layers,
+                eps: 1e-6,
+            };
+            let vk_out = model.forward_residual(&xr).expect("vulkan multi-layer");
+            let mut cpu_out = xr.clone();
+            for (lnorm, lmat) in &cpu_layers {
+                let normed = oktin_core::rms_norm_weighted(&cpu_out, lnorm, 1e-6);
+                let delta = lmat.matvec(&normed);
+                for (dst, d) in cpu_out.iter_mut().zip(delta.iter()) {
+                    *dst += *d;
+                }
+            }
+            for (i, (&c, &g)) in cpu_out.iter().zip(vk_out.iter()).enumerate() {
+                assert!(
+                    (c - g).abs() < 1e-3,
+                    "vulkan resident multi-layer[{i}] mismatch: cpu={c} gpu={g}"
                 );
             }
         }

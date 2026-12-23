@@ -28,6 +28,13 @@ DEFAULT_PROMPT = (
 DEFAULT_MAX_TOKENS = 256
 DEFAULT_CTX = 2048
 
+PROFILES = {
+    "default": {"ctx": 2048, "max_tokens": 256, "runs": 3, "slo_ttft_ms": 100.0, "slo_itl_p99_ms": 20.0},
+    "t4": {"ctx": 4096, "max_tokens": 256, "runs": 5, "slo_ttft_ms": 120.0, "slo_itl_p99_ms": 25.0},
+    "mi300x": {"ctx": 8192, "max_tokens": 512, "runs": 5, "slo_ttft_ms": 80.0, "slo_itl_p99_ms": 15.0},
+    "sbc": {"ctx": 1024, "max_tokens": 128, "runs": 3, "slo_ttft_ms": 500.0, "slo_itl_p99_ms": 150.0},
+}
+
 
 def get_git_sha():
     try:
@@ -181,8 +188,22 @@ def main():
     p.add_argument("--rss", default="")
     p.add_argument("--slo-ttft-ms", type=float, default=100.0)
     p.add_argument("--slo-itl-p99-ms", type=float, default=20.0)
+    p.add_argument("--profile", choices=sorted(PROFILES.keys()), default="default", help="Hardware benchmark profile preset")
+    p.add_argument("--json-out", default="", help="Optional path to write structured JSON summary receipt")
     p.add_argument("--out", default="/tmp/oktin_h2h_raw.csv")
     args = p.parse_args()
+
+    prof = PROFILES[args.profile]
+    if args.ctx == DEFAULT_CTX and args.profile != "default":
+        args.ctx = prof["ctx"]
+    if args.max_tokens == DEFAULT_MAX_TOKENS and args.profile != "default":
+        args.max_tokens = prof["max_tokens"]
+    if args.runs == 3 and args.profile != "default":
+        args.runs = prof["runs"]
+    if args.slo_ttft_ms == 100.0 and args.profile != "default":
+        args.slo_ttft_ms = prof["slo_ttft_ms"]
+    if args.slo_itl_p99_ms == 20.0 and args.profile != "default":
+        args.slo_itl_p99_ms = prof["slo_itl_p99_ms"]
 
     git_sha = get_git_sha()
     warm_t0, warm_times, warm_preview = measure(args)
@@ -263,11 +284,36 @@ def main():
         pwr_med = f"{statistics.median(pwr_list):.1f}W" if pwr_list else "n/a"
         pct_ok = (slo_pass / slo_total) * 100.0 if slo_total else 0.0
         print(
-            f"[{args.label}] SUMMARY (sha={git_sha}): median {med_tps:.2f} tok/s "
+            f"[{args.label}] SUMMARY (sha={git_sha}, profile={args.profile}): median {med_tps:.2f} tok/s "
             f"(range {min(tps_list):.2f}-{max(tps_list):.2f}), cold {cold_ttft:.1f} ms, "
             f"warm TTFT {med_ttft:.1f} ms, jitter {med_jit:.2f}x, avg_pwr {pwr_med}, "
             f"SLO {slo_pass}/{slo_total} ({pct_ok:.1f}%)"
         )
+        if args.json_out:
+            summary = {
+                "git_sha": git_sha,
+                "profile": args.profile,
+                "label": args.label,
+                "engine": args.engine,
+                "device": args.device,
+                "quant": args.quant,
+                "ctx": args.ctx,
+                "max_tokens": args.max_tokens,
+                "runs": len(tps_list),
+                "median_decode_tps": round(med_tps, 2),
+                "min_decode_tps": round(min(tps_list), 2),
+                "max_decode_tps": round(max(tps_list), 2),
+                "cold_ttft_ms": round(cold_ttft, 2),
+                "warm_ttft_ms": round(med_ttft, 2),
+                "median_jitter_p99_p50": round(med_jit, 2),
+                "slo_pass": slo_pass,
+                "slo_total": slo_total,
+            }
+            jdir = os.path.dirname(args.json_out)
+            if jdir:
+                os.makedirs(jdir, exist_ok=True)
+            with open(args.json_out, "w", encoding="utf-8") as jf:
+                json.dump(summary, jf, indent=2)
 
 
 if __name__ == "__main__":

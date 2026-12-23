@@ -235,6 +235,76 @@ pub fn rmsnorm_f32(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>, RocmError
     Ok(out)
 }
 
+/// Persistent Q4_G64 weight matrix kept resident across decode steps in HIP VRAM.
+#[cfg(feature = "rocm")]
+pub struct RocmResidentWeight {
+    pub d_packed: HipBuf,
+    pub d_scales: HipBuf,
+    pub out_dim: usize,
+    pub in_dim: usize,
+}
+
+#[cfg(feature = "rocm")]
+impl RocmResidentWeight {
+    pub fn upload(
+        packed: &[u8],
+        scales: &[f32],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, RocmError> {
+        let d_packed = HipBuf::upload_bytes(packed)?;
+        let d_scales = HipBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(scales.as_ptr() as *const u8, std::mem::size_of_val(scales))
+        })?;
+        Ok(Self {
+            d_packed,
+            d_scales,
+            out_dim,
+            in_dim,
+        })
+    }
+
+    pub fn gemv(&self, x: &[f32]) -> Result<Vec<f32>, RocmError> {
+        let d_x = HipBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x))
+        })?;
+        let d_y = HipBuf::alloc(self.out_dim * 4)?;
+        let rc = unsafe {
+            ffi::oktin_hip_q4_g64_gemv(
+                self.d_packed.as_ptr() as *const u8,
+                self.d_scales.as_ptr() as *const f32,
+                d_x.as_ptr() as *const f32,
+                d_y.as_ptr() as *mut f32,
+                self.out_dim as i32,
+                self.in_dim as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let sync = unsafe { ffi::oktin_hip_synchronize() };
+        if sync != 0 {
+            return Err(RocmError::KernelError(sync));
+        }
+        let mut out = vec![0.0f32; self.out_dim];
+        d_y.download_f32(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// Returns honest compile/runtime status for `--device rocm` diagnostics.
+pub fn backend_status_report() -> String {
+    if !is_compiled() {
+        return "ROCm/HIP: not compiled (rebuild with --features rocm on an AMD host)".to_string();
+    }
+    let count = device_count();
+    if count == 0 {
+        "ROCm/HIP: compiled, no AMD GPU detected".to_string()
+    } else {
+        format!("ROCm/HIP: compiled, {count} AMD GPU device(s) detected")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

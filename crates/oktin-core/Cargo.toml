@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Native minimal tensor operations, SIMD vector primitives, and forward pass engine for Oktin"
 
+[features]
+default = []
+quant-e8p = []
+
 [dependencies]
 oktin-hw = { path = "../oktin-hw" }
 oktin-kv = { path = "../oktin-kv" }

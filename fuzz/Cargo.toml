@@ -25,3 +25,10 @@ path = "fuzz_targets/fuzz_tokenizer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_oktin_cache"
+path = "fuzz_targets/fuzz_oktin_cache.rs"
+test = false
+doc = false
+bench = false

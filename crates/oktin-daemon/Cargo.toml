@@ -15,6 +15,7 @@ cuda = ["oktin-cuda/cuda"]
 rocm = ["oktin-rocm/rocm"]
 metal = ["oktin-metal/metal"]
 vulkan = ["oktin-vulkan/vulkan"]
+quant-e8p = ["oktin-core/quant-e8p"]
 
 [dependencies]
 oktin-core = { path = "../oktin-core" }

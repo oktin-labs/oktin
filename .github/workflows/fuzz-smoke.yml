@@ -22,3 +22,6 @@ jobs:
       - name: Run fuzz_tokenizer (60s smoke)
         working-directory: fuzz
         run: cargo +nightly fuzz run fuzz_tokenizer -- -max_total_time=60
+      - name: Run fuzz_oktin_cache (60s smoke)
+        working-directory: fuzz
+        run: cargo +nightly fuzz run fuzz_oktin_cache -- -max_total_time=60

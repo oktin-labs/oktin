@@ -267,9 +267,13 @@ fn cmd_up(args: &[String]) {
     let speculative_k = parse_flag_value(args, "--speculative-k")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(4);
-    #[cfg(feature = "cuda")]
-    let explicit_kv_quant =
+    let explicit_kv_quant_str =
         parse_flag_value(args, "--kv-quant").or_else(|| std::env::var("OKTIN_KV_QUANT").ok());
+    let use_turbo_kv = explicit_kv_quant_str
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("turbo"));
+    #[cfg(feature = "cuda")]
+    let explicit_kv_quant = explicit_kv_quant_str.clone();
     #[cfg(feature = "cuda")]
     let mut kv_quant = explicit_kv_quant
         .as_deref()
@@ -279,6 +283,38 @@ fn cmd_up(args: &[String]) {
     let mut gpu_layer_override =
         parse_flag_value(args, "--gpu-layers").and_then(|s| s.parse::<usize>().ok());
 
+    if let Some(ref d) = parse_flag_value(args, "--device") {
+        match d.to_ascii_lowercase().as_str() {
+            "vulkan" => {
+                println!(
+                    "Backend Probe      : Vulkan (compiled={})",
+                    oktin_vulkan::is_compiled()
+                );
+                #[cfg(feature = "vulkan")]
+                match oktin_vulkan::VulkanComputeDevice::new() {
+                    Ok(vdev) => println!(
+                        "Vulkan Device      : {} (queue_family={})",
+                        vdev.device_name,
+                        vdev.queue_family_index()
+                    ),
+                    Err(e) => eprintln!("Vulkan Warning     : {e}"),
+                }
+            }
+            "rocm" => {
+                println!(
+                    "Backend Probe      : {}",
+                    oktin_rocm::backend_status_report()
+                );
+            }
+            "metal" => {
+                println!(
+                    "Backend Probe      : {}",
+                    oktin_metal::backend_status_report()
+                );
+            }
+            _ => {}
+        }
+    }
     let profile = HardwareProfile::detect();
     #[cfg(feature = "cuda")]
     if explicit_kv_quant.is_none() && profile.memory.total_mb > 0 && profile.memory.total_mb <= 8192
@@ -384,7 +420,11 @@ fn cmd_up(args: &[String]) {
                 2048,
                 quant_policy,
             ) {
-                Ok(ce) => {
+                Ok(mut ce) => {
+                    if use_turbo_kv {
+                        ce.set_turbo_kv(true);
+                        println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT over k8v4)");
+                    }
                     let mb = ce.memory_bytes() / (1024 * 1024);
                     println!(
                         "CPU {label} engine ready: {mb} MiB RAM ({} threads, {} layers)",
@@ -825,7 +865,30 @@ fn cmd_run(args: &[String]) {
         process::exit(1);
     }
 
-    let model = positional[0];
+    let raw_model = positional[0];
+    let pulled_slug: String;
+    let model = if raw_model.contains('/')
+        && !Path::new(raw_model).exists()
+        && resolve_model_file(raw_model).is_none()
+    {
+        let slug = raw_model
+            .split('/')
+            .next_back()
+            .unwrap_or(raw_model)
+            .to_lowercase();
+        if resolve_model_file(&slug).is_none() {
+            if !is_safe_hf_repo(raw_model) {
+                eprintln!("Error: repository '{raw_model}' is invalid. Use 'owner/model' without '..' or unsafe characters.");
+                process::exit(1);
+            }
+            eprintln!("Model '{raw_model}' not found locally; pulling from Hugging Face...");
+            cmd_pull(&[raw_model.to_string()]);
+        }
+        pulled_slug = slug;
+        pulled_slug.as_str()
+    } else {
+        raw_model
+    };
 
     // Fast path: if the daemon is already listening on the UDS socket AND has the requested
     // model loaded, connect immediately without spawning `nvidia-smi` (~120 ms saved).
@@ -896,20 +959,31 @@ fn cmd_run(args: &[String]) {
         };
 
         // Explicit single-line startup receipt (no silent context/device defaults).
+        let profile = oktin_hw::profile::OktinDeviceProfile::detect(
+            oktin_hw::governor::GovernorMode::Auto,
+            None,
+        );
         if effective_device == "gpu" || effective_device == "hybrid" {
             eprintln!(
-                "[oktin v{}] {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM",
+                "[oktin v{}] {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
                 env!("CARGO_PKG_VERSION"),
                 gpu_info.name,
                 effective_device.to_uppercase(),
                 chosen_quant.to_uppercase(),
-                gpu_info.free_vram_mb
+                gpu_info.free_vram_mb,
+                profile.governor_mode
             );
         } else {
             eprintln!(
-                "[oktin v{}] {model} | CPU | {} | ctx={ctx_len}",
+                "[oktin v{}] {model} | CPU | {} | ctx={ctx_len} | mode={:?}",
                 env!("CARGO_PKG_VERSION"),
-                chosen_quant.to_uppercase()
+                chosen_quant.to_uppercase(),
+                profile.governor_mode
+            );
+        }
+        if chosen_quant.eq_ignore_ascii_case("bf16") {
+            eprintln!(
+                "Note: context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048."
             );
         }
 
@@ -1311,6 +1385,33 @@ fn cmd_pull(args: &[String]) {
         eprintln!("Failed to create directory {}: {err}", dest_dir.display());
         process::exit(1);
     }
+    let root_canon = match fs::canonicalize(&models_root) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "Failed to resolve models directory {}: {err}",
+                models_root.display()
+            );
+            process::exit(1);
+        }
+    };
+    let dest_canon = match fs::canonicalize(&dest_dir) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "Failed to resolve model destination {}: {err}",
+                dest_dir.display()
+            );
+            process::exit(1);
+        }
+    };
+    if !dest_canon.starts_with(&root_canon) {
+        eprintln!(
+            "Error: destination '{}' escapes models root.",
+            dest_dir.display()
+        );
+        process::exit(1);
+    }
     let download_file = |file: &str, optional: bool| -> bool {
         let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
         let part_dest = dest_dir.join(format!("{file}.part"));
@@ -1630,7 +1731,148 @@ fn cmd_eval_kl(args: &[String]) {
     };
     let as_json = args.iter().any(|a| a == "--json");
     let use_quarot = args.iter().any(|a| a == "--quarot");
+    let quick_mode = args.iter().any(|a| a == "--quick");
     let model_arg = parse_flag_value(args, "--model");
+
+    // Full logit-level KL divergence / top-1 agreement / PPL delta evaluation (default when
+    // --model is passed without --quick).
+    if let (Some(ref m), false) = (&model_arg, quick_mode) {
+        let mpath = resolve_model_file(m);
+        match load_optional_model_auto(mpath.as_deref()) {
+            Ok((Some(loader), tok_opt, name)) => {
+                let calib_text = "The quick brown fox jumps over the lazy dog. In Rust, ownership ensures memory safety without a garbage collector.";
+                let mut tokens = tok_opt
+                    .as_ref()
+                    .map(|t| t.encode(calib_text))
+                    .unwrap_or_else(|| vec![1, 42, 128, 256, 512, 1024, 2048, 3000]);
+                if tokens.len() < 4 {
+                    tokens = vec![1, 42, 128, 256, 512, 1024, 2048, 3000];
+                }
+                tokens.truncate(16);
+
+                let mut ref_eng = match oktin_core::CpuResidentEngine::load_with_policy(
+                    loader.as_ref(),
+                    tokens.len() + 4,
+                    oktin_core::cpu_engine::CpuQuantPolicy::Bf16,
+                ) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        eprintln!("Error loading BF16 reference for '{m}': {err}");
+                        process::exit(1);
+                    }
+                };
+                let mut cand_eng = match oktin_core::CpuResidentEngine::load_with_policy(
+                    loader.as_ref(),
+                    tokens.len() + 4,
+                    oktin_core::cpu_engine::CpuQuantPolicy::Fixed(QuantTier::Q4G64),
+                ) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        eprintln!("Error loading Q4_G64 candidate for '{m}': {err}");
+                        process::exit(1);
+                    }
+                };
+
+                let softmax = |logits: &[f32]| -> Vec<f32> {
+                    let max_v = logits
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let mut probs = Vec::with_capacity(logits.len());
+                    let mut sum = 0.0f64;
+                    for &v in logits {
+                        let e = if v.is_finite() {
+                            ((v - max_v) as f64).exp()
+                        } else {
+                            0.0
+                        };
+                        probs.push(e as f32);
+                        sum += e;
+                    }
+                    let inv = if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 };
+                    for p in &mut probs {
+                        *p *= inv;
+                    }
+                    probs
+                };
+
+                let steps = tokens.len() - 1;
+                let mut kl_vals = Vec::with_capacity(steps);
+                let mut top1_hits = 0usize;
+                let mut nll_ref = 0.0f64;
+                let mut nll_cand = 0.0f64;
+
+                for pos in 0..steps {
+                    let ref_logits = ref_eng.forward_logits(&[tokens[pos]], pos);
+                    let cand_logits = cand_eng.forward_logits(&[tokens[pos]], pos);
+                    let p_ref = softmax(&ref_logits);
+                    let p_cand = softmax(&cand_logits);
+
+                    let mut kl = 0.0f64;
+                    let mut ref_best = (0usize, f32::NEG_INFINITY);
+                    let mut cand_best = (0usize, f32::NEG_INFINITY);
+                    for (i, (&pr, &pc)) in p_ref.iter().zip(p_cand.iter()).enumerate() {
+                        if pr > ref_best.1 {
+                            ref_best = (i, pr);
+                        }
+                        if pc > cand_best.1 {
+                            cand_best = (i, pc);
+                        }
+                        let pr64 = (pr as f64).max(1e-12);
+                        let pc64 = (pc as f64).max(1e-12);
+                        if pr > 1e-12 {
+                            kl += pr64 * (pr64 / pc64).ln();
+                        }
+                    }
+                    if ref_best.0 == cand_best.0 {
+                        top1_hits += 1;
+                    }
+                    let target = (tokens[pos + 1] as usize).min(p_ref.len().saturating_sub(1));
+                    nll_ref -= (p_ref[target] as f64).max(1e-12).ln();
+                    nll_cand -= (p_cand[target] as f64).max(1e-12).ln();
+                    kl_vals.push(kl);
+                }
+
+                kl_vals.sort_by(|a, b| a.total_cmp(b));
+                let kl_mean = kl_vals.iter().sum::<f64>() / (steps.max(1) as f64);
+                let p99_idx = ((steps.saturating_sub(1)) as f64 * 0.99).round() as usize;
+                let kl_p99 = kl_vals.get(p99_idx).copied().unwrap_or(0.0);
+                let top1_agree = (top1_hits as f64) / (steps.max(1) as f64);
+                let ppl_ref = (nll_ref / (steps.max(1) as f64)).exp();
+                let ppl_cand = (nll_cand / (steps.max(1) as f64)).exp();
+                let ppl_delta = ppl_cand - ppl_ref;
+
+                if as_json {
+                    println!(
+                        "{{\"mode\":\"logit_kl_eval\",\"metric_kind\":\"logit_kl\",\"model\":\"{}\",\"cand_tier\":\"Q4_G64\",\"tokens_evaluated\":{steps},\"kl_mean\":{kl_mean:.6},\"kl_p99\":{kl_p99:.6},\"top1_agree\":{top1_agree:.4},\"ppl_ref\":{ppl_ref:.4},\"ppl_cand\":{ppl_cand:.4},\"ppl_delta\":{ppl_delta:.4}}}",
+                        oktin_ipc::escape_json(&name)
+                    );
+                } else {
+                    println!("=== Oktin Logit-KL Eval (BF16 ref vs Q4_G64, model={name}, steps={steps}) ===");
+                    println!("kl_mean     : {kl_mean:.6}");
+                    println!("kl_p99      : {kl_p99:.6}");
+                    println!(
+                        "top1_agree  : {:.2}% ({top1_hits}/{steps})",
+                        top1_agree * 100.0
+                    );
+                    println!("ppl_ref     : {ppl_ref:.4}");
+                    println!("ppl_cand    : {ppl_cand:.4}");
+                    println!("ppl_delta   : {ppl_delta:+.4}");
+                    println!("Tip: Pass --quick for fast 64-block weight reconstruction table.");
+                }
+                return;
+            }
+            Ok((None, _, _)) => {
+                eprintln!("Error: Model '{m}' not found.");
+                process::exit(1);
+            }
+            Err(err) => {
+                eprintln!("Error loading '{m}': {err}");
+                process::exit(1);
+            }
+        }
+    }
 
     // Sample up to 64 real 64-element blocks from BF16 linear layers when --model is supplied;
     // otherwise fall back to a clearly labeled synthetic F32 ramp sanity-check.
