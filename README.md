@@ -4,13 +4,17 @@
 
 # Oktin
 
-**A 100% pure, headless LLM inference engine written in Rust.**
+**A simple, fast LLM engine written in Rust.**
 
-No TUI. No chat history. No agent loops. No Python. No Docker. No `llama.cpp`, `ggml`, or Ollama wrappers.
+No chat UI. No agent bloat. No Python. No Docker. No wrappers.
 
-Oktin loads Hugging Face `SafeTensors` and native `.oktin` caches directly via zero-copy `mmap` and turns `(tokens, sampling_params, cache_key)` into `(tokens, logits, timings, telemetry)` — as a **2.1 MB** headless binary, an embeddable Rust crate (`oktin-engine`), a stable C-ABI (`oktin-ffi`), or a decoupled OpenAI/Anthropic HTTP gateway (`oktin-edge`).
+Oktin does one job well: load a model and generate text. It reads Hugging Face `SafeTensors` models directly (or `.oktin` cache files) and runs on your laptop, desktop, or server as:
+- a **2.1 MB** command-line binary (`oktin`),
+- a **Rust library** (`oktin-engine`),
+- a **C library** (`oktin-ffi`) for Python, Go, Node, Swift, or C#, or
+- a local **OpenAI/Anthropic-compatible API** (`oktin-edge`).
 
-Clients (OpenCode, Claude Code, custom apps, web UIs) own conversations, prompt templates, and tool loops. Oktin owns inference.
+Use whatever client or UI you like (OpenCode, Claude Code, or your own app) on top of Oktin.
 
 <p>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-black?style=flat-square" alt="Rust" height="20" /></a>
@@ -21,15 +25,15 @@ Clients (OpenCode, Claude Code, custom apps, web UIs) own conversations, prompt 
 
 ---
 
-## Key Properties
+## Why Oktin
 
-- **Pure Engine, Zero Bloat:** 30 crate dependencies, **2.1 MB** release binary, no UI or session logic.
-- **Direct Loading & Quantization:** Zero-copy `SafeTensors` / lazy-open `.oktin` v2 (`--verify-cache` opt-in), `Q2_I64`–`Q8_G64` ladder, QuaRot rotation, and optional `quant-e8p` 2-bit lattice.
-- **Universal Runtime & Fallbacks:** `OktinDeviceProfile` v2 (`io_uring_disabled` value check, `cgroup v2/v1` limits, CPU micro-probe cache), 10 deterministic fallback ladders (`TrimLevel L0–L4`, error/`NaN`/thermal step-down), and a 18-op `ComputeBackend` Parity Oracle.
-- **Local-First Security:** `0600` Unix Domain Socket on Unix (zero open TCP ports by default), authenticated loopback on Windows, and stateless `runs.jsonl` receipts (zero prompt/response text).
-- **100% Free & Open Source:** Dual-licensed under **`MIT OR Apache-2.0`** — zero copyleft.
+- **Small & simple:** Only 30 dependencies and a **2.1 MB** binary. No UI or chat state inside the engine.
+- **No conversion step:** Loads Hugging Face `SafeTensors` directly, with an optional `.oktin` cache for faster restarts (`--verify-cache` to check integrity).
+- **Saves memory automatically:** Supports 2-bit to 8-bit weights and compressed KV cache (`k8v4`, `q8`, `turbo`) that adapts to your available RAM/VRAM.
+- **Safe by default:** Listens on a private local Unix socket (`0600`) with no open network ports. Run logs (`runs.jsonl`) never save your prompts or replies.
+- **Free & open source:** Dual-licensed under **`MIT OR Apache-2.0`**. Use it, change it, or build anything on top of it — even commercially.
 
-*Device kernels use vendor-native languages (`.cu`, `.hip`, `.metal`, `.comp`/SPIR-V); runtime, loader, scheduler, tokenizer, IPC, SDK, and HTTP gateway are pure Rust.*
+*The engine runtime is pure Rust. GPU kernels use native GPU languages (`CUDA`, `HIP`, `Metal`, `Vulkan`).*
 
 ---
 

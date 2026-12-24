@@ -38,7 +38,7 @@
     <text x="2" y="84"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
           font-size="17" font-weight="400" fill="#A3ADB8">
-      Pure Headless LLM Inference Engine in Rust — Zero UI, Zero Wrappers, Zero Bloat
+      Run local LLMs fast with Rust — small, simple, and free of bloat
     </text>
   </g>
 
@@ -50,26 +50,26 @@
     <rect x="0" y="0" width="348" height="78" rx="10" fill="#141A1F" stroke="#2A333C" stroke-width="1"/>
     <text x="20" y="30"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
-          font-size="15" font-weight="700" fill="#F3EFE9">Zero-Copy SafeTensors &amp; .oktin v2</text>
+          font-size="15" font-weight="700" fill="#F3EFE9">Load Models Directly</text>
     <text x="20" y="54"
           font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
-          font-size="12" fill="#A3ADB8">Lazy mmap · Q2–Q8 · K8V4 &amp; TurboKV</text>
+          font-size="12" fill="#A3ADB8">SafeTensors &amp; .oktin · no conversion needed</text>
 
     <rect x="372" y="0" width="348" height="78" rx="10" fill="#141A1F" stroke="#2A333C" stroke-width="1"/>
     <text x="392" y="30"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
-          font-size="15" font-weight="700" fill="#F3EFE9">18-Op Contract &amp; Fallback Ladders</text>
+          font-size="15" font-weight="700" fill="#F3EFE9">Runs on Any Hardware</text>
     <text x="392" y="54"
           font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
-          font-size="12" fill="#A3ADB8">ComputeBackend · Hybrid DP · Parity Oracle</text>
+          font-size="12" fill="#A3ADB8">CPU, CUDA, Vulkan, ROCm &amp; Apple Metal</text>
 
     <rect x="744" y="0" width="348" height="78" rx="10" fill="#141A1F" stroke="#2A333C" stroke-width="1"/>
     <text x="764" y="30"
-          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
-          font-size="15" font-weight="700" fill="#F3EFE9">2.1 MB Binary · 30 Crates</text>
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
+          font-size="15" font-weight="700" fill="#F3EFE9">Tiny &amp; Easy to Embed</text>
     <text x="764" y="54"
           font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
-          font-size="12" fill="#A3ADB8">0600 UDS · Rust SDK · C-ABI (oktin.h)</text>
+          font-size="12" fill="#A3ADB8">2.1 MB binary · Rust library · C API</text>
   </g>
 
   <!-- Language & Compute Stack Pills -->
