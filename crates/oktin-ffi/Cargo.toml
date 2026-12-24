@@ -1,0 +1,13 @@
+[package]
+name = "oktin-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stable C-ABI bindings (cdylib + staticlib + oktin.h) for Oktin inference engine"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+oktin-engine = { path = "../oktin-engine" }
+oktin-protocol = { path = "../oktin-protocol" }

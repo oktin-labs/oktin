@@ -1,4 +1,5 @@
 /target/
+/fuzz/target/
 /docs/
 **/*.rs.bk
 *.sock

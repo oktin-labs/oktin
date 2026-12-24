@@ -7,4 +7,8 @@ description = "Optional Apple Silicon Metal GPU backend (unified memory) for Okt
 
 [features]
 default = []
-metal = []
+metal = ["dep:oktin-backend", "dep:oktin-protocol"]
+
+[dependencies]
+oktin-backend = { path = "../oktin-backend", optional = true }
+oktin-protocol = { path = "../oktin-protocol", optional = true }

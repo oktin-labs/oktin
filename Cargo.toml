@@ -1,13 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/oktin-protocol",
+    "crates/oktin-backend",
+    "crates/oktin-quant",
+    "crates/oktin-scheduler",
+    "crates/oktin-tokenizer",
+    "crates/oktin-engine",
+    "crates/oktin-ffi",
     "crates/oktin-hw",
     "crates/oktin-loader",
     "crates/oktin-ipc",
     "crates/oktin-kv",
     "crates/oktin-core",
-    "crates/oktin-ctx",
-    "crates/oktin-tui",
     "crates/oktin-cuda",
     "crates/oktin-rocm",
     "crates/oktin-metal",

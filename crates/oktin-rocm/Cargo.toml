@@ -7,4 +7,8 @@ description = "Optional AMD ROCm/HIP GPU backend for Oktin (CDNA MI300X & RDNA)"
 
 [features]
 default = []
-rocm = []
+rocm = ["dep:oktin-backend", "dep:oktin-protocol"]
+
+[dependencies]
+oktin-backend = { path = "../oktin-backend", optional = true }
+oktin-protocol = { path = "../oktin-protocol", optional = true }

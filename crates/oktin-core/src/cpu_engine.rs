@@ -13,9 +13,9 @@
 //! - batched prefill: every weight row is read from RAM once per prompt chunk, not once per token;
 //! - flat, pre-reserved KV cache per layer and a pre-computed RoPE frequency table.
 
-use crate::quant::{dot_q4_g64_row, Q4Matrix, Q4_GROUP_SIZE};
-use crate::quant_ladder::{f16_bits_to_f32, LadderMatrix, QuantTier};
 use oktin_loader::{AdviceHint, ModelFormatLoader, TensorDtype};
+use oktin_quant::quant::{dot_q4_g64_row, Q4Matrix, Q4_GROUP_SIZE};
+use oktin_quant::quant_ladder::{f16_bits_to_f32, LadderMatrix, QuantTier};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::sync::OnceLock;

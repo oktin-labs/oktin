@@ -1,0 +1,8 @@
+[package]
+name = "oktin-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Continuous-batching multi-tenant request scheduler with RAII slot cleanup for Oktin"
+
+[dependencies]

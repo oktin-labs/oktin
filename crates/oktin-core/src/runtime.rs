@@ -1,8 +1,8 @@
 //! Embeddable pure-Rust runtime trait seam (`oktin-runtime` API surface) for linking Oktin
 //! in-process inside desktop apps, CLIs, and Rust agent harnesses with zero HTTP overhead.
 
-use crate::quant_ladder::QuantTier;
 use oktin_hw::governor::{GovernorMode, TrimLevel};
+use oktin_quant::quant_ladder::QuantTier;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

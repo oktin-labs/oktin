@@ -6,7 +6,7 @@ use oktin_daemon::{
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{default_socket_path, extract_json_string, IpcClient, IpcServer, Method, Request};
 use oktin_loader::open_model_auto;
-use oktin_tui::{clean_debug_tags, run_interactive_tui, TuiApp};
+use oktin_protocol::clean_debug_tags;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -39,7 +39,7 @@ fn print_usage() {
            doctor        Check CPU SIMD, RAM, GPU VRAM, and socket health\n\
            profile       Show hardware profile and memory budgets\n\
            status        Check daemon ping and loaded models\n\
-           chat          Send a single prompt to the running daemon\n\
+           runs          Show recent stateless run telemetry (runs.jsonl)\n\
            help          Help about any command\n\n\
          Flags:\n\
            -v, --version Show version for oktin",
@@ -217,6 +217,9 @@ fn cmd_up(args: &[String]) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
+    if args.iter().any(|a| a == "--verify-cache") {
+        std::env::set_var("OKTIN_VERIFY_CACHE", "1");
+    }
     let model_path = parse_flag_value(args, "--model").map(PathBuf::from);
     let device_mode = parse_flag_value(args, "--device")
         .map(|s| DeviceMode::parse(&s))
@@ -236,7 +239,7 @@ fn cmd_up(args: &[String]) {
     if device_mode != DeviceMode::Cpu {
         match quant_policy {
             oktin_core::cpu_engine::CpuQuantPolicy::Fixed(t)
-                if t != oktin_core::quant_ladder::QuantTier::Q4G64 =>
+                if t != oktin_quant::quant_ladder::QuantTier::Q4G64 =>
             {
                 eprintln!(
                     "Note: CUDA backend executes Q4_G64/BF16 natively; requested {} will use Q4_G64 on GPU. Pass --device cpu for full Q2_I64–Q8_G64 ladder execution.",
@@ -398,10 +401,10 @@ fn cmd_up(args: &[String]) {
                     oktin_hw::profile::OktinDeviceProfile::detect(governor_mode, None);
                 let hot_ram_mb = state.profile.budget.hot_ram_budget_mb;
                 let fit =
-                    oktin_core::quant_ladder::plan_exact_fit_bpw(total_params, hot_ram_mb, 256);
+                    oktin_quant::quant_ladder::plan_exact_fit_bpw(total_params, hot_ram_mb, 256);
                 let chosen = fit
                     .bulk_tier
-                    .max(oktin_core::quant_ladder::QuantTier::Q4G64);
+                    .max(oktin_quant::quant_ladder::QuantTier::Q4G64);
                 quant_policy = oktin_core::cpu_engine::CpuQuantPolicy::Auto(chosen);
                 println!(
                     "Exact-Fit Profile  : {} ({:.2} bpw eff, ~{} MB est / {} MB hot RAM, page={}B, storage={:?})",
@@ -488,7 +491,10 @@ fn cmd_up(args: &[String]) {
                 let weights_per_layer =
                     (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
                 let kv_per_layer = match kv_quant {
-                    oktin_cuda::resident::KvQuantMode::K8V4 => (3 * (max_seq as u64) * kv_dim) / 2,
+                    oktin_cuda::resident::KvQuantMode::K8V4
+                    | oktin_cuda::resident::KvQuantMode::Turbo => {
+                        (3 * (max_seq as u64) * kv_dim) / 2
+                    }
                     oktin_cuda::resident::KvQuantMode::Q8 => 2 * (max_seq as u64) * kv_dim,
                     oktin_cuda::resident::KvQuantMode::Bf16 => 4 * (max_seq as u64) * kv_dim,
                 };
@@ -750,6 +756,9 @@ fn ensure_daemon_running(
         cmd.arg("--model").arg(model_arg);
     }
 
+    if env::var("OKTIN_VERIFY_CACHE").ok().as_deref() == Some("1") {
+        cmd.arg("--verify-cache");
+    }
     cmd.spawn()
         .map_err(|e| format!("failed to auto-spawn oktin daemon: {e}"))?;
 
@@ -852,6 +861,10 @@ fn cmd_run(args: &[String]) {
             }
             "--bf16" => {
                 quant_override = Some("bf16");
+                continue;
+            }
+            "--verify-cache" => {
+                std::env::set_var("OKTIN_VERIFY_CACHE", "1");
                 continue;
             }
             _ => positional.push(arg.as_str()),
@@ -1035,54 +1048,12 @@ fn cmd_run(args: &[String]) {
     }
 }
 
-fn cmd_chat(args: &[String]) {
-    let socket_path = parse_flag_value(args, "--socket")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_socket_path);
-    let model = parse_flag_value(args, "--model").unwrap_or_default();
-
-    let mut prompt_parts = Vec::new();
-    let mut skip_next = false;
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if arg == "--socket" || arg == "--model" {
-            skip_next = true;
-            continue;
-        }
-        prompt_parts.push(arg.as_str());
-    }
-
-    if prompt_parts.is_empty() {
-        eprintln!("Error: prompt is required. Usage: oktin chat <prompt>");
-        process::exit(1);
-    }
-
-    let prompt = prompt_parts.join(" ");
-    let mut client = match IpcClient::connect_at(&socket_path) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!(
-                "Cannot connect to daemon at {} ({err})",
-                socket_path.display()
-            );
-            process::exit(1);
-        }
-    };
-
-    if !stream_prompt(&mut client, "chat-1", &model, &prompt) {
-        process::exit(1);
-    }
-}
-
-fn cmd_home_interactive(args: &[String]) {
+fn cmd_default(args: &[String]) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
-    // If stdin is piped (e.g. echo "halo" | oktin), fallback directly to plain-text
+    // If stdin is piped (e.g. echo "halo" | oktin), run inference directly.
     if !io::stdin().is_terminal() {
         let mut line = String::new();
         if io::stdin().lock().read_line(&mut line).is_ok() && !line.trim().is_empty() {
@@ -1113,14 +1084,8 @@ fn cmd_home_interactive(args: &[String]) {
         return;
     }
 
-    // Interactive terminal entry: launch TUI home / model picker immediately.
-    // The chosen model will be mounted into the daemon when selected in the picker.
-    let mut app = TuiApp::new(socket_path, None);
-    let _ = app.connect_ipc();
-    if let Err(err) = run_interactive_tui(app) {
-        eprintln!("TUI error: {err}");
-        process::exit(1);
-    }
+    let _ = socket_path;
+    print_usage();
 }
 
 fn cmd_list() {
@@ -1620,9 +1585,9 @@ fn cmd_tune(args: &[String]) {
     let gpu = CudaDeviceInfo::detect();
     let plan = oktin_hw::governor::sample_live_plan(mode, profile.memory.total_mb);
     let bulk_tier = if profile.memory.total_mb <= 6144 {
-        oktin_core::quant_ladder::QuantTier::Q3I64
+        oktin_quant::quant_ladder::QuantTier::Q3I64
     } else {
-        oktin_core::quant_ladder::QuantTier::Q4G64
+        oktin_quant::quant_ladder::QuantTier::Q4G64
     };
     let cuda_arg = if gpu.available {
         Some((gpu.name.clone(), gpu.compute_cap.clone()))
@@ -1651,9 +1616,9 @@ fn cmd_tune(args: &[String]) {
         };
     let exact_fit = if gpu.available {
         let vram = VramBudget::from_info_with_rounding(&gpu, 512);
-        oktin_core::quant_ladder::plan_exact_fit_bpw(model_params, vram.usable_vram_mb, 128)
+        oktin_quant::quant_ladder::plan_exact_fit_bpw(model_params, vram.usable_vram_mb, 128)
     } else {
-        oktin_core::quant_ladder::plan_exact_fit_bpw(
+        oktin_quant::quant_ladder::plan_exact_fit_bpw(
             model_params,
             profile.budget.hot_ram_budget_mb,
             128,
@@ -1702,7 +1667,7 @@ fn cmd_tune(args: &[String]) {
     );
     println!(
         "Protected Tensors  : embed/lm_head -> {}, first/last 2 layers & v/o -> {}",
-        bulk_tier.max(oktin_core::quant_ladder::QuantTier::Q6G64),
+        bulk_tier.max(oktin_quant::quant_ladder::QuantTier::Q6G64),
         bulk_tier.upgrade()
     );
     println!("KV Cache Quant     : {}", plan.recommended_kv_quant);
@@ -1725,7 +1690,7 @@ fn cmd_tune(args: &[String]) {
 }
 
 fn cmd_eval_kl(args: &[String]) {
-    use oktin_core::quant_ladder::{
+    use oktin_quant::quant_ladder::{
         dequantize_block, eval_weight_fidelity, quantize_block, QuantTier, WeightFidelityReport,
         LADDER_GROUP_SIZE,
     };
@@ -1948,7 +1913,7 @@ fn cmd_eval_kl(args: &[String]) {
         let mut rec_blocks: Vec<[f32; LADDER_GROUP_SIZE]> = Vec::with_capacity(ref_blocks.len());
         for (bi, ref_row) in ref_blocks.iter().enumerate() {
             let src_row = if use_quarot {
-                let r = oktin_core::hadamard_quant::rotate_weight_row_quarot(
+                let r = oktin_quant::hadamard_quant::rotate_weight_row_quarot(
                     ref_row,
                     LADDER_GROUP_SIZE,
                     0x517c_c1b7_2722_0a95 ^ (bi as u64),
@@ -2064,10 +2029,36 @@ fn cmd_launch(args: &[String]) {
     }
 }
 
+fn cmd_runs(args: &[String]) {
+    let limit: usize = parse_flag_value(args, "--limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let path = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        PathBuf::from(xdg).join("oktin").join("runs.jsonl")
+    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("oktin")
+            .join("runs.jsonl")
+    } else {
+        std::env::temp_dir().join("oktin-runs.jsonl")
+    };
+    let Ok(txt) = std::fs::read_to_string(&path) else {
+        println!("No run receipts recorded yet at {}", path.display());
+        return;
+    };
+    let lines: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
+    for line in lines.iter().rev().take(limit).rev() {
+        println!("{line}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        cmd_home_interactive(&args);
+        cmd_default(&args);
         return;
     };
 
@@ -2089,7 +2080,7 @@ fn main() {
         "calibrate" => cmd_calibrate(&args[1..]),
         "pull" => cmd_pull(&args[1..]),
         "status" => cmd_status(&args[1..]),
-        "chat" => cmd_chat(&args[1..]),
+        "runs" => cmd_runs(&args[1..]),
         "version" | "--version" | "-v" => {
             println!("oktin version is {}", env!("CARGO_PKG_VERSION"))
         }

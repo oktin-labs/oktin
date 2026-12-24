@@ -1,28 +1,20 @@
-pub mod batch;
 pub mod bitnet_158;
 pub mod cpu_engine;
 pub mod flash_stream;
 pub mod grammar;
-pub mod hadamard_quant;
 pub mod kv_sink;
 pub mod kv_turbo;
 pub mod moe_cache;
-pub mod quant;
-pub mod quant_ladder;
 pub mod runtime;
 pub mod speculative;
-pub mod tokenizer;
 
-pub use batch::{ActiveSlotGuard, BatchScheduler, BatchTicket, SchedulerStats};
 pub use cpu_engine::{CpuLayer, CpuModelConfig, CpuResidentEngine, Rope};
-pub use quant::{dot_i2s_row, dot_q4_g64_row, I2SMatrix, Q4Matrix, Q4_GROUP_SIZE};
-pub use tokenizer::BpeTokenizer;
 
+use oktin_hw::governor::read_psi_memory;
 use oktin_hw::HardwareProfile;
 use oktin_kv::{KvBlockRole, KvCacheManager, KvQuantization};
 use oktin_loader::{AdviceHint, MappedModel, ModelFormatLoader, TensorDtype, TensorEntry};
 use std::fmt;
-use std::fs;
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
@@ -640,20 +632,13 @@ pub fn argmax(logits: &[f32]) -> usize {
     best
 }
 
-/// Reads Linux Pressure Stall Information (PSI) for memory (/proc/pressure/memory).
+/// Reads Linux Pressure Stall Information (PSI) for memory via `oktin-hw` governor.
 /// Returns avg10 memory pressure stall percentage (0.0 to 100.0).
 pub fn read_linux_memory_psi() -> Option<f64> {
-    let content = fs::read_to_string("/proc/pressure/memory").ok()?;
-    for line in content.lines() {
-        if line.starts_with("some ") {
-            for part in line.split_whitespace() {
-                if let Some(val) = part.strip_prefix("avg10=") {
-                    return val.parse::<f64>().ok();
-                }
-            }
-        }
+    if !std::path::Path::new("/proc/pressure/memory").exists() {
+        return None;
     }
-    None
+    Some(read_psi_memory().some_avg10 as f64)
 }
 
 #[derive(Debug)]
@@ -826,7 +811,7 @@ impl TransformerEngine {
             return Err(EngineError::PreFlightBudgetExceeded {
                 estimated_mb: estimated_working_mb,
                 budget_mb: self.hot_ram_budget_mb,
-                suggestion: "Gunakan /mode safe atau kurangi jumlah token konteks",
+                suggestion: "Use /mode safe or reduce context token count",
             });
         }
 
@@ -1594,38 +1579,6 @@ mod tests {
         assert_ne!(rope_v, [1.0f32, 2.0, 3.0, 4.0]);
 
         assert_eq!(argmax(&[0.1, 0.9, 0.3]), 1);
-    }
-
-    #[test]
-    fn test_bpe_tokenizer_encode_decode() {
-        let json_data = r#"{
-            "model": {
-                "vocab": {
-                    "hello": 1,
-                    "world": 2,
-                    "h": 3,
-                    "e": 4,
-                    "l": 5,
-                    "o": 6
-                },
-                "merges": [
-                    "h e",
-                    "he l",
-                    "hel l",
-                    "hell o"
-                ]
-            },
-            "added_tokens": [
-                {"id": 0, "content": "<s>"}
-            ]
-        }"#;
-
-        let tok = BpeTokenizer::from_json_str(json_data).expect("tokenizer parse");
-        let enc = tok.encode("hello world");
-        assert_eq!(enc, vec![1, 2]);
-        let dec = tok.decode(&enc);
-        assert!(dec.contains("hello"));
-        assert!(dec.contains("world"));
     }
 
     #[test]

@@ -7,10 +7,13 @@ description = "Optional Vulkan 1.3 FP64-free GPU compute backend for Oktin (AMD,
 
 [features]
 default = []
-vulkan = ["dep:ash"]
+vulkan = ["dep:ash", "dep:oktin-backend", "dep:oktin-protocol"]
 
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
+oktin-backend = { path = "../oktin-backend", optional = true }
+oktin-protocol = { path = "../oktin-protocol", optional = true }
 
 [dev-dependencies]
 oktin-core = { path = "../oktin-core" }
+oktin-quant = { path = "../oktin-quant" }

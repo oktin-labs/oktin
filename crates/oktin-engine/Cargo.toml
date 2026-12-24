@@ -1,0 +1,25 @@
+[package]
+name = "oktin-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embeddable pure-Rust inference engine SDK for Oktin"
+
+[features]
+default = []
+cuda = ["oktin-cuda/cuda"]
+vulkan = ["oktin-vulkan/vulkan"]
+metal = ["oktin-metal/metal"]
+rocm = ["oktin-rocm/rocm"]
+
+[dependencies]
+oktin-core = { path = "../oktin-core" }
+oktin-cuda = { path = "../oktin-cuda", optional = true }
+oktin-hw = { path = "../oktin-hw" }
+oktin-loader = { path = "../oktin-loader" }
+oktin-metal = { path = "../oktin-metal", optional = true }
+oktin-protocol = { path = "../oktin-protocol" }
+oktin-rocm = { path = "../oktin-rocm", optional = true }
+oktin-scheduler = { path = "../oktin-scheduler" }
+oktin-tokenizer = { path = "../oktin-tokenizer" }
+oktin-vulkan = { path = "../oktin-vulkan", optional = true }

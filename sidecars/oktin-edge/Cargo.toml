@@ -13,6 +13,3 @@ path = "src/main.rs"
 oktin-ipc = { path = "../../crates/oktin-ipc" }
 
 [dev-dependencies]
-oktin-daemon = { path = "../../crates/oktin-daemon" }
-oktin-hw = { path = "../../crates/oktin-hw" }
-oktin-loader = { path = "../../crates/oktin-loader" }

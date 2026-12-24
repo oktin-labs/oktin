@@ -1,0 +1,9 @@
+[package]
+name = "oktin-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified ComputeBackend trait seam for CPU, CUDA, Vulkan, Metal, and ROCm backends"
+
+[dependencies]
+oktin-protocol = { path = "../oktin-protocol" }

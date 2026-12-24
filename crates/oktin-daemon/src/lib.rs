@@ -1,7 +1,7 @@
 pub mod calibrate;
 pub mod cuda_loader;
 
-use oktin_core::{BpeTokenizer, EngineError, TransformerEngine};
+use oktin_core::{EngineError, TransformerEngine};
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{
     format_cancelled, format_delta, format_done, format_error, format_models_list, format_pong,
@@ -9,6 +9,9 @@ use oktin_ipc::{
     TokenUsage,
 };
 use oktin_loader::{open_model_auto, MappedModel, ModelFormatLoader};
+use oktin_protocol::RunReceipt;
+use oktin_scheduler::{BatchScheduler, BatchTicket};
+use oktin_tokenizer::BpeTokenizer;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -36,7 +39,7 @@ pub struct DaemonState {
     pub live_yield_ms: AtomicU64,
     pub live_trim_level: AtomicU8,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    pub batch_scheduler: oktin_core::batch::BatchScheduler,
+    pub batch_scheduler: BatchScheduler,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
 }
 
@@ -82,7 +85,7 @@ impl DaemonState {
             live_yield_ms: AtomicU64::new(0),
             live_trim_level: AtomicU8::new(0),
             active_requests: Mutex::new(HashMap::new()),
-            batch_scheduler: oktin_core::batch::BatchScheduler::new(1, 32),
+            batch_scheduler: BatchScheduler::new(1, 32),
             arch_desc,
         }
     }
@@ -309,6 +312,33 @@ fn tokenize_words(text: &str) -> Vec<u32> {
             h % 1000
         })
         .collect()
+}
+
+fn append_daemon_run_receipt(receipt: RunReceipt) {
+    let path = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        std::path::PathBuf::from(xdg)
+            .join("oktin")
+            .join("runs.jsonl")
+    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        std::path::PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("oktin")
+            .join("runs.jsonl")
+    } else {
+        std::env::temp_dir().join("oktin-runs.jsonl")
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{}", receipt.to_json_line());
+    }
 }
 
 fn emit_delta_checked(
@@ -545,20 +575,34 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
             let cancel_flag = state.register_request(&req.id);
             let started = Instant::now();
             // Acquire a scheduler slot (RAII release on exit/cancel/panic).
-            if let Err(reason) = state
-                .batch_scheduler
-                .enqueue(oktin_core::batch::BatchTicket {
-                    request_id: req.id.clone(),
-                    tenant_id: "local".to_string(),
-                    prompt_tokens: prompt.len().div_ceil(4),
-                    max_new_tokens: 512,
-                })
-            {
+            if let Err(reason) = state.batch_scheduler.enqueue(BatchTicket {
+                request_id: req.id.clone(),
+                tenant_id: "local".to_string(),
+                prompt_tokens: prompt.len().div_ceil(4),
+                max_new_tokens: 512,
+            }) {
                 state.unregister_request(&req.id);
                 let _ = write_ndjson_line(writer, &format_error(&req.id, "busy", reason));
                 return;
             }
-            let _slot_guards = state.batch_scheduler.admit_next_batch();
+            let _slot_guards = {
+                #[cfg(feature = "cuda")]
+                {
+                    if let Ok(cg) = state.cuda_engine.lock() {
+                        if let Some(ref ce) = *cg {
+                            ce.admit_batch_slots(&state.batch_scheduler)
+                        } else {
+                            state.batch_scheduler.admit_next_batch()
+                        }
+                    } else {
+                        state.batch_scheduler.admit_next_batch()
+                    }
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    state.batch_scheduler.admit_next_batch()
+                }
+            };
 
             let token_ids = if let Some(tok) = &state.tokenizer {
                 let rs = state.arch_desc.chat_role_start;
@@ -566,7 +610,11 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                     // Already formatted as multi-turn chat prompt; do not double-wrap.
                     tok.encode_with_special(prompt)
                 } else {
-                    let formatted = tok.format_chatml(None, prompt);
+                    let formatted = if tok.has_special_tokens("<|im_start|>", "<|im_end|>") {
+                        format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+                    } else {
+                        prompt.to_string()
+                    };
                     tok.encode_with_special(&formatted)
                 }
             } else {
@@ -697,6 +745,40 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                             }
                             match gpu_res {
                                 Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                                    let total_s = started.elapsed().as_secs_f32();
+                                    let total_ms = (total_s * 1000.0) as f64;
+                                    let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
+                                    let kv_hit_pct = if token_ids.is_empty() {
+                                        0.0
+                                    } else {
+                                        (cached_tokens as f64 / token_ids.len() as f64) * 100.0
+                                    };
+                                    append_daemon_run_receipt(RunReceipt {
+                                        ts_unix_ms: std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as u64)
+                                            .unwrap_or(0),
+                                        model: req.model.clone().unwrap_or_default(),
+                                        quant: "Q4_G64".to_string(),
+                                        kv_mode: "k8v4".to_string(),
+                                        backend: "cuda".to_string(),
+                                        prompt_tokens: token_ids.len(),
+                                        cached_tokens,
+                                        output_tokens,
+                                        load_ms: 0.0,
+                                        ttft_ms: ttft_ms as f64,
+                                        decode_ms,
+                                        decode_tps: RunReceipt::compute_decode_tps(
+                                            output_tokens,
+                                            total_s,
+                                            ttft_ms,
+                                        )
+                                            as f64,
+                                        kv_hit_pct,
+                                        rss_mb: 0,
+                                        vram_mb: 0,
+                                        stop_reason: "completed".to_string(),
+                                    });
                                     let _ = write_ndjson_line(
                                         writer,
                                         &format_done(
@@ -753,6 +835,39 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                         if cancelled {
                             let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                         } else {
+                            let total_s = started.elapsed().as_secs_f32();
+                            let total_ms = (total_s * 1000.0) as f64;
+                            let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
+                            let kv_hit_pct = if token_ids.is_empty() {
+                                0.0
+                            } else {
+                                (cached_tokens as f64 / token_ids.len() as f64) * 100.0
+                            };
+                            append_daemon_run_receipt(RunReceipt {
+                                ts_unix_ms: std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0),
+                                model: req.model.clone().unwrap_or_default(),
+                                quant: "Q4_G64".to_string(),
+                                kv_mode: "k8v4".to_string(),
+                                backend: "cpu".to_string(),
+                                prompt_tokens: token_ids.len(),
+                                cached_tokens,
+                                output_tokens,
+                                load_ms: 0.0,
+                                ttft_ms: ttft_ms as f64,
+                                decode_ms,
+                                decode_tps: RunReceipt::compute_decode_tps(
+                                    output_tokens,
+                                    total_s,
+                                    ttft_ms,
+                                ) as f64,
+                                kv_hit_pct,
+                                rss_mb: (ce.memory_bytes() / (1024 * 1024)) as u64,
+                                vram_mb: 0,
+                                stop_reason: "completed".to_string(),
+                            });
                             let _ = write_ndjson_line(
                                 writer,
                                 &format_done(

@@ -1,7 +1,7 @@
 //! `QuaRot`-style zero-calibration randomized Hadamard rotation for weight & activation
 //! outlier smoothing, plus optional 2-bit `E8P` (`QuIP#`) lattice quantization (`--features quant-e8p`).
 
-use crate::kv_turbo::{fwht_in_place, rademacher_sign};
+use crate::{fwht_in_place, rademacher_sign};
 
 /// Builds the explicit `n x n` orthogonal randomized Hadamard matrix `H` (`H * H^T = I`).
 pub fn build_orthogonal_hadamard_matrix(n: usize, seed: u64) -> Vec<f32> {

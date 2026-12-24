@@ -1,0 +1,12 @@
+[package]
+name = "oktin-quant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stateless quantization primitives (Q2_I64-Q8_G64, Hadamard/QuaRot, optional E8P, KL eval) for Oktin"
+
+[features]
+default = []
+quant-e8p = []
+
+[dependencies]

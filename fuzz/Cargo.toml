@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "oktin-fuzz"
 version = "0.0.0"
@@ -10,7 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 oktin-loader = { path = "../crates/oktin-loader" }
-oktin-core = { path = "../crates/oktin-core" }
+oktin-tokenizer = { path = "../crates/oktin-tokenizer" }
 
 [[bin]]
 name = "fuzz_loader"

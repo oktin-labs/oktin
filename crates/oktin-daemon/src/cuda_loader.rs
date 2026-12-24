@@ -119,8 +119,13 @@ pub fn load_resident_cuda_with_options(
         compute_fingerprint(&keyed, total_tensor_bytes, entries.len() as u32)
     });
     let cache_path = cache_fp.map(|fp| default_q4_cache_dir().join(format!("{fp:016x}.oktin")));
+    let verify_cache = std::env::var("OKTIN_VERIFY_CACHE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let q4_cache = match (cache_fp, cache_path.as_ref()) {
-        (Some(fp), Some(path)) if path.is_file() => Q4CacheMmap::open(path, fp).ok(),
+        (Some(fp), Some(path)) if path.is_file() => {
+            Q4CacheMmap::open_with_options(path, fp, verify_cache).ok()
+        }
         _ => None,
     };
     struct CachedQ4Tensor {

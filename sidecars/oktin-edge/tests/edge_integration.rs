@@ -1,9 +1,9 @@
-use oktin_daemon::{serve_server, DaemonState};
 use oktin_edge::{CommercialGateway, EdgeServer, TenantProfile};
-use oktin_hw::HardwareProfile;
-use oktin_ipc::IpcServer;
-use oktin_loader::open_model_auto;
-use std::io::{Read, Write};
+use oktin_ipc::{
+    format_delta, format_done, format_models_list, format_pong, IpcServer, Method, ModelDescriptor,
+    Request, TokenUsage,
+};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,75 +18,66 @@ fn temp_path(name: &str, ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!("oktin_edge_test_{name}_{nanos}.{ext}"))
 }
 
-fn write_tiny_safetensors(name: &str) -> PathBuf {
-    let dir = temp_path(name, "dir");
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let cfg = r#"{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":128,"vocab_size":256,"rms_norm_eps":1e-6,"rope_theta":10000.0}"#;
-    std::fs::write(dir.join("config.json"), cfg).expect("write config.json");
-
-    let specs: &[(&str, &[usize])] = &[
-        ("model.embed_tokens.weight", &[256, 64]),
-        ("model.layers.0.input_layernorm.weight", &[64]),
-        ("model.layers.0.self_attn.q_proj.weight", &[64, 64]),
-        ("model.layers.0.self_attn.k_proj.weight", &[64, 64]),
-        ("model.layers.0.self_attn.v_proj.weight", &[64, 64]),
-        ("model.layers.0.self_attn.o_proj.weight", &[64, 64]),
-        ("model.layers.0.post_attention_layernorm.weight", &[64]),
-        ("model.layers.0.mlp.gate_proj.weight", &[128, 64]),
-        ("model.layers.0.mlp.up_proj.weight", &[128, 64]),
-        ("model.layers.0.mlp.down_proj.weight", &[64, 128]),
-        ("model.norm.weight", &[64]),
-    ];
-    let mut header_entries = Vec::new();
-    let mut data = Vec::new();
-    for &(tname, shape) in specs {
-        let count: usize = shape.iter().product();
-        let start = data.len();
-        let val_bits: u16 = if tname.contains("norm") {
-            0x3F80
-        } else {
-            0x3C00
+fn spawn_mock_ipc_daemon(server: IpcServer) {
+    thread::spawn(move || loop {
+        let Ok(mut stream) = server.accept() else {
+            break;
         };
-        for _ in 0..count {
-            data.extend_from_slice(&val_bits.to_le_bytes());
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Ok(req) = Request::parse_ndjson_line(&line) {
+                match req.method {
+                    Method::Ping => {
+                        let _ = writeln!(stream, "{}", format_pong(&req.id));
+                    }
+                    Method::ModelsList => {
+                        let _ = writeln!(
+                            stream,
+                            "{}",
+                            format_models_list(
+                                &req.id,
+                                &[ModelDescriptor {
+                                    id: "tiny-test-bf16".to_string(),
+                                    context_len: 2048,
+                                    quantization: "Q4_G64".to_string(),
+                                }]
+                            )
+                        );
+                    }
+                    Method::InferStream => {
+                        let _ = writeln!(stream, "{}", format_delta(&req.id, "ok "));
+                        let _ = writeln!(stream, "{}", format_delta(&req.id, "done"));
+                        let _ = writeln!(
+                            stream,
+                            "{}",
+                            format_done(
+                                &req.id,
+                                TokenUsage {
+                                    prompt_tokens: 8,
+                                    cached_tokens: 0,
+                                    output_tokens: 2,
+                                    ttft_ms: 5,
+                                }
+                            )
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(stream, "{}", format_pong(&req.id));
+                    }
+                }
+                let _ = stream.flush();
+            }
+            line.clear();
         }
-        let end = data.len();
-        let shape_str = shape
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        header_entries.push(format!(
-            "\"{tname}\":{{\"dtype\":\"BF16\",\"shape\":[{shape_str}],\"data_offsets\":[{start},{end}]}}"
-        ));
-    }
-    let header = format!("{{{}}}", header_entries.join(","));
-    let hbytes = header.as_bytes();
-    let mut file_bytes = Vec::with_capacity(8 + hbytes.len() + data.len());
-    file_bytes.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
-    file_bytes.extend_from_slice(hbytes);
-    file_bytes.extend_from_slice(&data);
-    let model_path = dir.join("model.safetensors");
-    std::fs::write(&model_path, &file_bytes).expect("write model.safetensors");
-    model_path
+    });
 }
 
 #[test]
 fn test_edge_sidecar_http_openai_bridge_and_metering() {
     let sock = temp_path("edge_integ", "sock");
-    let model_path = write_tiny_safetensors("edge_integ");
-    let loader = open_model_auto(&model_path).expect("open tiny safetensors");
     let server = IpcServer::bind_at(&sock).expect("bind UDS");
-    let state = Arc::new(DaemonState::with_loader(
-        HardwareProfile::detect(),
-        Some(loader),
-        None,
-        "tiny-test-bf16".to_string(),
-    ));
-
-    thread::spawn(move || {
-        let _ = serve_server(server, state);
-    });
+    spawn_mock_ipc_daemon(server);
     thread::sleep(Duration::from_millis(30));
 
     // Configure Edge Gateway
@@ -121,7 +112,8 @@ fn test_edge_sidecar_http_openai_bridge_and_metering() {
     // 2. POST /v1/chat/completions without auth (Must return 401 Unauthorized)
     {
         let mut stream = TcpStream::connect(edge_addr).expect("connect");
-        let body = "{\"model\":\"tiny-test-bf16\",\"messages\":[{\"role\":\"user\",\"content\":\"halo\"}]}";
+        let body =
+            "{\"model\":\"tiny-test-bf16\",\"messages\":[{\"role\":\"user\",\"content\":\"halo\"}]}";
         let req = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -207,7 +199,4 @@ fn test_edge_sidecar_http_openai_bridge_and_metering() {
     }
 
     let _ = std::fs::remove_file(&sock);
-    if let Some(dir) = model_path.parent() {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }

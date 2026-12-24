@@ -1,0 +1,9 @@
+[package]
+name = "oktin-tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure stateless BPE/SentencePiece tokenizer for Oktin (zero hardcoded chat templates)"
+
+[dependencies]
+oktin-loader = { path = "../oktin-loader" }

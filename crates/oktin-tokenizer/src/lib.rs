@@ -238,28 +238,8 @@ impl BpeTokenizer {
         self.vocab_to_id.get(token).copied()
     }
 
-    /// Formats prompt using ChatML template if special tokens `<|im_start|>` and `<|im_end|>` exist.
-    /// If `user` already contains `<|im_start|>`, returns it as-is so multi-turn ChatML prompts aren't double-wrapped.
-    pub fn format_chatml(&self, system: Option<&str>, user: &str) -> String {
-        if user.contains("<|im_start|>") {
-            return user.to_string();
-        }
-        if self.vocab_to_id.contains_key("<|im_start|>")
-            && self.vocab_to_id.contains_key("<|im_end|>")
-        {
-            let mut out = String::new();
-            if let Some(sys) = system {
-                out.push_str("<|im_start|>system\n");
-                out.push_str(sys);
-                out.push_str("<|im_end|>\n");
-            }
-            out.push_str("<|im_start|>user\n");
-            out.push_str(user);
-            out.push_str("<|im_end|>\n<|im_start|>assistant\n");
-            out
-        } else {
-            user.to_string()
-        }
+    pub fn has_special_tokens(&self, a: &str, b: &str) -> bool {
+        self.vocab_to_id.contains_key(a) && self.vocab_to_id.contains_key(b)
     }
 
     /// Tokenizes prompt with special token recognition (e.g. `<|im_start|>`, `<|im_end|>`)
@@ -331,5 +311,42 @@ fn gpt2_char_to_byte(ch: char) -> Option<u8> {
         289..=322 => Some((code - 256 - 33 + 0x7F) as u8),
         323 => Some(0xAD),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bpe_tokenizer_encode_decode() {
+        let json_data = r#"{
+            "model": {
+                "vocab": {
+                    "hello": 1,
+                    "world": 2,
+                    "h": 3,
+                    "e": 4,
+                    "l": 5,
+                    "o": 6
+                },
+                "merges": [
+                    "h e",
+                    "he l",
+                    "hel l",
+                    "hell o"
+                ]
+            },
+            "added_tokens": [
+                {"id": 0, "content": "<s>"}
+            ]
+        }"#;
+
+        let tok = BpeTokenizer::from_json_str(json_data).expect("tokenizer parse");
+        let enc = tok.encode("hello world");
+        assert_eq!(enc, vec![1, 2]);
+        let dec = tok.decode(&enc);
+        assert!(dec.contains("hello"));
+        assert!(dec.contains("world"));
     }
 }

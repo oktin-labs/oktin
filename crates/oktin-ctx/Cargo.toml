@@ -1,9 +1,0 @@
-[package]
-name = "oktin-ctx"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-oktin-core = { path = "../oktin-core" }
-oktin-kv = { path = "../oktin-kv" }

@@ -62,10 +62,23 @@ pub struct Q4CacheMmap {
 }
 
 /// Validates and parses an in-memory `.oktin` cache buffer (v1 or v2).
-/// Shared between zero-copy mmap opening and `fuzz_oktin_cache`.
+/// By default (`parse_q4_cache_bytes`), uses lazy-open: validates magic, version,
+/// source fingerprint, and all entry bounds without scanning the entire payload with
+/// scalar FNV-1a (which would force full-file page faults before layer 0 runs).
+/// Use `parse_q4_cache_bytes_with_options(..., true)` for opt-in full checksum verification.
 pub fn parse_q4_cache_bytes(
     buf: &[u8],
     expected_fingerprint: u64,
+) -> io::Result<(u32, Q4CacheMetadata, HashMap<String, EntrySpan>)> {
+    parse_q4_cache_bytes_with_options(buf, expected_fingerprint, false)
+}
+
+/// Validates and parses an in-memory `.oktin` cache buffer with optional full-payload
+/// FNV-1a checksum verification.
+pub fn parse_q4_cache_bytes_with_options(
+    buf: &[u8],
+    expected_fingerprint: u64,
+    verify_checksum: bool,
 ) -> io::Result<(u32, Q4CacheMetadata, HashMap<String, EntrySpan>)> {
     if buf.len() < Q4_CACHE_HEADER_SIZE_V1 {
         return Err(io::Error::new(
@@ -121,12 +134,14 @@ pub fn parse_q4_cache_bytes(
         ));
     }
     let expected_sum = u64::from_le_bytes(buf[24..32].try_into().unwrap());
-    let actual_sum = fnv1a_64(&buf[header_size..]);
-    if actual_sum != expected_sum {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Q4 cache checksum mismatch",
-        ));
+    if verify_checksum {
+        let actual_sum = fnv1a_64(&buf[header_size..]);
+        if actual_sum != expected_sum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Q4 cache checksum mismatch",
+            ));
+        }
     }
 
     // Cap preallocation to prevent OOM from crafted header counts.
@@ -189,11 +204,27 @@ pub fn parse_q4_cache_bytes(
 }
 
 impl Q4CacheMmap {
+    /// Opens `.oktin` cache with lazy mmap (validates header, fingerprint, and entry bounds
+    /// without eagerly faulting the entire payload).
     pub fn open(path: &Path, expected_fingerprint: u64) -> io::Result<Self> {
+        Self::open_with_options(path, expected_fingerprint, false)
+    }
+
+    /// Opens `.oktin` cache and verifies the full-payload FNV-1a checksum (`--verify-cache`).
+    pub fn open_verified(path: &Path, expected_fingerprint: u64) -> io::Result<Self> {
+        Self::open_with_options(path, expected_fingerprint, true)
+    }
+
+    pub fn open_with_options(
+        path: &Path,
+        expected_fingerprint: u64,
+        verify_checksum: bool,
+    ) -> io::Result<Self> {
         let file = File::open(path)?;
         // SAFETY: Cache files are written atomically via temp file + rename and never mutated in place.
         let mmap = unsafe { Mmap::map(&file)? };
-        let (version, metadata, entries) = parse_q4_cache_bytes(&mmap[..], expected_fingerprint)?;
+        let (version, metadata, entries) =
+            parse_q4_cache_bytes_with_options(&mmap[..], expected_fingerprint, verify_checksum)?;
         Ok(Self {
             mmap,
             entries,
@@ -459,12 +490,14 @@ mod tests {
         assert_eq!(meta_v1, Q4CacheMetadata::default());
         assert_eq!(parsed_v1.len(), 2);
 
-        // Corruption rejected via FNV-1a checksum
+        // Corruption rejected via FNV-1a checksum when verify_checksum is enabled
         let mut raw = fs::read(&path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
         fs::write(&path, &raw).unwrap();
-        assert!(Q4CacheMmap::open(&path, fp).is_err());
+        assert!(Q4CacheMmap::open_verified(&path, fp).is_err());
+        // Lazy-open still succeeds on valid header/bounds without faulting payload
+        assert!(Q4CacheMmap::open(&path, fp).is_ok());
 
         // Crafted entry count must never OOM/panic
         let mut evil = [0u8; Q4_CACHE_HEADER_SIZE];

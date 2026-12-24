@@ -12,6 +12,7 @@ path = "src/main.rs"
 [features]
 default = []
 cuda = ["oktin-cuda/cuda"]
+nvrtc = ["oktin-cuda/nvrtc"]
 rocm = ["oktin-rocm/rocm"]
 metal = ["oktin-metal/metal"]
 vulkan = ["oktin-vulkan/vulkan"]
@@ -24,6 +25,9 @@ oktin-hw = { path = "../oktin-hw" }
 oktin-ipc = { path = "../oktin-ipc" }
 oktin-loader = { path = "../oktin-loader" }
 oktin-metal = { path = "../oktin-metal" }
+oktin-protocol = { path = "../oktin-protocol" }
+oktin-quant = { path = "../oktin-quant" }
 oktin-rocm = { path = "../oktin-rocm" }
-oktin-tui = { path = "../oktin-tui" }
+oktin-scheduler = { path = "../oktin-scheduler" }
+oktin-tokenizer = { path = "../oktin-tokenizer" }
 oktin-vulkan = { path = "../oktin-vulkan" }

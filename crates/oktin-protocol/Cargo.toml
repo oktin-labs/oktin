@@ -1,0 +1,8 @@
+[package]
+name = "oktin-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure stateless DTOs, timing receipts, and text helpers for Oktin"
+
+[dependencies]

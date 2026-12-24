@@ -7,10 +7,11 @@ description = "Native minimal tensor operations, SIMD vector primitives, and for
 
 [features]
 default = []
-quant-e8p = []
+quant-e8p = ["oktin-quant/quant-e8p"]
 
 [dependencies]
 oktin-hw = { path = "../oktin-hw" }
 oktin-kv = { path = "../oktin-kv" }
 oktin-loader = { path = "../oktin-loader" }
+oktin-quant = { path = "../oktin-quant" }
 rayon = "1.10"
