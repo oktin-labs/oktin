@@ -5,3 +5,4 @@
 *.sock
 .DS_Store
 .oktin/
+oktin_truth_receipt.json

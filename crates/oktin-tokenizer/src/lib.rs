@@ -349,4 +349,23 @@ mod tests {
         assert!(dec.contains("hello"));
         assert!(dec.contains("world"));
     }
+
+    #[test]
+    fn test_bpe_tokenizer_empty_and_bos_and_invalid_json() {
+        let json_data = r#"{
+            "model": {
+                "vocab": { "a": 1, "b": 2 },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 0, "content": "<s>"}
+            ]
+        }"#;
+        let tok = BpeTokenizer::from_json_str(json_data).expect("parse");
+        assert!(tok.encode("").is_empty());
+        assert_eq!(tok.bos_token_id(), Some(0));
+        assert_eq!(tok.encode_special("<s>"), Some(0));
+        assert_eq!(tok.encode_special("<missing>"), None);
+        assert!(BpeTokenizer::from_json_str("{not valid json").is_err());
+    }
 }

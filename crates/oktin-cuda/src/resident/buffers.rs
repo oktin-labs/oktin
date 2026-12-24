@@ -325,28 +325,9 @@ pub struct ResidentLayerWeights {
     pub down_w: DeviceWeight,
 }
 
+/// Canonical KV cache compression mode re-exported from `oktin-protocol`.
 #[cfg(feature = "cuda")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KvQuantMode {
-    #[default]
-    Bf16,
-    Q8,
-    K8V4,
-    Turbo,
-}
-
-#[cfg(feature = "cuda")]
-impl KvQuantMode {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "bf16" | "f16" => Some(Self::Bf16),
-            "q8" | "int8" | "q8_0" => Some(Self::Q8),
-            "k8v4" | "q8q4" => Some(Self::K8V4),
-            "turbo" | "fast_turbo" | "kv_turbo" => Some(Self::Turbo),
-            _ => None,
-        }
-    }
-}
+pub use oktin_protocol::KvMode as KvQuantMode;
 
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone)]

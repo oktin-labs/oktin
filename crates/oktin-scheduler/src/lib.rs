@@ -69,7 +69,7 @@ impl BatchScheduler {
 
     /// Enqueues a request, returning `Err` if queue depth is saturated (backpressure).
     pub fn enqueue(&self, ticket: BatchTicket) -> Result<(), &'static str> {
-        let mut st = self.inner.lock().expect("scheduler mutex");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.queue.len() >= st.max_queue_depth {
             st.total_rejected += 1;
             return Err("scheduler queue full (429 backpressure)");
@@ -80,7 +80,7 @@ impl BatchScheduler {
 
     /// Admits up to `max_batch_size - active_slots` queued requests, returning RAII guards.
     pub fn admit_next_batch(&self) -> Vec<ActiveSlotGuard> {
-        let mut st = self.inner.lock().expect("scheduler mutex");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut guards = Vec::new();
         while st.active_slots < st.max_batch_size {
             let Some(ticket) = st.queue.pop_front() else {
@@ -97,7 +97,7 @@ impl BatchScheduler {
     }
 
     pub fn stats(&self) -> SchedulerStats {
-        let st = self.inner.lock().expect("scheduler mutex");
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         SchedulerStats {
             active_slots: st.active_slots,
             queued: st.queue.len(),

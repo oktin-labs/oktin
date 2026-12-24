@@ -26,6 +26,7 @@ pub struct DaemonState {
     pub tokenizer: Option<BpeTokenizer>,
     pub model_name: String,
     pub engine: Mutex<TransformerEngine>,
+    pub backend_engine: Mutex<Option<Box<dyn oktin_backend::ComputeBackend>>>,
     pub cpu_q4_engine: Mutex<Option<oktin_core::CpuResidentEngine>>,
     #[cfg(feature = "cuda")]
     pub cuda_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
@@ -72,6 +73,7 @@ impl DaemonState {
             tokenizer,
             model_name,
             engine: Mutex::new(engine),
+            backend_engine: Mutex::new(None),
             cpu_q4_engine: Mutex::new(None),
             #[cfg(feature = "cuda")]
             cuda_engine: Mutex::new(None),
@@ -173,6 +175,12 @@ impl DaemonState {
                 }
             }
         });
+    }
+
+    pub fn set_backend_engine(&self, engine: Box<dyn oktin_backend::ComputeBackend>) {
+        if let Ok(mut g) = self.backend_engine.lock() {
+            *g = Some(engine);
+        }
     }
 
     pub fn set_cpu_q4_engine(&self, engine: oktin_core::CpuResidentEngine) {
@@ -801,6 +809,93 @@ fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStr
                             }
                             return;
                         }
+                    }
+                }
+
+                if let Ok(mut bg) = state.backend_engine.lock() {
+                    if let Some(ref mut be) = *bg {
+                        let mut output_tokens: usize = 0;
+                        let mut cancelled = false;
+                        match be.prefill(&token_ids) {
+                            Ok(mut logits) => {
+                                let ttft_ms = started.elapsed().as_millis() as u64;
+                                let max_new = 512usize;
+                                let mut pos = token_ids.len();
+                                for _ in 0..max_new {
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                    let next_id = logits
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, v)| v.is_finite())
+                                        .max_by(|a, b| a.1.total_cmp(b.1))
+                                        .map(|(i, _)| i as u32)
+                                        .unwrap_or(0);
+                                    output_tokens += 1;
+                                    let piece = if let Some(tok) = &state.tokenizer {
+                                        tok.decode(&[next_id])
+                                    } else {
+                                        format!("<tok{next_id}> ")
+                                    };
+                                    if !emit_delta_checked(
+                                        writer,
+                                        &req.id,
+                                        &piece,
+                                        &mut json_constraint,
+                                    ) {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                    if eos_id == Some(next_id) {
+                                        break;
+                                    }
+                                    match be.decode_step(next_id, pos) {
+                                        Ok(l) => {
+                                            logits = l;
+                                            pos += 1;
+                                        }
+                                        Err(err) => {
+                                            let _ = write_ndjson_line(
+                                                writer,
+                                                &format_error(&req.id, &err.code, &err.message),
+                                            );
+                                            state.unregister_request(&req.id);
+                                            return;
+                                        }
+                                    }
+                                }
+                                state.unregister_request(&req.id);
+                                if cancelled {
+                                    let _ = write_ndjson_line(
+                                        writer,
+                                        &format_cancelled(&req.id, &req.id),
+                                    );
+                                } else {
+                                    let _ = write_ndjson_line(
+                                        writer,
+                                        &format_done(
+                                            &req.id,
+                                            TokenUsage {
+                                                prompt_tokens: token_ids.len() as u64,
+                                                cached_tokens: 0,
+                                                output_tokens: output_tokens as u64,
+                                                ttft_ms,
+                                            },
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                state.unregister_request(&req.id);
+                                let _ = write_ndjson_line(
+                                    writer,
+                                    &format_error(&req.id, &err.code, &err.message),
+                                );
+                            }
+                        }
+                        return;
                     }
                 }
 

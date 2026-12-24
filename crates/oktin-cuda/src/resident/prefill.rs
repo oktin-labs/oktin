@@ -59,7 +59,10 @@ impl ResidentCudaEngine {
             let cap_m = max_m.max(PREFILL_CHUNK.min(cfg.max_seq.max(1)));
             self.prefill_scratch = Some(PrefillScratch::alloc(cfg, cap_m)?);
         }
-        let sc = self.prefill_scratch.as_ref().unwrap();
+        let sc = self
+            .prefill_scratch
+            .as_ref()
+            .ok_or(CudaError::KernelError(-1))?;
         let b_tokens = &sc.b_tokens;
         let b_hidden = &sc.b_hidden;
         let b_normed = &sc.b_normed;

@@ -121,9 +121,9 @@ impl PersistentPool {
 
         let remaining_pair = Arc::clone(&remaining);
         let (lock, cvar) = (&remaining_pair.0, &remaining_pair.1);
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         while *guard > 0 {
-            guard = cvar.wait(guard).unwrap();
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         drop(guard);
         drop(remaining_pair);

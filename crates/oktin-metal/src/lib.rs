@@ -378,5 +378,13 @@ mod tests {
             assert!(!available());
             assert!(init().is_err());
         }
+        assert!(backend_status_report().contains("Metal"));
+    }
+
+    #[test]
+    fn test_metal_18op_parity_oracle() {
+        let reports = oktin_backend::parity::run_reference_18op_oracle();
+        assert_eq!(reports.len(), 18);
+        assert!(reports.iter().all(|r| r.passed));
     }
 }

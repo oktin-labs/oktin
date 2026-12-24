@@ -173,3 +173,106 @@ impl ResidentCudaEngine {
         scheduler.admit_next_batch()
     }
 }
+
+#[cfg(feature = "cuda")]
+impl oktin_backend::ComputeBackend for ResidentCudaEngine {
+    fn backend_name(&self) -> &'static str {
+        "cuda"
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+        if tokens.is_empty() {
+            return Err(oktin_protocol::EngineError::new(
+                "empty_prompt",
+                "prefill requires at least 1 token",
+            ));
+        }
+        self.ensure_kv_allocated()
+            .map_err(|e| oktin_protocol::EngineError::new("cuda_kv", e.to_string()))?;
+        self.clear_kv();
+        let mut last_tok = tokens[0];
+        for (pos, &tok) in tokens.iter().enumerate() {
+            last_tok = self
+                .forward_token(tok, pos)
+                .map_err(|e| oktin_protocol::EngineError::new("cuda_prefill", e.to_string()))?;
+            self.cached_tokens.push(tok);
+        }
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        let bytes = logits.len() * std::mem::size_of::<f32>();
+        let rc = unsafe {
+            oktin_cuda_memcpy_d2h(
+                logits.as_mut_ptr() as *mut c_void,
+                self.d_logits.as_ptr() as *const c_void,
+                bytes,
+            )
+        };
+        if rc != 0 {
+            return Err(oktin_protocol::EngineError::new(
+                "cuda_d2h",
+                format!("failed to copy logits from GPU (rc={rc})"),
+            ));
+        }
+        let _ = last_tok;
+        Ok(logits)
+    }
+
+    fn decode_step(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+    ) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+        self.ensure_kv_allocated()
+            .map_err(|e| oktin_protocol::EngineError::new("cuda_kv", e.to_string()))?;
+        self.forward_token(token_id, pos)
+            .map_err(|e| oktin_protocol::EngineError::new("cuda_decode", e.to_string()))?;
+        if self.cached_tokens.len() == pos {
+            self.cached_tokens.push(token_id);
+        }
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        let bytes = logits.len() * std::mem::size_of::<f32>();
+        let rc = unsafe {
+            oktin_cuda_memcpy_d2h(
+                logits.as_mut_ptr() as *mut c_void,
+                self.d_logits.as_ptr() as *const c_void,
+                bytes,
+            )
+        };
+        if rc != 0 {
+            return Err(oktin_protocol::EngineError::new(
+                "cuda_d2h",
+                format!("failed to copy logits from GPU (rc={rc})"),
+            ));
+        }
+        Ok(logits)
+    }
+
+    fn kv_alloc(&mut self, seq_len: usize) -> Result<usize, oktin_protocol::EngineError> {
+        if seq_len > self.cfg.max_seq {
+            return Err(oktin_protocol::EngineError::new(
+                "kv_overflow",
+                format!(
+                    "requested seq_len {seq_len} exceeds max_seq {}",
+                    self.cfg.max_seq
+                ),
+            ));
+        }
+        self.ensure_kv_allocated()
+            .map_err(|e| oktin_protocol::EngineError::new("cuda_kv", e.to_string()))?;
+        Ok(self.kv_cache_bytes())
+    }
+
+    fn trim(&mut self) -> usize {
+        self.trim_memory()
+    }
+
+    fn stats(&self) -> oktin_backend::BackendStats {
+        let kv_bytes = self.kv_cache_bytes() as u64;
+        let total = self.total_vram_bytes() as u64;
+        oktin_backend::BackendStats {
+            active_kv_bytes: kv_bytes,
+            weights_bytes: total.saturating_sub(kv_bytes),
+            gpu_layers: self.layers.len(),
+            cpu_layers: self.cpu_layers.len(),
+        }
+    }
+}

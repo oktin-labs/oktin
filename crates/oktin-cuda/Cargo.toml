@@ -7,10 +7,12 @@ description = "Clean-room CUDA backend for Oktin targeting NVIDIA GPUs (sm_75+) 
 
 [features]
 default = []
-cuda = ["dep:oktin-core", "dep:oktin-scheduler", "dep:rayon"]
+cuda = ["dep:oktin-backend", "dep:oktin-core", "dep:oktin-protocol", "dep:oktin-scheduler", "dep:rayon"]
 nvrtc = ["cuda"]
 
 [dependencies]
+oktin-backend = { path = "../oktin-backend", optional = true }
 oktin-core = { path = "../oktin-core", optional = true }
+oktin-protocol = { path = "../oktin-protocol", optional = true }
 oktin-scheduler = { path = "../oktin-scheduler", optional = true }
 rayon = { version = "1.10", optional = true }

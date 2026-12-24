@@ -1692,6 +1692,61 @@ impl CpuResidentEngine {
     }
 }
 
+impl oktin_backend::ComputeBackend for CpuResidentEngine {
+    fn backend_name(&self) -> &'static str {
+        "cpu"
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+        if tokens.is_empty() {
+            return Err(oktin_protocol::EngineError::new(
+                "empty_prompt",
+                "prefill requires at least 1 token",
+            ));
+        }
+        self.clear_kv();
+        Ok(self.forward_logits(tokens, 0))
+    }
+
+    fn decode_step(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+    ) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+        Ok(self.forward_logits(&[token_id], pos))
+    }
+
+    fn kv_alloc(&mut self, seq_len: usize) -> Result<usize, oktin_protocol::EngineError> {
+        if seq_len > self.cfg.max_seq {
+            return Err(oktin_protocol::EngineError::new(
+                "kv_overflow",
+                format!(
+                    "requested seq_len {seq_len} exceeds max_seq {}",
+                    self.cfg.max_seq
+                ),
+            ));
+        }
+        let kv_dim = self.cfg.kv_dim;
+        Ok(self.layers.len() * seq_len * kv_dim * 4)
+    }
+
+    fn trim(&mut self) -> usize {
+        let before = self.memory_bytes();
+        self.clear_kv();
+        before.saturating_sub(self.memory_bytes())
+    }
+
+    fn stats(&self) -> oktin_backend::BackendStats {
+        oktin_backend::BackendStats {
+            active_kv_bytes: (self.layers.len() * self.cached_tokens.len() * self.cfg.kv_dim * 4)
+                as u64,
+            weights_bytes: self.memory_bytes() as u64,
+            gpu_layers: 0,
+            cpu_layers: self.layers.len(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

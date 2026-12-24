@@ -225,4 +225,14 @@ mod tests {
             oktin_engine_free(std::ptr::null_mut());
         }
     }
+
+    #[test]
+    fn test_ffi_load_missing_model_returns_null() {
+        let missing = std::ffi::CString::new("/nonexistent/oktin-model").expect("cstr");
+        let dev = std::ffi::CString::new("cpu").expect("cstr");
+        let kv = std::ffi::CString::new("k8v4").expect("cstr");
+        unsafe {
+            assert!(oktin_engine_load(missing.as_ptr(), dev.as_ptr(), kv.as_ptr()).is_null());
+        }
+    }
 }

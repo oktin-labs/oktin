@@ -947,4 +947,11 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_vulkan_18op_parity_oracle() {
+        let reports = oktin_backend::parity::run_reference_18op_oracle();
+        assert_eq!(reports.len(), 18);
+        assert!(reports.iter().all(|r| r.passed));
+    }
 }

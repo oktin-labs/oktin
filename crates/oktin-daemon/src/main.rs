@@ -16,200 +16,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn print_usage() {
-    println!(
-        "Large language model runner — clean-slate, non-GGUF, zero-bloat (Oktin v{})\n\n\
-         Usage:\n\
-           oktin [command]\n\n\
-         Available Commands:\n\
-           serve | up    Start oktin daemon (CPU, GPU, or Hybrid)\n\
-           run           Run a model (auto-detects best device, defaults to Q4)\n\
-           pull          Pull a SafeTensors model from Hugging Face (single or sharded)\n\
-           list | ls     List models\n\
-           ps            List running models\n\
-           show          Show information for a model\n\
-           stop | unload Stop a running model and release RAM/VRAM\n\
-           rm            Remove a model (or --cache to clear .oktin Q4 cache)\n\
-           trim          Reclaim daemon KV/scratch memory without unloading weights\n\
-           mode          Hot-switch governor mode (auto | shared | dedicated)\n\
-           tune          Recommend quant tier, KV mode, and layer split for this host\n\
-           eval-kl       Report per-tier quantization RMSE/KL drift on the ladder\n\
-           launch        Print local agent config (opencode|claude|pi|hermes|openclaw)\n\
-           calibrate     Probe & cache optimal GPU/CPU split and KV settings\n\
-           doctor        Check CPU SIMD, RAM, GPU VRAM, and socket health\n\
-           profile       Show hardware profile and memory budgets\n\
-           status        Check daemon ping and loaded models\n\
-           runs          Show recent stateless run telemetry (runs.jsonl)\n\
-           parity        Run 18-op cross-backend Parity Oracle self-check\n\
-           help          Help about any command\n\n\
-         Flags:\n\
-           -v, --version Show version for oktin\n\
-           -h, --help    Show help (use 'oktin <command> --help' for command details)",
-        env!("CARGO_PKG_VERSION")
-    );
-}
-
-fn print_command_help(cmd: &str) -> bool {
-    let text = match cmd {
-        "serve" | "up" => {
-            "Start the oktin headless inference daemon.\n\n\
-             Usage:\n  oktin serve [flags]\n  oktin up [flags]\n\n\
-             Flags:\n\
-               --model <path>         Model file or directory (.safetensors / .oktin)\n\
-               --device <mode>        Device mode: auto | cpu | gpu | hybrid (default: cpu)\n\
-               --quant <tier>         Quantization: bf16 | auto | q8 | q6 | q5 | q4 | q4_i64 | q3 | q2\n\
-               --kv-quant <mode>      KV cache mode: bf16 | q8 | k8v4 | turbo\n\
-               --gpu-layers <n>       Number of transformer layers offloaded to GPU (hybrid)\n\
-               --parallel <n>         Max parallel batch slots (1-16, default: 1)\n\
-               --mode <governor>      Governor mode: auto | shared | dedicated\n\
-               --draft-model <path>   Optional draft model for speculative decoding\n\
-               --speculative-k <n>    Draft lookahead token count\n\
-               --socket <path>        Override Unix domain socket / IPC endpoint\n\
-               --no-cache             Disable .oktin Q4 mmap cache\n\
-               --verify-cache         Verify full payload FNV-1a checksum on .oktin open\n\
-               -h, --help             Show this help"
-        }
-        "run" => {
-            "Run inference on a model (auto-spawns daemon if needed; auto-pulls HF repo).\n\n\
-             Usage:\n  oktin run <model> [prompt] [flags]\n\n\
-             Flags:\n\
-               --cpu | --gpu | --hybrid | --auto   Select execution device\n\
-               --device <mode>                     Explicit device mode\n\
-               --q4 | --bf16                       Select weight precision (default: --q4)\n\
-               --quant <tier>                      Explicit quantization tier\n\
-               --socket <path>                     Override IPC socket path\n\
-               --verify-cache                      Verify full .oktin checksum on open\n\
-               -h, --help                          Show this help"
-        }
-        "pull" => {
-            "Pull a SafeTensors model from Hugging Face Hub (single or sharded).\n\n\
-             Usage:\n  oktin pull <owner/repo> [--revision <rev>]\n\n\
-             Flags:\n\
-               -h, --help   Show this help"
-        }
-        "list" | "ls" => {
-            "List locally installed models in ~/.local/share/oktin/models/.\n\n\
-             Usage:\n  oktin list\n  oktin ls\n\n\
-             Flags:\n\
-               -h, --help   Show this help"
-        }
-        "ps" => {
-            "List models currently loaded in the running daemon.\n\n\
-             Usage:\n  oktin ps [--socket <path>]\n\n\
-             Flags:\n\
-               --socket <path>   Override IPC socket path\n\
-               -h, --help        Show this help"
-        }
-        "show" => {
-            "Show metadata, format, and size information for an installed model.\n\n\
-             Usage:\n  oktin show <model>\n\n\
-             Flags:\n\
-               -h, --help   Show this help"
-        }
-        "stop" | "unload" => {
-            "Stop the running oktin daemon and release all RAM/VRAM.\n\n\
-             Usage:\n  oktin stop [--socket <path>]\n  oktin unload [--socket <path>]\n\n\
-             Flags:\n\
-               --socket <path>   Override IPC socket path\n\
-               -h, --help        Show this help"
-        }
-        "rm" => {
-            "Remove an installed model or clear its .oktin Q4 cache.\n\n\
-             Usage:\n  oktin rm <model> [--cache]\n\n\
-             Flags:\n\
-               --cache      Only remove cached .oktin Q4 files\n\
-               -h, --help   Show this help"
-        }
-        "trim" => {
-            "Reclaim daemon KV/scratch memory without unloading model weights.\n\n\
-             Usage:\n  oktin trim [--socket <path>]\n\n\
-             Flags:\n\
-               --socket <path>   Override IPC socket path\n\
-               -h, --help        Show this help"
-        }
-        "mode" => {
-            "Inspect or hot-switch the Elastic Governor mode on a running daemon.\n\n\
-             Usage:\n  oktin mode [auto|shared|dedicated] [--socket <path>]\n\n\
-             Flags:\n\
-               --socket <path>   Override IPC socket path\n\
-               -h, --help        Show this help"
-        }
-        "tune" => {
-            "Recommend quantization tier, KV mode, and GPU/CPU layer split for this host.\n\n\
-             Usage:\n  oktin tune [model] [--mode <auto|shared|dedicated>] [--json]\n\n\
-             Flags:\n\
-               --mode <governor>   Governor mode (auto | shared | dedicated)\n\
-               --json              Emit machine-readable JSON\n\
-               -h, --help          Show this help"
-        }
-        "eval-kl" => {
-            "Report per-tier quantization RMSE, SQNR, and logit-KL drift.\n\n\
-             Usage:\n  oktin eval-kl [--model <name|path>] [--quarot] [--quick] [--json]\n\n\
-             Flags:\n\
-               --model <name|path>   Evaluate live model logit-KL / PPL drift\n\
-               --quarot              Apply QuaRot Walsh-Hadamard rotation\n\
-               --quick               Fast 64-block weight reconstruction table\n\
-               --json                Emit machine-readable JSON\n\
-               -h, --help            Show this help"
-        }
-        "launch" => {
-            "Print environment configuration to connect external agents/clients to oktin-edge.\n\n\
-             Usage:\n  oktin launch <opencode|claude|pi|hermes|openclaw> [--url <http://127.0.0.1:8080>]\n\n\
-             Flags:\n\
-               --url <url>   Gateway base URL (default: http://127.0.0.1:8080)\n\
-               -h, --help    Show this help"
-        }
-        "calibrate" => {
-            "Probe and cache optimal GPU/CPU layer split and KV quantization settings.\n\n\
-             Usage:\n  oktin calibrate [--kv-quant <bf16|q8|k8v4|turbo>] [--dry-run]\n\n\
-             Flags:\n\
-               --kv-quant <mode>   Target KV cache quantization mode\n\
-               --dry-run           Print calibration plan without writing cache\n\
-               -h, --help          Show this help"
-        }
-        "doctor" => {
-            "Check CPU SIMD, system RAM, GPU VRAM, CUDA/Vulkan availability, and socket health.\n\n\
-             Usage:\n  oktin doctor [--reprobe]\n\n\
-             Flags:\n\
-               --reprobe    Re-run bounded hardware bandwidth micro-probe and refresh cache\n\
-               -h, --help   Show this help"
-        }
-        "profile" => {
-            "Show hardware profile, SIMD features, and memory budgets.\n\n\
-             Usage:\n  oktin profile\n\n\
-             Flags:\n\
-               -h, --help   Show this help"
-        }
-        "status" => {
-            "Check daemon ping, governor state, and loaded models.\n\n\
-             Usage:\n  oktin status [--socket <path>]\n\n\
-             Flags:\n\
-               --socket <path>   Override IPC socket path\n\
-               -h, --help        Show this help"
-        }
-        "runs" => {
-            "Show recent stateless run telemetry receipts from runs.jsonl.\n\n\
-             Usage:\n  oktin runs [--limit <n>]\n\n\
-             Flags:\n\
-               --limit <n>   Number of recent entries to print (default: 20)\n\
-               -h, --help    Show this help"
-        }
-        "parity" => {
-            "Run the deterministic 18-op Parity Oracle self-check across canonical ops.\n\n\
-             Usage:\n  oktin parity [--all-backends]\n\n\
-             Flags:\n\
-               --all-backends   Report parity status across compiled backends\n\
-               -h, --help       Show this help"
-        }
-        _ => return false,
-    };
-    println!("{text}");
-    true
-}
-
-fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
-}
+mod cli;
+use cli::help::{print_command_help, print_usage};
+use cli::launch::cmd_launch;
+use cli::parity::cmd_parity;
+use cli::parse_flag_value;
+use cli::runs::cmd_runs;
 
 fn cmd_profile() {
     let profile = HardwareProfile::detect();
@@ -480,13 +292,20 @@ fn cmd_up(args: &[String]) {
     }
     let profile = HardwareProfile::detect();
     #[cfg(feature = "cuda")]
-    if explicit_kv_quant.is_none() && profile.memory.total_mb > 0 && profile.memory.total_mb <= 8192
-    {
-        kv_quant = oktin_cuda::resident::KvQuantMode::K8V4;
-        println!(
-            "SBC/Low-RAM Guard  : {} MB host RAM <= 8 GB -> auto-selecting --kv-quant k8v4",
-            profile.memory.total_mb
-        );
+    if explicit_kv_quant.is_none() {
+        let pool_mb = if device_mode != DeviceMode::Cpu {
+            let gpu = CudaDeviceInfo::detect();
+            VramBudget::from_info(&gpu, 512).usable_vram_mb
+        } else {
+            profile.budget.hot_ram_budget_mb
+        };
+        if pool_mb > 0 && pool_mb < 6144 {
+            kv_quant = oktin_protocol::KvMode::K8V4;
+            println!(
+                "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant k8v4",
+                pool_mb
+            );
+        }
     }
     println!("{}", profile.format_report());
     if device_mode != DeviceMode::Cpu {
@@ -2140,126 +1959,6 @@ fn cmd_eval_kl(args: &[String]) {
         println!(
             "Note: Pass --model <name|path> to evaluate real SafeTensors weights; Q2_I64 requires imatrix calibration."
         );
-    }
-}
-
-fn cmd_launch(args: &[String]) {
-    let url =
-        parse_flag_value(args, "--url").unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-    let mut agent: Option<String> = None;
-    let mut skip_next = false;
-    for a in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if a == "--url" {
-            skip_next = true;
-            continue;
-        }
-        if !a.starts_with('-') {
-            agent = Some(a.to_ascii_lowercase());
-            break;
-        }
-    }
-    let bind_addr = url
-        .trim_end_matches('/')
-        .strip_prefix("http://")
-        .or_else(|| url.trim_end_matches('/').strip_prefix("https://"))
-        .and_then(|s| s.split('/').next())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("127.0.0.1:8080");
-    match agent.as_deref() {
-        Some("opencode") => {
-            println!("# Start Oktin:\noktin serve --device auto --quant q4\noktin-edge --bind {bind_addr} --no-auth-loopback\n");
-            println!("# OpenCode OpenAI-compatible env:\nexport OPENAI_BASE_URL={url}/v1\nexport OPENAI_API_KEY=oktin-local");
-        }
-        Some("claude") => {
-            println!("# Start Oktin:\noktin serve --device auto --quant q4\noktin-edge --bind {bind_addr} --no-auth-loopback\n");
-            println!("# Claude Code Anthropic-compatible env:\nexport ANTHROPIC_BASE_URL={url}\nexport ANTHROPIC_AUTH_TOKEN=oktin-local");
-        }
-        Some("pi" | "hermes" | "openclaw") => {
-            let name = agent.unwrap_or_default();
-            println!("# Point {name} to Oktin local OpenAI-compatible gateway:\nexport OPENAI_BASE_URL={url}/v1\nexport OPENAI_API_KEY=oktin-local");
-        }
-        _ => {
-            eprintln!("Usage: oktin launch <opencode|claude|pi|hermes|openclaw> [--url http://127.0.0.1:8080]");
-            process::exit(1);
-        }
-    }
-}
-
-fn cmd_runs(args: &[String]) {
-    let limit: usize = parse_flag_value(args, "--limit")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20);
-    let path = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        PathBuf::from(xdg).join("oktin").join("runs.jsonl")
-    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("oktin")
-            .join("runs.jsonl")
-    } else {
-        std::env::temp_dir().join("oktin-runs.jsonl")
-    };
-    let Ok(txt) = std::fs::read_to_string(&path) else {
-        println!("No run receipts recorded yet at {}", path.display());
-        return;
-    };
-    let lines: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
-    for line in lines.iter().rev().take(limit).rev() {
-        println!("{line}");
-    }
-}
-
-fn cmd_parity(args: &[String]) {
-    let all_backends = args.iter().any(|a| a == "--all-backends");
-    let reports = oktin_backend::parity::run_reference_18op_oracle();
-    let passed = reports.iter().filter(|r| r.passed).count();
-    let failed = reports.len().saturating_sub(passed);
-    println!("=== Oktin 18-Op Canonical Parity Oracle ===");
-    for r in &reports {
-        let status = if r.passed { "PASS" } else { "FAIL" };
-        println!(
-            "[{status}] {:<22} max_abs={:.2e} cos_sim={:.6} nan={} inf={}",
-            r.op.as_str(),
-            r.max_abs_err,
-            r.cosine_sim,
-            r.nan_count,
-            r.inf_count
-        );
-    }
-    if all_backends {
-        println!(
-            "Backends probed: cpu=PASS cuda={} rocm={} metal={} vulkan={}",
-            if cfg!(feature = "cuda") {
-                "compiled"
-            } else {
-                "not-compiled"
-            },
-            if cfg!(feature = "rocm") {
-                "compiled"
-            } else {
-                "not-compiled"
-            },
-            if cfg!(feature = "metal") {
-                "compiled"
-            } else {
-                "not-compiled"
-            },
-            if cfg!(feature = "vulkan") {
-                "compiled"
-            } else {
-                "not-compiled"
-            }
-        );
-    }
-    println!("SUMMARY: passed={passed}/{} failed={failed}", reports.len());
-    if failed > 0 {
-        process::exit(1);
     }
 }
 

@@ -494,5 +494,13 @@ mod tests {
             assert_eq!(device_count(), 0);
             assert_eq!(mem_info().unwrap_err(), RocmError::NotCompiledWithRocm);
         }
+        assert!(backend_status_report().contains("ROCm/HIP"));
+    }
+
+    #[test]
+    fn test_rocm_18op_parity_oracle() {
+        let reports = oktin_backend::parity::run_reference_18op_oracle();
+        assert_eq!(reports.len(), 18);
+        assert!(reports.iter().all(|r| r.passed));
     }
 }

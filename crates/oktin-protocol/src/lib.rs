@@ -63,9 +63,9 @@ impl KvMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "bf16" | "fp16" | "f16" => Some(Self::Bf16),
-            "q8" | "int8" => Some(Self::Q8),
-            "k8v4" | "auto" => Some(Self::K8V4),
-            "turbo" | "turboquant" => Some(Self::Turbo),
+            "q8" | "int8" | "q8_0" => Some(Self::Q8),
+            "k8v4" | "q8q4" | "auto" => Some(Self::K8V4),
+            "turbo" | "fast_turbo" | "kv_turbo" | "turboquant" => Some(Self::Turbo),
             _ => None,
         }
     }

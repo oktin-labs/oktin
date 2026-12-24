@@ -10,8 +10,10 @@ default = []
 quant-e8p = ["oktin-quant/quant-e8p"]
 
 [dependencies]
+oktin-backend = { path = "../oktin-backend" }
 oktin-hw = { path = "../oktin-hw" }
 oktin-kv = { path = "../oktin-kv" }
 oktin-loader = { path = "../oktin-loader" }
+oktin-protocol = { path = "../oktin-protocol" }
 oktin-quant = { path = "../oktin-quant" }
 rayon = "1.10"

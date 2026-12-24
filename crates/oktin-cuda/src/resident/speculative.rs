@@ -59,8 +59,16 @@ impl ResidentCudaEngine {
             let cap = m.max(9);
             self.verify_logits = Some((cap, DeviceBuf::alloc(cap * self.cfg.vocab * 4)?));
         }
-        let b_logits_ptr = self.verify_logits.as_ref().unwrap().1.as_f32_ptr();
-        let sc = self.prefill_scratch.as_ref().unwrap();
+        let b_logits_ptr = self
+            .verify_logits
+            .as_ref()
+            .ok_or(CudaError::KernelError(-1))?
+            .1
+            .as_f32_ptr();
+        let sc = self
+            .prefill_scratch
+            .as_ref()
+            .ok_or(CudaError::KernelError(-1))?;
         let cfg = &self.cfg;
         let can_dp4a_hidden = cfg.hidden.is_multiple_of(64);
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);

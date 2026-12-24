@@ -157,4 +157,27 @@ mod tests {
         assert!(fallback.to_string_lossy().contains("unknown-"));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_nvrtc_runtime_probe_and_cache_hit() {
+        let _avail = is_nvrtc_runtime_available();
+        #[cfg(all(unix, feature = "nvrtc"))]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "oktin-nvrtc-cache-hit-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let src = "extern \"C\" __global__ void noop() {}";
+            let p = ptx_cache_path(&dir, "sm_86", src.as_bytes());
+            save_cached_ptx(&p, b".version 8.0\n").expect("save");
+            let hit = compile_to_ptx_cached(&dir, "sm_86", src).expect("cache hit");
+            assert_eq!(hit, b".version 8.0\n");
+            let miss = compile_to_ptx_cached(&dir, "sm_99", src);
+            assert!(miss.is_err());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }

@@ -75,34 +75,38 @@ dependencies = [
 
 [[package]]
 name = "oktin-backend"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oktin-protocol",
 ]
 
 [[package]]
 name = "oktin-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "oktin-backend",
  "oktin-hw",
  "oktin-kv",
  "oktin-loader",
+ "oktin-protocol",
  "oktin-quant",
  "rayon",
 ]
 
 [[package]]
 name = "oktin-cuda"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "oktin-backend",
  "oktin-core",
+ "oktin-protocol",
  "oktin-scheduler",
  "rayon",
 ]
 
 [[package]]
 name = "oktin-daemon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oktin-backend",
  "oktin-core",
@@ -121,14 +125,14 @@ dependencies = [
 
 [[package]]
 name = "oktin-edge"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oktin-ipc",
 ]
 
 [[package]]
 name = "oktin-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oktin-core",
  "oktin-cuda",
@@ -144,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "oktin-ffi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oktin-engine",
  "oktin-protocol",
@@ -152,26 +156,26 @@ dependencies = [
 
 [[package]]
 name = "oktin-hw"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "oktin-ipc"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "oktin-kv"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "oktin-loader"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "memmap2",
 ]
 
 [[package]]
 name = "oktin-metal"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oktin-backend",
  "oktin-protocol",
@@ -179,15 +183,15 @@ dependencies = [
 
 [[package]]
 name = "oktin-protocol"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "oktin-quant"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "oktin-rocm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oktin-backend",
  "oktin-protocol",
@@ -195,18 +199,18 @@ dependencies = [
 
 [[package]]
 name = "oktin-scheduler"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "oktin-tokenizer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oktin-loader",
 ]
 
 [[package]]
 name = "oktin-vulkan"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ash",
  "oktin-backend",

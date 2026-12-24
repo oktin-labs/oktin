@@ -113,7 +113,17 @@ Enforced as a strict monotonic DAG by [`crates/oktin-engine/tests/workspace_dag.
 | **1 — Data & Contract** | `oktin-loader`, `oktin-tokenizer`, `oktin-backend` | Lazy-open `.oktin` v2 / SafeTensors `mmap`, pure BPE tokenizer, 18-op `ComputeBackend` trait & Parity Oracle |
 | **2 — Backends** | `oktin-core` (CPU), `oktin-cuda`, `oktin-rocm`, `oktin-metal`, `oktin-vulkan` | SIMD CPU engine, modular CUDA (+ `nvrtc` probe), ROCm/HIP, Metal, FP64-free Vulkan 1.3 |
 | **3 — Orchestration** | `oktin-scheduler`, `oktin-engine` | RAII `BatchScheduler`, stage-specific Hybrid DP + multi-GPU slicer, Rust SDK |
-| **4 — Surfaces** | `oktin-ipc`, `oktin-daemon`, `oktin-ffi`, `sidecars/oktin-edge` | `0600` UDS / loopback IPC, `oktin` CLI/daemon, C-ABI, OpenAI/Anthropic gateway |
+| **4 — Surfaces** | `oktin-ipc`, `oktin-daemon`, `oktin-ffi`, `sidecars/oktin-edge` | `0600` UDS / loopback IPC, `oktin` CLI/daemon (`cli/` modules), C-ABI, OpenAI/Anthropic gateway |
+
+### Backend Validation Status
+
+| Backend | Crate | Status |
+| :--- | :--- | :--- |
+| **CPU (SIMD + scalar)** | `oktin-core` | Implemented, tested, **hardware-validated** (`x86_64` AVX-512/AVX2) |
+| **NVIDIA CUDA** | `oktin-cuda` | Implemented, tested, **hardware-validated** (`RTX 3050`, `Q4_G64`, `k8v4`) |
+| **Vulkan 1.3** | `oktin-vulkan` | Implemented, compiled (`--features vulkan`), Parity Oracle tested; full 18-op SPIR-V shaders pending |
+| **AMD ROCm / HIP** | `oktin-rocm` | Implemented, compiled, Parity Oracle tested; awaiting physical AMD GPU run |
+| **Apple Metal** | `oktin-metal` | Implemented, CI-compiled (`macos-latest`), Parity Oracle tested; awaiting Apple Silicon run |
 
 ---
 

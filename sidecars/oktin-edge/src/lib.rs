@@ -107,7 +107,7 @@ impl CommercialGateway {
     }
 
     pub fn check_rate_limit(&self, tenant_id: &str, rps: f64) -> bool {
-        let mut buckets = self.buckets.lock().expect("mutex lock");
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let bucket = buckets
             .entry(tenant_id.to_string())
             .or_insert_with(|| TokenBucket::new(rps));
@@ -121,7 +121,7 @@ impl CommercialGateway {
         cached: u64,
         output: u64,
     ) -> TenantUsage {
-        let mut map = self.metering.lock().expect("mutex lock");
+        let mut map = self.metering.lock().unwrap_or_else(|e| e.into_inner());
         let usage = map.entry(tenant.tenant_id.clone()).or_default();
         usage.total_requests += 1;
         usage.prompt_tokens += prompt;
@@ -138,7 +138,7 @@ impl CommercialGateway {
     pub fn get_tenant_metering(&self, tenant_id: &str) -> Option<TenantUsage> {
         self.metering
             .lock()
-            .expect("mutex lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(tenant_id)
             .cloned()
     }
