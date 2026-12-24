@@ -3,6 +3,8 @@
 //! Designed so aborted/cancelled/failed requests **never** leak a slot (anti-ballooning)
 //! and tenants share capacity fairly in round-robin order.
 
+pub mod hybrid_dp;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -152,5 +154,39 @@ mod tests {
         assert_eq!(st.total_admitted, 3);
         assert_eq!(st.total_completed, 3);
         assert_eq!(st.total_rejected, 1);
+    }
+
+    #[test]
+    fn chaos_09_continuous_batch_cancellation_zero_leaks() {
+        let sched = BatchScheduler::new(4, 16);
+        let started = std::time::Instant::now();
+        for i in 0..8 {
+            sched
+                .enqueue(BatchTicket {
+                    request_id: format!("cancel-{i}"),
+                    tenant_id: format!("t-{}", i % 3),
+                    prompt_tokens: 128,
+                    max_new_tokens: 256,
+                })
+                .expect("enqueue");
+        }
+        let mut guards = sched.admit_next_batch();
+        assert_eq!(guards.len(), 4);
+        // Simulate staggered mid-prefill cancels
+        guards.remove(1);
+        guards.remove(0);
+        let more = sched.admit_next_batch();
+        assert_eq!(more.len(), 2);
+        drop(guards);
+        drop(more);
+        let final_batch = sched.admit_next_batch();
+        assert_eq!(final_batch.len(), 2);
+        drop(final_batch);
+        assert!(started.elapsed().as_millis() < 50);
+        let st = sched.stats();
+        assert_eq!(st.active_slots, 0);
+        assert_eq!(st.queued, 0);
+        assert_eq!(st.total_admitted, 8);
+        assert_eq!(st.total_completed, 8);
     }
 }

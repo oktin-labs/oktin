@@ -1,9 +1,10 @@
-//! Unified execution backend trait for Oktin.
+//! Canonical 18-op kernel parity contract, Parity Oracle, and shared math for Oktin.
 //!
 //! All execution backends (`cpu`, `cuda`, `vulkan`, `metal`, `rocm`) implement
 //! [`ComputeBackend`] so the scheduler and engine remain 100% backend-agnostic.
 
 pub mod math;
+pub mod parity;
 
 use oktin_protocol::EngineError;
 
@@ -23,6 +24,75 @@ impl Default for BackendLoadConfig {
             kv_quant: "auto".to_string(),
             gpu_layer_limit: None,
             deterministic: false,
+        }
+    }
+}
+
+/// The 18 canonical operators required across all backends for parity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CanonicalOp {
+    EmbedLookup,
+    RmsNorm,
+    ResidualAddRmsNorm,
+    QuantizeActQ8,
+    GemvQuant,
+    GemmPrefill,
+    QkvProjFused,
+    SwiGluFused,
+    RopeApply,
+    KvAppend,
+    AttentionDecode,
+    AttentionPrefill,
+    MlaAbsorbKv,
+    MoeRouteGather,
+    LogitsProj,
+    RepPenalty,
+    ArgmaxSample,
+    DeviceSyncAndMem,
+}
+
+impl CanonicalOp {
+    pub const ALL: [CanonicalOp; 18] = [
+        Self::EmbedLookup,
+        Self::RmsNorm,
+        Self::ResidualAddRmsNorm,
+        Self::QuantizeActQ8,
+        Self::GemvQuant,
+        Self::GemmPrefill,
+        Self::QkvProjFused,
+        Self::SwiGluFused,
+        Self::RopeApply,
+        Self::KvAppend,
+        Self::AttentionDecode,
+        Self::AttentionPrefill,
+        Self::MlaAbsorbKv,
+        Self::MoeRouteGather,
+        Self::LogitsProj,
+        Self::RepPenalty,
+        Self::ArgmaxSample,
+        Self::DeviceSyncAndMem,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmbedLookup => "embed_lookup",
+            Self::RmsNorm => "rmsnorm",
+            Self::ResidualAddRmsNorm => "residual_add_rmsnorm",
+            Self::QuantizeActQ8 => "quantize_act_q8",
+            Self::GemvQuant => "gemv_quant",
+            Self::GemmPrefill => "gemm_prefill",
+            Self::QkvProjFused => "qkv_proj_fused",
+            Self::SwiGluFused => "swiglu_fused",
+            Self::RopeApply => "rope_apply",
+            Self::KvAppend => "kv_append",
+            Self::AttentionDecode => "attention_decode",
+            Self::AttentionPrefill => "attention_prefill",
+            Self::MlaAbsorbKv => "mla_absorb_kv",
+            Self::MoeRouteGather => "moe_route_gather",
+            Self::LogitsProj => "logits_proj",
+            Self::RepPenalty => "rep_penalty",
+            Self::ArgmaxSample => "argmax_sample",
+            Self::DeviceSyncAndMem => "device_sync_and_mem",
         }
     }
 }
@@ -55,6 +125,11 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Returns current backend memory & layer placement statistics.
     fn stats(&self) -> BackendStats;
+
+    /// Returns which canonical ops are supported (default: all 18 via native or safe fallback rung).
+    fn supported_ops(&self) -> &'static [CanonicalOp] {
+        &CanonicalOp::ALL
+    }
 }
 
 #[cfg(test)]
@@ -98,5 +173,6 @@ mod tests {
         assert_eq!(backend.decode_step(2, 2).unwrap().len(), 4);
         assert_eq!(backend.trim(), 0);
         assert_eq!(backend.stats().cpu_layers, 1);
+        assert_eq!(backend.supported_ops().len(), 18);
     }
 }

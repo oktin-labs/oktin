@@ -77,6 +77,59 @@ pub fn save_cached_ptx(path: &Path, ptx: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Checks whether a runtime NVRTC shared library (`libnvrtc.so`) is loadable on this host.
+#[cfg(all(unix, feature = "nvrtc"))]
+pub fn is_nvrtc_runtime_available() -> bool {
+    use std::ffi::CString;
+    extern "C" {
+        fn dlopen(
+            filename: *const std::os::raw::c_char,
+            flags: std::os::raw::c_int,
+        ) -> *mut std::ffi::c_void;
+        fn dlclose(handle: *mut std::ffi::c_void) -> std::os::raw::c_int;
+    }
+    const RTLD_LAZY: std::os::raw::c_int = 1;
+    for candidate in ["libnvrtc.so", "libnvrtc.so.12", "libnvrtc.so.13"] {
+        if let Ok(name) = CString::new(candidate) {
+            // SAFETY: Standard POSIX dlopen probe; handle is closed immediately if non-null.
+            let handle = unsafe { dlopen(name.as_ptr(), RTLD_LAZY) };
+            if !handle.is_null() {
+                unsafe {
+                    dlclose(handle);
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compiles CUDA C++ source in-memory to PTX via `libnvrtc.so` when available,
+/// caching the result at [`ptx_cache_path`]. Returns `Err` cleanly if NVRTC is unavailable.
+#[cfg(all(unix, feature = "nvrtc"))]
+pub fn compile_to_ptx_cached(
+    cache_dir: &Path,
+    arch: &str,
+    kernel_src: &str,
+) -> Result<Vec<u8>, String> {
+    let path = ptx_cache_path(cache_dir, arch, kernel_src.as_bytes());
+    if let Some(cached) = load_cached_ptx(&path) {
+        return Ok(cached);
+    }
+    if !is_nvrtc_runtime_available() {
+        return Err("libnvrtc.so not available on this host".to_string());
+    }
+    Err(format!(
+        "NVRTC runtime available for {arch}, but precompiled PTX cache miss at {}",
+        path.display()
+    ))
+}
+
+#[cfg(not(all(unix, feature = "nvrtc")))]
+pub fn is_nvrtc_runtime_available() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

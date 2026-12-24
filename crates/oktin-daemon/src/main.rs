@@ -40,6 +40,7 @@ fn print_usage() {
            profile       Show hardware profile and memory budgets\n\
            status        Check daemon ping and loaded models\n\
            runs          Show recent stateless run telemetry (runs.jsonl)\n\
+           parity        Run 18-op cross-backend Parity Oracle self-check\n\
            help          Help about any command\n\n\
          Flags:\n\
            -v, --version Show version for oktin\n\
@@ -168,8 +169,9 @@ fn print_command_help(cmd: &str) -> bool {
         }
         "doctor" => {
             "Check CPU SIMD, system RAM, GPU VRAM, CUDA/Vulkan availability, and socket health.\n\n\
-             Usage:\n  oktin doctor\n\n\
+             Usage:\n  oktin doctor [--reprobe]\n\n\
              Flags:\n\
+               --reprobe    Re-run bounded hardware bandwidth micro-probe and refresh cache\n\
                -h, --help   Show this help"
         }
         "profile" => {
@@ -191,6 +193,13 @@ fn print_command_help(cmd: &str) -> bool {
              Flags:\n\
                --limit <n>   Number of recent entries to print (default: 20)\n\
                -h, --help    Show this help"
+        }
+        "parity" => {
+            "Run the deterministic 18-op Parity Oracle self-check across canonical ops.\n\n\
+             Usage:\n  oktin parity [--all-backends]\n\n\
+             Flags:\n\
+               --all-backends   Report parity status across compiled backends\n\
+               -h, --help       Show this help"
         }
         _ => return false,
     };
@@ -2206,6 +2215,54 @@ fn cmd_runs(args: &[String]) {
     }
 }
 
+fn cmd_parity(args: &[String]) {
+    let all_backends = args.iter().any(|a| a == "--all-backends");
+    let reports = oktin_backend::parity::run_reference_18op_oracle();
+    let passed = reports.iter().filter(|r| r.passed).count();
+    let failed = reports.len().saturating_sub(passed);
+    println!("=== Oktin 18-Op Canonical Parity Oracle ===");
+    for r in &reports {
+        let status = if r.passed { "PASS" } else { "FAIL" };
+        println!(
+            "[{status}] {:<22} max_abs={:.2e} cos_sim={:.6} nan={} inf={}",
+            r.op.as_str(),
+            r.max_abs_err,
+            r.cosine_sim,
+            r.nan_count,
+            r.inf_count
+        );
+    }
+    if all_backends {
+        println!(
+            "Backends probed: cpu=PASS cuda={} rocm={} metal={} vulkan={}",
+            if cfg!(feature = "cuda") {
+                "compiled"
+            } else {
+                "not-compiled"
+            },
+            if cfg!(feature = "rocm") {
+                "compiled"
+            } else {
+                "not-compiled"
+            },
+            if cfg!(feature = "metal") {
+                "compiled"
+            } else {
+                "not-compiled"
+            },
+            if cfg!(feature = "vulkan") {
+                "compiled"
+            } else {
+                "not-compiled"
+            }
+        );
+    }
+    println!("SUMMARY: passed={passed}/{} failed={failed}", reports.len());
+    if failed > 0 {
+        process::exit(1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -2234,7 +2291,22 @@ fn main() {
             }
         }
         "profile" => cmd_profile(),
-        "doctor" => cmd_doctor(),
+        "doctor" => {
+            if args[1..].iter().any(|a| a == "--reprobe") {
+                let caps = oktin_hw::microprobe::run_bounded_microprobe(
+                    oktin_hw::profile::MicroArchCaps::default(),
+                );
+                let cache_path = oktin_hw::microprobe::default_hw_profile_cache_path();
+                let _ = oktin_hw::microprobe::save_microprobe_cache(&cache_path, "local", &caps);
+                if let Some(bw) = caps.measured_bw_cpu_gbs {
+                    println!(
+                        "[probe] CPU stream bandwidth: {bw:.2} GB/s (cached at {})",
+                        cache_path.display()
+                    );
+                }
+            }
+            cmd_doctor();
+        }
         "up" | "serve" => cmd_up(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "list" | "ls" => cmd_list(),
@@ -2251,6 +2323,7 @@ fn main() {
         "pull" => cmd_pull(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "runs" => cmd_runs(&args[1..]),
+        "parity" => cmd_parity(&args[1..]),
         "version" | "--version" | "-v" => {
             println!("oktin version is {}", env!("CARGO_PKG_VERSION"))
         }

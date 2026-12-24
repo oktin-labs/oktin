@@ -19,6 +19,7 @@ vulkan = ["oktin-vulkan/vulkan"]
 quant-e8p = ["oktin-core/quant-e8p"]
 
 [dependencies]
+oktin-backend = { path = "../oktin-backend" }
 oktin-core = { path = "../oktin-core" }
 oktin-cuda = { path = "../oktin-cuda" }
 oktin-hw = { path = "../oktin-hw" }

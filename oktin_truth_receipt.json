@@ -1,0 +1,331 @@
+{
+  "schema_version": "oktin-truth-receipt-v1",
+  "generated_at_utc": "2026-12-24T02:46:29.281177+00:00",
+  "checker_sha256": "410bf9456a833fa01dbc113cff9bf131b3e9a80c1957ebd753edd007b6b9c937",
+  "host": {
+    "system": "Linux",
+    "release": "7.2.15-76070215-generic",
+    "machine": "x86_64",
+    "python": "3.12.3"
+  },
+  "repo": "/home/alifakbxr/Documents/project-cargo",
+  "strict": false,
+  "summary": {
+    "PASS": 17,
+    "FAIL": 3,
+    "NOT_TESTED": 11,
+    "BLOCKED": 0
+  },
+  "checks": [
+    {
+      "check_id": "T01-01",
+      "gate": "T01",
+      "title": "Git working tree clean",
+      "status": "FAIL",
+      "evidence": "Dirty tree (21 entries): M CHANGELOG.md\n M CONTRIBUTING.md\n M Cargo.lock\n M README.md\n M SECURITY.md\n M crates/oktin-backend/src/lib.rs\n M crates/oktin-cuda/src/nvrtc.rs\n M crates/oktin-daemon/Cargo.toml\n M crates/oktin-daemo",
+      "output_sha256": "1be81b2b4131fc67b03c108fdc0e29868d57f34f3f37102bd387af7f5eefa462",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T01-02",
+      "gate": "T01",
+      "title": "Workspace version == 0.1.1",
+      "status": "PASS",
+      "evidence": "Cargo.toml version=0.1.1",
+      "output_sha256": "11ee23b8fc2fc619d6eab6277adb5a527261067ac01ccfc3e11857f55bf18bcd",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T01-03",
+      "gate": "T01",
+      "title": "Zero leftover 'infera' identifiers",
+      "status": "PASS",
+      "evidence": "0 hits",
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T01-04",
+      "gate": "T01",
+      "title": "Zero forbidden wrapper/Python/Docker execs",
+      "status": "PASS",
+      "evidence": "0 hits",
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T01-05",
+      "gate": "T01",
+      "title": "Zero -march=native leaks in release config (U6)",
+      "status": "PASS",
+      "evidence": "0 hits",
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T02-05",
+      "gate": "T02",
+      "title": "Zero production mocks/placeholders/todo!()",
+      "status": "PASS",
+      "evidence": "0 hits",
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T02-01",
+      "gate": "T02",
+      "title": "cargo fmt --all -- --check",
+      "status": "NOT_TESTED",
+      "evidence": "Skipped (pass --run-cargo to execute)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T02-02",
+      "gate": "T02",
+      "title": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "NOT_TESTED",
+      "evidence": "Skipped (pass --run-cargo to execute)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T02-03",
+      "gate": "T02",
+      "title": "cargo clippy CUDA feature gate",
+      "status": "NOT_TESTED",
+      "evidence": "Skipped (pass --run-cargo to execute)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T02-04",
+      "gate": "T02",
+      "title": "cargo test --workspace",
+      "status": "NOT_TESTED",
+      "evidence": "Skipped (pass --run-cargo to execute)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T03-01",
+      "gate": "T03",
+      "title": "cargo audit --deny warnings",
+      "status": "NOT_TESTED",
+      "evidence": "Pass --run-cargo with cargo-audit installed",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T03-02",
+      "gate": "T03",
+      "title": "cargo deny check",
+      "status": "NOT_TESTED",
+      "evidence": "Pass --run-cargo with cargo-deny installed",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T03-04",
+      "gate": "T03",
+      "title": "oktin.sock permissions == 0600",
+      "status": "NOT_TESTED",
+      "evidence": "No active oktin.sock found",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T03-05",
+      "gate": "T03",
+      "title": "Windows IPC loopback hardening",
+      "status": "PASS",
+      "evidence": "constant_time=True timeout=True cap256=True",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T04-01",
+      "gate": "T04",
+      "title": "Release binary free of Python/cuBLAS/wrapper deps",
+      "status": "NOT_TESTED",
+      "evidence": "Pass --binary ~/.local/bin/oktin on Linux with ldd",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T05-01",
+      "gate": "T05",
+      "title": "CPU temperature < 85\u00b0C",
+      "status": "FAIL",
+      "evidence": "max=88.0\u00b0C across 8 zones",
+      "output_sha256": "",
+      "metric": 88.0,
+      "unit": "C"
+    },
+    {
+      "check_id": "T05-02",
+      "gate": "T05",
+      "title": "GPU temperature < 83\u00b0C & no active throttle",
+      "status": "FAIL",
+      "evidence": "temp=64.0\u00b0C power=11.93W throttle=0x0000000000000001",
+      "output_sha256": "b660854a945b0970da6c8fb18fe1b1bd8665402efa08a811568b484e8f5045f7",
+      "metric": 64.0,
+      "unit": "C"
+    },
+    {
+      "check_id": "T04-03",
+      "gate": "T04",
+      "title": "Idle GPU VRAM <= 10 MiB (check when stopped)",
+      "status": "PASS",
+      "evidence": "memory.used=6 MiB (PASS only when no Oktin model or desktop GPU app is active)",
+      "output_sha256": "",
+      "metric": 6.0,
+      "unit": "MiB"
+    },
+    {
+      "check_id": "T07-03",
+      "gate": "T07",
+      "title": "kv_turbo.rs (Fast-TurboQuant FWHT)",
+      "status": "PASS",
+      "evidence": "exists=True (kv_turbo.rs)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T07-04",
+      "gate": "T07",
+      "title": "kv_sink.rs (StreamingLLM sinks)",
+      "status": "PASS",
+      "evidence": "exists=True (kv_sink.rs)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T07-05",
+      "gate": "T07",
+      "title": "hadamard_quant.rs (QuaRot/QuIP#)",
+      "status": "NOT_TESTED",
+      "evidence": "exists=False (hadamard_quant.rs)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T07-06",
+      "gate": "T07",
+      "title": "moe_cache.rs (HOBBIT/MoE-Infinity)",
+      "status": "PASS",
+      "evidence": "exists=True (moe_cache.rs)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T07-07",
+      "gate": "T07",
+      "title": "flash_stream.rs (LLM in a Flash/PowerInfer-2)",
+      "status": "PASS",
+      "evidence": "exists=True (flash_stream.rs)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T07-08",
+      "gate": "T07",
+      "title": "bitnet_158.rs (native ternary hook)",
+      "status": "PASS",
+      "evidence": "exists=True (bitnet_158.rs)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T08-01",
+      "gate": "T08",
+      "title": "quant_ladder.rs (Q2\u2013Q8 ladder)",
+      "status": "NOT_TESTED",
+      "evidence": "exists=False (quant_ladder.rs)",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T08-03",
+      "gate": "T08",
+      "title": "tests/parity/*.json fixtures present",
+      "status": "PASS",
+      "evidence": "count=2",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T09-01",
+      "gate": "T09",
+      "title": "5-OS CI matrix triggers on push main",
+      "status": "PASS",
+      "evidence": "missing_runners=[] push_main=True",
+      "output_sha256": "0d639661c87d0d7368f423f8b7540ffbca04b53f53d0569393a942bb97668b7d",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T10-03",
+      "gate": "T10",
+      "title": "100% Plain English UI/CLI (0 Indonesian leaks)",
+      "status": "PASS",
+      "evidence": "0 hits",
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T10-04",
+      "gate": "T10",
+      "title": "Monochrome brand (#0E1215/#F3EFE9, no neon green)",
+      "status": "PASS",
+      "evidence": "0 neon hits",
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T10-05",
+      "gate": "T10",
+      "title": "README free of hype/overclaim phrases",
+      "status": "PASS",
+      "evidence": "0 hits",
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "metric": null,
+      "unit": ""
+    },
+    {
+      "check_id": "T06-08",
+      "gate": "T06",
+      "title": "No regression vs baseline receipt",
+      "status": "NOT_TESTED",
+      "evidence": "Pass --baseline prev_receipt.json to enable",
+      "output_sha256": "",
+      "metric": null,
+      "unit": ""
+    }
+  ]
+}

@@ -38,7 +38,9 @@ impl BackendKind {
         match self {
             Self::Cpu => true,
             Self::Cuda => has_cuda,
-            Self::Metal | Self::Vulkan | Self::Rocm => false,
+            Self::Metal => cfg!(target_os = "macos") && MetalPreflight::detect().available,
+            Self::Vulkan => VulkanPreflight::detect().available,
+            Self::Rocm => RocmPreflight::detect().available,
         }
     }
 

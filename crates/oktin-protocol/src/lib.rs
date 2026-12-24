@@ -40,6 +40,88 @@ pub enum TokenEvent {
     Error(EngineError),
 }
 
+/// Canonical KV cache compression mode shared across all backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvMode {
+    Bf16,
+    Q8,
+    #[default]
+    K8V4,
+    Turbo,
+}
+
+impl KvMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8 => "q8",
+            Self::K8V4 => "k8v4",
+            Self::Turbo => "turbo",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "fp16" | "f16" => Some(Self::Bf16),
+            "q8" | "int8" => Some(Self::Q8),
+            "k8v4" | "auto" => Some(Self::K8V4),
+            "turbo" | "turboquant" => Some(Self::Turbo),
+            _ => None,
+        }
+    }
+}
+
+/// Memory/thermal pressure trim level (0 = normal, 4 = reject new requests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum TrimLevel {
+    #[default]
+    L0Normal = 0,
+    L1ShrinkScratch = 1,
+    L2EvictColdKv = 2,
+    L3DowngradeOrUnload = 3,
+    L4RejectNew = 4,
+}
+
+impl TrimLevel {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_pressure(
+        ram_avail_pct: f32,
+        vram_avail_pct: Option<f32>,
+        temp_c: Option<f32>,
+    ) -> Self {
+        let min_mem = match vram_avail_pct {
+            Some(v) => ram_avail_pct.min(v),
+            None => ram_avail_pct,
+        };
+        if min_mem < 5.0 {
+            return Self::L4RejectNew;
+        }
+        if min_mem < 10.0 || temp_c.is_some_and(|t| t >= 92.0) {
+            return Self::L3DowngradeOrUnload;
+        }
+        if min_mem < 18.0 || temp_c.is_some_and(|t| t >= 85.0) {
+            return Self::L2EvictColdKv;
+        }
+        if min_mem < 28.0 || temp_c.is_some_and(|t| t >= 78.0) {
+            return Self::L1ShrinkScratch;
+        }
+        Self::L0Normal
+    }
+}
+
+/// Active ladder rung indices recorded in stateless telemetry receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RungMap {
+    pub prefill: u8,
+    pub unpack: u8,
+    pub kv: u8,
+    pub io: u8,
+    pub scheduler: u8,
+}
+
 /// Honest, stateless run telemetry receipt (suitable for `runs.jsonl`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunReceipt {
@@ -150,6 +232,41 @@ fn escape_json(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chaos_05_memory_pressure_trim_level_sweep() {
+        assert_eq!(
+            TrimLevel::from_pressure(80.0, Some(80.0), Some(55.0)),
+            TrimLevel::L0Normal
+        );
+        assert_eq!(
+            TrimLevel::from_pressure(25.0, None, None),
+            TrimLevel::L1ShrinkScratch
+        );
+        assert_eq!(
+            TrimLevel::from_pressure(15.0, None, None),
+            TrimLevel::L2EvictColdKv
+        );
+        assert_eq!(
+            TrimLevel::from_pressure(8.0, None, None),
+            TrimLevel::L3DowngradeOrUnload
+        );
+        assert_eq!(
+            TrimLevel::from_pressure(3.0, None, None),
+            TrimLevel::L4RejectNew
+        );
+        assert_eq!(
+            TrimLevel::from_pressure(50.0, Some(4.0), None),
+            TrimLevel::L4RejectNew
+        );
+        assert_eq!(
+            TrimLevel::from_pressure(50.0, None, Some(95.0)),
+            TrimLevel::L3DowngradeOrUnload
+        );
+        assert_eq!(KvMode::parse("turbo"), Some(KvMode::Turbo));
+        assert_eq!(KvMode::parse("k8v4"), Some(KvMode::K8V4));
+        assert_eq!(KvMode::parse("invalid"), None);
+    }
 
     #[test]
     fn test_compute_decode_tps_excludes_ttft() {

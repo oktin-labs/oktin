@@ -83,6 +83,77 @@ impl StorageClass {
     }
 }
 
+/// Per-device low-level microarchitecture capabilities (all optional/default false).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MicroArchCaps {
+    pub l2_cache_bytes: Option<usize>,
+    pub bw_plateau_bytes: Option<usize>,
+    pub wave_or_warp_size: u16,
+    pub supports_cp_async: bool,
+    pub supports_tma_wgmma: bool,
+    pub supports_l2_persist: bool,
+    pub supports_native_fp4: bool,
+    pub supports_dp4a: bool,
+    pub supports_mfma_wmma: bool,
+    pub supports_coop_matrix: bool,
+    pub supports_subgroup_shuffle: bool,
+    pub supports_nvrtc_jit: bool,
+    pub metal_recommended_ws_bytes: Option<u64>,
+    pub pcie_gen_lanes: Option<(u8, u8)>,
+    pub rebar_enabled: Option<bool>,
+    // Populated by bounded micro-probe (~/.cache/oktin/hw_profile.json)
+    pub measured_bw_gpu_gbs: Option<f32>,
+    pub measured_bw_cpu_gbs: Option<f32>,
+    pub measured_bw_pcie_h2d_gbs: Option<f32>,
+    pub measured_bw_pcie_d2h_gbs: Option<f32>,
+    pub measured_l2_speedup: Option<f32>,
+    pub measured_prefill_tile_opt: Option<u32>,
+}
+
+/// Parses `/proc/sys/kernel/io_uring_disabled` content safely.
+/// Only `Some(0)` (enabled for all processes) is treated as usable.
+pub fn parse_io_uring_disabled(contents: Option<&str>) -> bool {
+    matches!(contents.and_then(|s| s.trim().parse::<u8>().ok()), Some(0))
+}
+
+/// Detects whether Linux `io_uring` is enabled for unprivileged processes.
+pub fn detect_io_uring_usable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string("/proc/sys/kernel/io_uring_disabled").ok();
+        parse_io_uring_disabled(raw.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Reads the container cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) limit in bytes.
+pub fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        for path in [
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ] {
+            if let Ok(raw) = fs::read_to_string(path) {
+                let s = raw.trim();
+                if s == "max" {
+                    return None;
+                }
+                if let Ok(v) = s.parse::<u64>() {
+                    // Treat absurdly large v1 sentinels (> 1 PiB) as unlimited.
+                    if v > 0 && v < (1u64 << 50) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KernelCaps {
     pub psi: bool,
@@ -91,6 +162,7 @@ pub struct KernelCaps {
     pub o_direct: bool,
     pub f_nocache: bool,
     pub eco_qos: bool,
+    pub seccomp_restricted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -237,8 +309,7 @@ fn detect_kernel_caps(os: OsKind) -> KernelCaps {
     match os {
         OsKind::Linux | OsKind::Android => {
             let psi = Path::new("/proc/pressure/memory").exists();
-            let io_uring =
-                os == OsKind::Linux && Path::new("/proc/sys/kernel/io_uring_disabled").exists();
+            let io_uring = os == OsKind::Linux && detect_io_uring_usable();
             KernelCaps {
                 psi,
                 io_uring,
@@ -246,6 +317,7 @@ fn detect_kernel_caps(os: OsKind) -> KernelCaps {
                 o_direct: true,
                 f_nocache: false,
                 eco_qos: false,
+                seccomp_restricted: false,
             }
         }
         OsKind::MacOs => KernelCaps {
@@ -255,6 +327,7 @@ fn detect_kernel_caps(os: OsKind) -> KernelCaps {
             o_direct: false,
             f_nocache: true,
             eco_qos: true,
+            seccomp_restricted: false,
         },
         OsKind::Windows => KernelCaps {
             psi: false,
@@ -263,6 +336,7 @@ fn detect_kernel_caps(os: OsKind) -> KernelCaps {
             o_direct: true,
             f_nocache: false,
             eco_qos: true,
+            seccomp_restricted: false,
         },
         OsKind::Bsd | OsKind::Other => KernelCaps {
             madvise: true,
@@ -401,6 +475,7 @@ mod tests {
                 o_direct: true,
                 f_nocache: false,
                 eco_qos: false,
+                seccomp_restricted: false,
             },
             page_size,
             fs_sector_size: sector,

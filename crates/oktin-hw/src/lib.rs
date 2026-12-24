@@ -1,5 +1,7 @@
 pub mod backend;
 pub mod governor;
+pub mod microprobe;
+pub mod plan;
 pub mod profile;
 
 use std::fmt;
