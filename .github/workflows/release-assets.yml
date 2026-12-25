@@ -1,0 +1,100 @@
+name: Release Assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and attach pre-built binaries to
+        required: false
+        default: v0.1.2
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: oktin-linux-x86_64.tar.gz
+            features: ""
+            archive: tar
+          - os: ubuntu-24.04-arm
+            asset: oktin-linux-aarch64.tar.gz
+            features: ""
+            archive: tar
+          - os: macos-latest
+            asset: oktin-macos-aarch64.tar.gz
+            features: "--features metal"
+            archive: tar
+          - os: windows-latest
+            asset: oktin-windows-x86_64.zip
+            features: ""
+            archive: zip
+          - os: windows-11-arm
+            asset: oktin-windows-aarch64.zip
+            features: ""
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --release -p oktin-daemon ${{ matrix.features }}
+          cargo build --release -p oktin-edge
+      - name: Package archive (POSIX)
+        if: matrix.archive == 'tar'
+        shell: bash
+        run: |
+          mkdir -p dist stage
+          cp target/release/oktin target/release/oktin-edge LICENSE-MIT LICENSE-APACHE stage/
+          chmod 755 stage/oktin stage/oktin-edge
+          tar -czf "dist/${{ matrix.asset }}" -C stage .
+          rm -rf stage
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item target/release/oktin.exe, target/release/oktin-edge.exe, LICENSE-MIT, LICENSE-APACHE stage/
+          Compress-Archive -Path stage/* -DestinationPath "dist/${{ matrix.asset }}" -Force
+          Remove-Item -Recurse -Force stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release Assets
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum oktin-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "Error: release tag is empty." >&2
+            exit 1
+          fi
+          gh release upload "$TAG" dist/oktin-* dist/SHA256SUMS.txt --clobber
