@@ -2,7 +2,7 @@
 
 **In plain English:** We welcome anyone who wants to make Oktin faster, safer, clearer, or easier to use — whether you are fixing a typo, testing on your laptop, submitting a benchmark receipt, or writing GPU kernels.
 
-Oktin stays focused on one job: a **100% pure, headless LLM inference engine** in Rust.
+Oktin stays focused on one job: a **headless LLM inference engine** (Rust runtime + native GPU kernels).
 
 ## Ground Rules
 
