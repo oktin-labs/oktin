@@ -1,0 +1,32 @@
+name: Hardware Report
+description: Share real-hardware verification output for Oktin (CPU, CUDA, Vulkan, ROCm, Metal)
+labels: ["hardware-report"]
+body:
+  - type: textarea
+    id: hardware
+    attributes:
+      label: System summary (`oktin doctor --reprobe`)
+      description: Paste the output of `oktin doctor --reprobe` (OS, CPU, RAM, GPU, backend).
+    validations:
+      required: true
+  - type: textarea
+    id: parity
+    attributes:
+      label: Parity check (`oktin parity --all-backends`)
+      description: Paste the output of `oktin parity --all-backends`.
+    validations:
+      required: true
+  - type: textarea
+    id: zdr
+    attributes:
+      label: Privacy check (`oktin zdr --check --json`)
+      description: Optional output of `oktin zdr --check --json`.
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes or issues encountered
+      description: Share anything unusual, crashes, or suggestions.
+    validations:
+      required: false

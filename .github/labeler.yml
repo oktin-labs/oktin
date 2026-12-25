@@ -1,0 +1,51 @@
+"backend: cpu":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-core/**"]
+
+"backend: cuda":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-cuda/**"]
+
+"backend: vulkan":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-vulkan/**", "backends/vulkan/**"]
+
+"backend: rocm":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-rocm/**", "backends/rocm/**"]
+
+"backend: metal":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-metal/**", "backends/metal/**"]
+
+"area: loader":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-loader/**"]
+
+"area: quant":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-quant/**"]
+
+"area: kv-cache":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-kv/**"]
+
+"area: sdk-ffi":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-engine/**", "crates/oktin-ffi/**", "examples/wrappers/**"]
+
+"area: edge-api":
+  - changed-files:
+      - any-glob-to-any-file: ["sidecars/oktin-edge/**"]
+
+"area: security-zdr":
+  - changed-files:
+      - any-glob-to-any-file: ["SECURITY.md", "docs/ZDR_POLICY.md", "fuzz/**", "deny.toml"]
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: ["*.md", "docs/**", "assets/**"]
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file: [".github/**"]
