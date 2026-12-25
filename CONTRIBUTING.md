@@ -1,6 +1,6 @@
 # Contributing to Oktin
 
-**In plain English:** We welcome anyone who wants to make Oktin faster, safer, clearer, or easier to use — whether you are fixing a typo, testing on your laptop, submitting a benchmark receipt, or writing GPU kernels.
+We welcome anyone who wants to make Oktin faster, safer, clearer, or easier to use — whether you are fixing a typo, testing on your laptop, submitting a benchmark receipt, or writing GPU kernels.
 
 Oktin stays focused on one job: a **headless LLM inference engine** (Rust runtime + native GPU kernels).
 
@@ -8,7 +8,7 @@ Oktin stays focused on one job: a **headless LLM inference engine** (Rust runtim
 
 - Do **not** add TUI, web UI, chat history, prompt presets, or agent/tool loops to this repository.
 - Do **not** wrap `llama.cpp`, Ollama, vLLM, or copy GPL/AGPL code.
-- Keep CLI output, errors, and docs in clear, plain English.
+- Keep CLI output, errors, and docs in clear, concise English.
 - Keep dependencies strictly one-way (higher tiers may only depend on lower tiers), enforced by `crates/oktin-engine/tests/workspace_dag.rs`.
 
 ## Checks to Run Before Opening a PR

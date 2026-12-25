@@ -1,6 +1,6 @@
 # Security Policy
 
-**In plain English:** Oktin is built to stay on your own computer, refuse unsafe files, verify downloads before installing them, and never leak your prompts. If you find a security issue, please report it privately via GitHub Security Advisories — do **not** open a public issue. Include steps to reproduce, the affected crate/version, and impact.
+Oktin is built to stay on your own computer, refuse unsafe files, verify downloads before installing them, and never leak your prompts. If you find a security issue, please report it privately via GitHub Security Advisories — do **not** open a public issue. Include steps to reproduce, the affected crate/version, and impact.
 
 ## Security Guarantees
 

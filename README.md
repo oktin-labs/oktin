@@ -184,7 +184,7 @@ Every layer only depends on layers below it (enforced automatically by [`crates/
 
 ## Real-World Speed (`v0.1.3`, `RTX 3050 Laptop GPU` 4 GiB, Q4, 3-run median)
 
-*In plain English: on a modest 4 GiB laptop GPU, `v0.1.3` starts replying nearly **3× faster** on long prompts while keeping the CPU **13 °C–27 °C cooler**.*
+*On a modest 4 GiB laptop GPU, `v0.1.3` starts replying nearly **3× faster** on long prompts while keeping the CPU **13 °C–27 °C cooler**.*
 
 | Model | Prompt | First Word Time (`p50` TTFT, Before → After) | Speedup | Writing Speed (Median) | CPU / GPU Temp |
 | :--- | :--- | ---: | :---: | ---: | :---: |
