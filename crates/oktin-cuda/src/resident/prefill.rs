@@ -28,7 +28,7 @@ impl ResidentCudaEngine {
         start_pos: usize,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<u32>, CudaError> {
-        const PREFILL_CHUNK: usize = 64;
+        const PREFILL_CHUNK: usize = 128;
         let chk = |rc: i32| {
             if rc == 0 {
                 Ok(())
@@ -56,7 +56,7 @@ impl ResidentCudaEngine {
             None => true,
         };
         if needs_alloc {
-            let cap_m = max_m.max(PREFILL_CHUNK.min(cfg.max_seq.max(1)));
+            let cap_m = max_m;
             self.prefill_scratch = Some(PrefillScratch::alloc(cfg, cap_m)?);
         }
         let sc = self
@@ -80,8 +80,8 @@ impl ResidentCudaEngine {
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);
         let can_dp4a_inter = cfg.inter_dim.is_multiple_of(64);
 
-        let default_chunk = if total <= 64 { 64 } else { 32 };
-        let chunk_size = if self.governor_prefill_chunk > 0 && self.governor_prefill_chunk < 32 {
+        let default_chunk = if total <= 128 { total.max(1) } else { 128 };
+        let chunk_size = if self.governor_prefill_chunk > 0 {
             self.governor_prefill_chunk.clamp(8, PREFILL_CHUNK)
         } else {
             default_chunk
@@ -162,35 +162,44 @@ impl ResidentCudaEngine {
                             cfg.hidden as i32,
                         ))?;
                     }
-                    chk(layer.q_w.gemm_batch_dp4a(
-                        b_normed.as_f32_ptr(),
-                        b_x_pairs.as_ptr(),
-                        b_x_scales.as_f32_ptr(),
-                        b_x_bias.as_f32_ptr(),
-                        b_q.as_f32_ptr(),
-                        m as i32,
-                        cfg.q_dim as i32,
-                        cfg.hidden as i32,
+                    chk(layer.q_w.gemm_batch_dp4a_on_stream(
+                        GemmBatchDp4aArgs {
+                            d_x: b_normed.as_f32_ptr(),
+                            d_x_pairs: b_x_pairs.as_ptr(),
+                            d_x_scales: b_x_scales.as_f32_ptr(),
+                            d_x_bias: b_x_bias.as_f32_ptr(),
+                            d_out: b_q.as_f32_ptr(),
+                            batch_m: m as i32,
+                            out_dim: cfg.q_dim as i32,
+                            in_dim: cfg.hidden as i32,
+                        },
+                        self.decode_stream,
                     ))?;
-                    chk(layer.k_w.gemm_batch_dp4a(
-                        b_normed.as_f32_ptr(),
-                        b_x_pairs.as_ptr(),
-                        b_x_scales.as_f32_ptr(),
-                        b_x_bias.as_f32_ptr(),
-                        b_k.as_f32_ptr(),
-                        m as i32,
-                        cfg.kv_dim as i32,
-                        cfg.hidden as i32,
+                    chk(layer.k_w.gemm_batch_dp4a_on_stream(
+                        GemmBatchDp4aArgs {
+                            d_x: b_normed.as_f32_ptr(),
+                            d_x_pairs: b_x_pairs.as_ptr(),
+                            d_x_scales: b_x_scales.as_f32_ptr(),
+                            d_x_bias: b_x_bias.as_f32_ptr(),
+                            d_out: b_k.as_f32_ptr(),
+                            batch_m: m as i32,
+                            out_dim: cfg.kv_dim as i32,
+                            in_dim: cfg.hidden as i32,
+                        },
+                        self.decode_stream,
                     ))?;
-                    chk(layer.v_w.gemm_batch_dp4a(
-                        b_normed.as_f32_ptr(),
-                        b_x_pairs.as_ptr(),
-                        b_x_scales.as_f32_ptr(),
-                        b_x_bias.as_f32_ptr(),
-                        b_v.as_f32_ptr(),
-                        m as i32,
-                        cfg.kv_dim as i32,
-                        cfg.hidden as i32,
+                    chk(layer.v_w.gemm_batch_dp4a_on_stream(
+                        GemmBatchDp4aArgs {
+                            d_x: b_normed.as_f32_ptr(),
+                            d_x_pairs: b_x_pairs.as_ptr(),
+                            d_x_scales: b_x_scales.as_f32_ptr(),
+                            d_x_bias: b_x_bias.as_f32_ptr(),
+                            d_out: b_v.as_f32_ptr(),
+                            batch_m: m as i32,
+                            out_dim: cfg.kv_dim as i32,
+                            in_dim: cfg.hidden as i32,
+                        },
+                        self.decode_stream,
                     ))?;
                     if let Some(ref b) = layer.q_b {
                         chk(oktin_add_bf16_bias_batch(
@@ -350,15 +359,18 @@ impl ResidentCudaEngine {
                             cfg.q_dim as i32,
                         ))?;
                     }
-                    chk(layer.o_w.gemm_batch_dp4a(
-                        b_attn.as_f32_ptr(),
-                        b_x_pairs.as_ptr(),
-                        b_x_scales.as_f32_ptr(),
-                        b_x_bias.as_f32_ptr(),
-                        b_proj.as_f32_ptr(),
-                        m as i32,
-                        cfg.hidden as i32,
-                        cfg.q_dim as i32,
+                    chk(layer.o_w.gemm_batch_dp4a_on_stream(
+                        GemmBatchDp4aArgs {
+                            d_x: b_attn.as_f32_ptr(),
+                            d_x_pairs: b_x_pairs.as_ptr(),
+                            d_x_scales: b_x_scales.as_f32_ptr(),
+                            d_x_bias: b_x_bias.as_f32_ptr(),
+                            d_out: b_proj.as_f32_ptr(),
+                            batch_m: m as i32,
+                            out_dim: cfg.hidden as i32,
+                            in_dim: cfg.q_dim as i32,
+                        },
+                        self.decode_stream,
                     ))?;
                     chk(oktin_residual_add_rmsnorm(
                         b_hidden.as_f32_ptr(),
@@ -381,25 +393,31 @@ impl ResidentCudaEngine {
                             cfg.hidden as i32,
                         ))?;
                     }
-                    chk(layer.gate_w.gemm_batch_dp4a(
-                        b_normed.as_f32_ptr(),
-                        b_x_pairs.as_ptr(),
-                        b_x_scales.as_f32_ptr(),
-                        b_x_bias.as_f32_ptr(),
-                        b_gate.as_f32_ptr(),
-                        m as i32,
-                        cfg.inter_dim as i32,
-                        cfg.hidden as i32,
+                    chk(layer.gate_w.gemm_batch_dp4a_on_stream(
+                        GemmBatchDp4aArgs {
+                            d_x: b_normed.as_f32_ptr(),
+                            d_x_pairs: b_x_pairs.as_ptr(),
+                            d_x_scales: b_x_scales.as_f32_ptr(),
+                            d_x_bias: b_x_bias.as_f32_ptr(),
+                            d_out: b_gate.as_f32_ptr(),
+                            batch_m: m as i32,
+                            out_dim: cfg.inter_dim as i32,
+                            in_dim: cfg.hidden as i32,
+                        },
+                        self.decode_stream,
                     ))?;
-                    chk(layer.up_w.gemm_batch_dp4a(
-                        b_normed.as_f32_ptr(),
-                        b_x_pairs.as_ptr(),
-                        b_x_scales.as_f32_ptr(),
-                        b_x_bias.as_f32_ptr(),
-                        b_up.as_f32_ptr(),
-                        m as i32,
-                        cfg.inter_dim as i32,
-                        cfg.hidden as i32,
+                    chk(layer.up_w.gemm_batch_dp4a_on_stream(
+                        GemmBatchDp4aArgs {
+                            d_x: b_normed.as_f32_ptr(),
+                            d_x_pairs: b_x_pairs.as_ptr(),
+                            d_x_scales: b_x_scales.as_f32_ptr(),
+                            d_x_bias: b_x_bias.as_f32_ptr(),
+                            d_out: b_up.as_f32_ptr(),
+                            batch_m: m as i32,
+                            out_dim: cfg.inter_dim as i32,
+                            in_dim: cfg.hidden as i32,
+                        },
+                        self.decode_stream,
                     ))?;
                     chk(oktin_swiglu_silu_mul(
                         b_gate.as_f32_ptr(),
@@ -417,15 +435,18 @@ impl ResidentCudaEngine {
                             cfg.inter_dim as i32,
                         ))?;
                     }
-                    chk(layer.down_w.gemm_batch_dp4a(
-                        b_gate.as_f32_ptr(),
-                        b_x_pairs.as_ptr(),
-                        b_x_scales.as_f32_ptr(),
-                        b_x_bias.as_f32_ptr(),
-                        b_proj.as_f32_ptr(),
-                        m as i32,
-                        cfg.hidden as i32,
-                        cfg.inter_dim as i32,
+                    chk(layer.down_w.gemm_batch_dp4a_on_stream(
+                        GemmBatchDp4aArgs {
+                            d_x: b_gate.as_f32_ptr(),
+                            d_x_pairs: b_x_pairs.as_ptr(),
+                            d_x_scales: b_x_scales.as_f32_ptr(),
+                            d_x_bias: b_x_bias.as_f32_ptr(),
+                            d_out: b_proj.as_f32_ptr(),
+                            batch_m: m as i32,
+                            out_dim: cfg.hidden as i32,
+                            in_dim: cfg.inter_dim as i32,
+                        },
+                        self.decode_stream,
                     ))?;
                 }
                 if !self.layers.is_empty() {

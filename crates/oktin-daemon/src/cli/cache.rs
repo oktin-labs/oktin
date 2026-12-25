@@ -81,7 +81,10 @@ pub fn cmd_cache(args: &[String]) {
             );
         }
         other => {
-            eprintln!(
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Error,
+                "oktin-cli",
+                "unknown_cache_subcmd",
                 "Unknown cache subcommand '{other}'. Usage: oktin cache <ls|info|clean|verify>"
             );
             std::process::exit(1);

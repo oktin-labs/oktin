@@ -77,7 +77,12 @@ impl CpuResidentEngine {
                 None,
             );
             if let Some(msg) = warn {
-                eprintln!("[oktin flash_stream] {msg}");
+                oktin_protocol::oktin_log!(
+                    oktin_protocol::LogLevel::Warn,
+                    "oktin-core",
+                    "flash_stream_fallback",
+                    "{msg}"
+                );
             }
             Some(plan)
         } else {

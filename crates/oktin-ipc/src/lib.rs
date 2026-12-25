@@ -243,26 +243,103 @@ pub fn format_governor_status(
     )
 }
 
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid()` takes no arguments, has no side effects, and cannot fail.
+    unsafe { geteuid() }
+}
+
+/// Ensures `dir` exists as a real directory (not a symlink), owned by `expected_uid`,
+/// with no group/other permission bits (`mode & 0o077 == 0`).
+/// If absent, creates it with mode `0o700`.
+#[cfg(unix)]
+fn ensure_private_unix_dir(dir: &Path, expected_uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink IPC directory: {}", dir.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("IPC directory path is not a directory: {}", dir.display()),
+                ));
+            }
+            if meta.uid() != expected_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "IPC directory {} owned by uid {} (expected {})",
+                        dir.display(),
+                        meta.uid(),
+                        expected_uid
+                    ),
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "IPC directory {} has insecure permissions {:o} (expected 0o700)",
+                        dir.display(),
+                        mode
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn default_socket_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("OKTIN_SOCKET") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
     #[cfg(unix)]
     {
+        let uid = current_euid();
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
             && !runtime_dir.trim().is_empty()
         {
-            return PathBuf::from(runtime_dir).join("oktin.sock");
+            let dir = PathBuf::from(runtime_dir.trim()).join("oktin");
+            if ensure_private_unix_dir(&dir, uid).is_ok() {
+                return dir.join("oktin.sock");
+            }
         }
-        PathBuf::from("/tmp/oktin.sock")
+        let dir = std::env::temp_dir().join(format!("oktin-{uid}"));
+        let _ = ensure_private_unix_dir(&dir, uid);
+        dir.join("oktin.sock")
     }
     #[cfg(not(unix))]
     {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            if !local_app_data.trim().is_empty() {
-                return PathBuf::from(local_app_data)
-                    .join("oktin")
-                    .join("oktin.sock");
-            }
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            return PathBuf::from(local_app_data.trim())
+                .join("oktin")
+                .join("oktin.sock");
         }
-        std::env::temp_dir().join("oktin.sock")
+        std::env::temp_dir().join("oktin").join("oktin.sock")
     }
 }
 
@@ -369,6 +446,17 @@ impl IpcServer {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
+            #[cfg(unix)]
+            {
+                let is_oktin_dir = parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "oktin" || n.starts_with("oktin-"));
+                if is_oktin_dir || !parent.exists() {
+                    ensure_private_unix_dir(parent, current_euid())?;
+                }
+            }
+            #[cfg(not(unix))]
             fs::create_dir_all(parent)?;
         }
         if path.exists() {
@@ -691,5 +779,50 @@ mod tests {
         );
         let mut frame_big = BufReader::new(&b"0123456789abcdef\n"[..]);
         assert!(read_bounded_ipc_line(&mut frame_big, 8).is_err());
+    }
+
+    #[test]
+    fn test_default_socket_path_never_uses_shared_tmp() {
+        let path = default_socket_path();
+        assert_ne!(path, Path::new("/tmp/oktin.sock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_private_unix_dir_creates_0700_and_rejects_bad_mode_or_symlink() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("oktin_privdir_test_{nanos}"));
+        let uid = current_euid();
+
+        // Creates missing directory with mode 0o700.
+        let priv_dir = base.join("private");
+        ensure_private_unix_dir(&priv_dir, uid).expect("create private dir");
+        let mode = fs::symlink_metadata(&priv_dir)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        // Re-validating the same private dir succeeds.
+        ensure_private_unix_dir(&priv_dir, uid).expect("revalidate private dir");
+
+        // Rejects wrong owner uid.
+        assert!(ensure_private_unix_dir(&priv_dir, uid.wrapping_add(1)).is_err());
+
+        // Rejects insecure mode (group/other bits set).
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(ensure_private_unix_dir(&priv_dir, uid).is_err());
+
+        // Rejects symlink even if pointing to a 0o700 directory.
+        let target = base.join("target");
+        ensure_private_unix_dir(&target, uid).expect("create target");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(ensure_private_unix_dir(&link, uid).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -43,7 +43,7 @@ fn test_pre_flight_check_and_deterministic_mode() {
     let kv2 = KvCacheManager::new(4, KvQuantization::Q8, 10_000, 10_000, None);
     let engine_low = TransformerEngine::new(1024, 2, 64, kv2, 1, true);
     let err = engine_low.pre_flight_check(5000).unwrap_err();
-    assert!(matches!(err, EngineError::PreFlightBudgetExceeded { .. }));
+    assert!(matches!(err, CoreError::PreFlightBudgetExceeded { .. }));
 
     // Deterministic mode produces exact zero-diff output across repeated runs
     let tokens = vec![1, 2, 3, 4, 5, 6, 7, 8];
@@ -246,12 +246,14 @@ fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
     let (cached1, new1, gen1) = eng_stream
         .generate_stream_with_loader(
             &mapped_st,
-            None,
-            "test-model",
-            &turn1_tokens,
-            3,
-            None,
-            false,
+            GenerateStreamParams {
+                tenant_id: None,
+                model_id: "test-model",
+                prompt_tokens: &turn1_tokens,
+                max_new_tokens: 3,
+                eos_token_id: None,
+                layer_streaming: false,
+            },
             |t| {
                 turn1_out.push(t);
                 true
@@ -271,12 +273,14 @@ fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
     let (cached2, new2, gen2) = eng_stream
         .generate_stream_with_loader(
             &mapped_st,
-            None,
-            "test-model",
-            &turn2_prompt,
-            3,
-            None,
-            false,
+            GenerateStreamParams {
+                tenant_id: None,
+                model_id: "test-model",
+                prompt_tokens: &turn2_prompt,
+                max_new_tokens: 3,
+                eos_token_id: None,
+                layer_streaming: false,
+            },
             |t| {
                 turn2_out.push(t);
                 true
@@ -296,12 +300,14 @@ fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
     let (cached3, new3, _) = eng_stream
         .generate_stream_with_loader(
             &mapped_st,
-            None,
-            "test-model",
-            &turn2_prompt,
-            3,
-            None,
-            false,
+            GenerateStreamParams {
+                tenant_id: None,
+                model_id: "test-model",
+                prompt_tokens: &turn2_prompt,
+                max_new_tokens: 3,
+                eos_token_id: None,
+                layer_streaming: false,
+            },
             |t| {
                 turn3_out.push(t);
                 true

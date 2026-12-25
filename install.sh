@@ -20,6 +20,7 @@ REPO_URL="${OKTIN_REPO_URL:-https://github.com/${REPO}.git}"
 REF="${OKTIN_REF:-main}"
 VERSION="${OKTIN_VERSION:-latest}"
 FROM_SOURCE="${OKTIN_FROM_SOURCE:-0}"
+ALLOW_UNVERIFIED="${OKTIN_ALLOW_UNVERIFIED:-0}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,9 +31,10 @@ while [[ $# -gt 0 ]]; do
     --vulkan)      BACKEND="vulkan"; shift ;;
     --cpu)         BACKEND="cpu"; shift ;;
     --from-source) FROM_SOURCE="1"; shift ;;
+    --allow-unverified) ALLOW_UNVERIFIED="1"; shift ;;
     --version)
       if [[ $# -lt 2 ]]; then
-        echo "Error: --version requires a tag (e.g. v0.1.2 or latest)." >&2
+        echo "Error: --version requires a tag (e.g. v0.1.3 or latest)." >&2
         exit 1
       fi
       VERSION="$2"
@@ -41,26 +43,28 @@ while [[ $# -gt 0 ]]; do
     --version=*)   VERSION="${1#*=}"; shift ;;
     --help|-h)
       cat <<'USAGE'
-Usage: install.sh [--auto | --cuda | --rocm | --metal | --vulkan | --cpu] [--from-source] [--version <tag>]
+Usage: install.sh [--auto | --cuda | --rocm | --metal | --vulkan | --cpu] [--from-source] [--allow-unverified] [--version <tag>]
 
 Options:
-  --auto         Auto-detect available GPU backends (CUDA, ROCm, Metal, Vulkan) [default]
-  --cuda         Build with NVIDIA CUDA support (--features cuda)
-  --rocm         Build with AMD ROCm/HIP support (--features rocm)
-  --metal        Build with Apple Silicon Metal support (--features metal)
-  --vulkan       Build with Vulkan 1.3 compute support (--features vulkan)
-  --cpu          Install CPU-only build
-  --from-source  Force building from source instead of downloading a pre-built release binary
-  --version TAG  Install a specific release tag (e.g. v0.1.2) or 'latest' [default: latest]
+  --auto              Auto-detect available GPU backends (CUDA, ROCm, Metal, Vulkan) [default]
+  --cuda              Build with NVIDIA CUDA support (--features cuda)
+  --rocm              Build with AMD ROCm/HIP support (--features rocm)
+  --metal             Build with Apple Silicon Metal support (--features metal)
+  --vulkan            Build with Vulkan 1.3 compute support (--features vulkan)
+  --cpu               Install CPU-only build
+  --from-source       Force building from source instead of downloading a pre-built release binary
+  --allow-unverified  Allow pre-built binary install without SHA256SUMS.txt verification (insecure)
+  --version TAG       Install a specific release tag (e.g. v0.1.3) or 'latest' [default: latest]
 
 Environment:
-  OKTIN_INSTALL_DIR   Destination directory (default: $HOME/.local/bin)
-  OKTIN_BACKEND       auto, cpu, cuda, rocm, metal, vulkan, or comma-separated list (default: auto)
-  OKTIN_CUDA          Legacy alias: 1 -> cuda, 0 -> cpu
-  OKTIN_FROM_SOURCE   Set to 1 to force building from source (default: 0)
-  OKTIN_VERSION       Release tag to download or 'latest' (default: latest)
-  OKTIN_REPO          GitHub repository slug (default: oktin-labs/oktin)
-  OKTIN_REF           Git branch or tag to clone when building from source (default: main)
+  OKTIN_INSTALL_DIR        Destination directory (default: $HOME/.local/bin)
+  OKTIN_BACKEND            auto, cpu, cuda, rocm, metal, vulkan, or comma-separated list (default: auto)
+  OKTIN_CUDA               Legacy alias: 1 -> cuda, 0 -> cpu
+  OKTIN_FROM_SOURCE        Set to 1 to force building from source (default: 0)
+  OKTIN_ALLOW_UNVERIFIED   Set to 1 to allow unverified pre-built downloads (default: 0)
+  OKTIN_VERSION            Release tag to download or 'latest' (default: latest)
+  OKTIN_REPO               GitHub repository slug (default: oktin-labs/oktin)
+  OKTIN_REF                Git branch or tag to clone when building from source (default: main)
 USAGE
       exit 0
       ;;
@@ -129,8 +133,12 @@ verify_sha256() {
 
   expected="$(awk -v name="$asset_name" '$2 == name || $2 == ("*" name) { print $1; exit }' "$sums_path")"
   if [[ -z "$expected" ]]; then
-    echo "Warning: checksum entry for $asset_name not found in SHA256SUMS.txt; skipping verification." >&2
-    return 0
+    if [[ "$ALLOW_UNVERIFIED" == "1" ]]; then
+      echo "Warning: checksum entry for $asset_name not found in SHA256SUMS.txt; continuing due to --allow-unverified." >&2
+      return 0
+    fi
+    echo "Error: checksum entry for $asset_name not found in SHA256SUMS.txt (pass --allow-unverified to bypass)." >&2
+    return 1
   fi
 
   if command -v sha256sum >/dev/null 2>&1; then
@@ -138,8 +146,12 @@ verify_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file_path" | awk '{ print $1 }')"
   else
-    echo "Warning: neither sha256sum nor shasum found; skipping checksum verification." >&2
-    return 0
+    if [[ "$ALLOW_UNVERIFIED" == "1" ]]; then
+      echo "Warning: neither sha256sum nor shasum found; continuing due to --allow-unverified." >&2
+      return 0
+    fi
+    echo "Error: neither sha256sum nor shasum found for SHA-256 verification (pass --allow-unverified to bypass)." >&2
+    return 1
   fi
 
   if [[ "$actual" != "$expected" ]]; then
@@ -177,6 +189,11 @@ try_install_prebuilt() {
     if ! verify_sha256 "${dl_dir}/${asset}" "${dl_dir}/SHA256SUMS.txt" "$asset"; then
       return 1
     fi
+  elif [[ "$ALLOW_UNVERIFIED" == "1" ]]; then
+    echo "Warning: SHA256SUMS.txt unavailable; continuing due to --allow-unverified." >&2
+  else
+    echo "Error: failed to download SHA256SUMS.txt from ${base_url}/SHA256SUMS.txt; refusing unverified binary (pass --allow-unverified or --from-source)." >&2
+    return 1
   fi
 
   mkdir -p "${dl_dir}/extract"
@@ -268,9 +285,9 @@ fi
 (
   cd "$WORK_DIR"
   echo "==> Building oktin ($OS_NAME/$ARCH_NAME, ${FEATURES[*]:-CPU})..."
-  cargo build --release -p oktin-daemon "${FEATURES[@]}"
+  cargo build --release --locked -p oktin-daemon "${FEATURES[@]}"
   echo "==> Building oktin-edge..."
-  cargo build --release -p oktin-edge
+  cargo build --release --locked -p oktin-edge
 
   mkdir -p "$INSTALL_DIR"
   install -m 755 target/release/oktin "$INSTALL_DIR/oktin"

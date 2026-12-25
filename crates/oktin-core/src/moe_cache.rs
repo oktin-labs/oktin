@@ -51,7 +51,7 @@ impl MoeExpertCache {
 
     /// Selects primary (`Q4`) vs compact (`Q2`) precision using HOBBIT gate-weight & TrimLevel rules.
     pub fn select_precision(&self, gate_weight: f32, trim_level: TrimLevel) -> ExpertPrecision {
-        if trim_level >= TrimLevel::Moderate || gate_weight < 0.25 {
+        if trim_level >= TrimLevel::L2EvictColdKv || gate_weight < 0.25 {
             ExpertPrecision::CompactQ2
         } else {
             ExpertPrecision::PrimaryQ4
@@ -119,10 +119,10 @@ impl MoeExpertCache {
             return 0;
         }
         let target_cap = match trim_level {
-            TrimLevel::Normal | TrimLevel::Mild => self.max_resident,
-            TrimLevel::Moderate => (self.max_resident * 3) / 4,
-            TrimLevel::High => self.max_resident / 2,
-            TrimLevel::Critical => (self.max_resident / 4).max(1),
+            TrimLevel::L0Normal | TrimLevel::L1ShrinkScratch => self.max_resident,
+            TrimLevel::L2EvictColdKv => (self.max_resident * 3) / 4,
+            TrimLevel::L3DowngradeOrUnload => self.max_resident / 2,
+            TrimLevel::L4RejectNew => (self.max_resident / 4).max(1),
         };
         let mut evicted = 0usize;
         while self.resident.len() > target_cap {
@@ -163,7 +163,7 @@ mod tests {
         assert!(dense.is_bypassed());
         assert!(
             dense
-                .record_activation(0, 1, 0.9, TrimLevel::Normal)
+                .record_activation(0, 1, 0.9, TrimLevel::L0Normal)
                 .is_none()
         );
         assert!(dense.predict_prefetch(1, 2).is_empty());
@@ -171,19 +171,19 @@ mod tests {
         let mut moe = MoeExpertCache::new(true, 4);
         assert!(!moe.is_bypassed());
         assert_eq!(
-            moe.record_activation(1, 3, 0.85, TrimLevel::Normal),
+            moe.record_activation(1, 3, 0.85, TrimLevel::L0Normal),
             Some(ExpertPrecision::PrimaryQ4)
         );
         assert_eq!(
-            moe.record_activation(1, 7, 0.15, TrimLevel::Normal),
+            moe.record_activation(1, 7, 0.15, TrimLevel::L0Normal),
             Some(ExpertPrecision::CompactQ2)
         );
-        moe.record_activation(2, 5, 0.9, TrimLevel::Normal);
-        moe.record_activation(2, 6, 0.8, TrimLevel::Normal);
+        moe.record_activation(2, 5, 0.9, TrimLevel::L0Normal);
+        moe.record_activation(2, 6, 0.8, TrimLevel::L0Normal);
         assert_eq!(moe.resident_count(), 4);
         assert_eq!(moe.predict_prefetch(1, 2), vec![3, 7]);
 
-        let evicted = moe.apply_trim(TrimLevel::Critical);
+        let evicted = moe.apply_trim(TrimLevel::L4RejectNew);
         assert!(evicted >= 3);
         assert_eq!(moe.resident_count(), 1);
     }

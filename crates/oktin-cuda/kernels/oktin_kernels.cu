@@ -83,6 +83,15 @@ int oktin_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes) {
     return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost);
 }
 
+int oktin_cuda_enable_blocking_sync() {
+    cudaError_t err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+    if (err == cudaErrorSetOnActiveProcess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return (int)err;
+}
+
 int oktin_cuda_synchronize() {
     return (int)cudaDeviceSynchronize();
 }

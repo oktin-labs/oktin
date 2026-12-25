@@ -20,12 +20,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             }
             #[cfg(feature = "cuda")]
             {
-                if let Ok(mut cg) = state.cuda_engine.lock()
+                if let Ok(mut cg) = state.cuda.engine.lock()
                     && let Some(ref mut ce) = *cg
                 {
                     ce.clear_kv();
                 }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock()
+                if let Ok(mut dg) = state.cuda.draft_engine.lock()
                     && let Some(ref mut de) = *dg
                 {
                     de.clear_kv();
@@ -40,7 +40,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 if state.zdr.allow_kv_spill {
                     let saved = engine_guard.kv_cache_mut().persist_hot_blocks();
                     if saved > 0 {
-                        eprintln!("[kv] persisted {saved} prefix block(s) to disk before trim");
+                        oktin_log!(
+                            LogLevel::Info,
+                            "oktin-daemon",
+                            "kv_persist_trim",
+                            "persisted {saved} prefix block(s) to disk before trim"
+                        );
                     }
                 }
                 engine_guard.clear_session_kv();
@@ -52,12 +57,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             }
             #[cfg(feature = "cuda")]
             {
-                if let Ok(mut cg) = state.cuda_engine.lock()
+                if let Ok(mut cg) = state.cuda.engine.lock()
                     && let Some(ref mut ce) = *cg
                 {
                     reclaimed_bytes += ce.trim_memory();
                 }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock()
+                if let Ok(mut dg) = state.cuda.draft_engine.lock()
                     && let Some(ref mut de) = *dg
                 {
                     reclaimed_bytes += de.trim_memory();
@@ -169,12 +174,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             }
             #[cfg(feature = "cuda")]
             {
-                if let Ok(mut cg) = state.cuda_engine.lock()
+                if let Ok(mut cg) = state.cuda.engine.lock()
                     && let Some(ref mut ce) = *cg
                 {
                     ce.set_sampling(cfg);
                 }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock()
+                if let Ok(mut dg) = state.cuda.draft_engine.lock()
                     && let Some(ref mut de) = *dg
                 {
                     de.set_sampling(cfg);
@@ -285,7 +290,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 #[cfg(feature = "cuda")]
                 {
                     let avail_ram_mb = oktin_hw::available_ram_mb();
-                    if let Ok(mut cg) = state.cuda_engine.lock()
+                    if let Ok(mut cg) = state.cuda.engine.lock()
                         && let Some(ref mut ce) = *cg
                     {
                         if !state.zdr.allow_prefix_cache {
@@ -293,8 +298,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         }
                         if avail_ram_mb < 512 {
                             let freed = ce.trim_memory();
-                            eprintln!(
-                                "[pressure] low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB KV/scratch",
+                            oktin_log!(
+                                LogLevel::Warn,
+                                "oktin-daemon",
+                                "pressure_auto_trim",
+                                "low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB KV/scratch",
                                 freed as f64 / (1024.0 * 1024.0)
                             );
                         }
@@ -307,7 +315,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         let mut cancelled = false;
                         let max_new = ce.sampling.max_tokens.clamp(1, 2048);
                         let mut draft_guard = if ce.sampling.temperature <= 0.0 {
-                            state.draft_cuda_engine.lock().ok()
+                            state.cuda.draft_engine.lock().ok()
                         } else {
                             None
                         };
@@ -317,57 +325,15 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         {
                             draft.clear_kv();
                         }
-                        let gpu_res = if let Some(draft) =
-                            draft_guard.as_mut().and_then(|g| g.as_mut())
-                        {
-                            let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                            ce.generate_speculative_stream(
-                                    draft,
-                                    token_ids,
-                                    max_new,
-                                    eos_id,
-                                    draft_k,
-                                    |tok_id| {
-                                        if cancel_flag.load(Ordering::SeqCst) {
-                                            cancelled = true;
-                                            return false;
-                                        }
-                                        if first {
-                                            ttft_ms = started.elapsed().as_millis() as u64;
-                                            first = false;
-                                        }
-                                        let piece = if let Some(tok) = &state.tokenizer {
-                                            tok.decode(&[tok_id])
-                                        } else {
-                                            format!("<tok{tok_id}> ")
-                                        };
-                                        emit_delta_checked(
-                                            writer,
-                                            &req.id,
-                                            &piece,
-                                            &mut json_constraint,
-                                        )
-                                    },
-                                )
-                                .map(|(c, p, o, stats)| {
-                                    if stats.proposed > 0 {
-                                        eprintln!(
-                                            "[spec] rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
-                                            stats.rounds,
-                                            stats.proposed,
-                                            stats.accepted,
-                                            stats.acceptance_rate() * 100.0,
-                                            stats.avg_tokens_per_round(),
-                                        );
-                                    }
-                                    (c, p, o)
-                                })
-                        } else {
-                            ce.generate_stream_with_cancel(
+                        let gpu_res =
+                            if let Some(draft) = draft_guard.as_mut().and_then(|g| g.as_mut()) {
+                                let draft_k = state.cuda.speculative_k.load(Ordering::SeqCst);
+                                ce.generate_speculative_stream(
+                                draft,
                                 token_ids,
                                 max_new,
                                 eos_id,
-                                &mut || cancel_flag.load(Ordering::SeqCst),
+                                draft_k,
                                 |tok_id| {
                                     if cancel_flag.load(Ordering::SeqCst) {
                                         cancelled = true;
@@ -390,7 +356,51 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                     )
                                 },
                             )
-                        };
+                            .map(|(c, p, o, stats)| {
+                                if stats.proposed > 0 {
+                                    oktin_log!(
+                                        LogLevel::Info,
+                                        "oktin-daemon",
+                                        "speculative_stats",
+                                        "rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
+                                        stats.rounds,
+                                        stats.proposed,
+                                        stats.accepted,
+                                        stats.acceptance_rate() * 100.0,
+                                        stats.avg_tokens_per_round(),
+                                    );
+                                }
+                                (c, p, o)
+                            })
+                            } else {
+                                ce.generate_stream_with_cancel(
+                                    token_ids,
+                                    max_new,
+                                    eos_id,
+                                    &mut || cancel_flag.load(Ordering::SeqCst),
+                                    |tok_id| {
+                                        if cancel_flag.load(Ordering::SeqCst) {
+                                            cancelled = true;
+                                            return false;
+                                        }
+                                        if first {
+                                            ttft_ms = started.elapsed().as_millis() as u64;
+                                            first = false;
+                                        }
+                                        let piece = if let Some(tok) = &state.tokenizer {
+                                            tok.decode(&[tok_id])
+                                        } else {
+                                            format!("<tok{tok_id}> ")
+                                        };
+                                        emit_delta_checked(
+                                            writer,
+                                            &req.id,
+                                            &piece,
+                                            &mut json_constraint,
+                                        )
+                                    },
+                                )
+                            };
                         if cancel_flag.load(Ordering::SeqCst) {
                             cancelled = true;
                         }
@@ -409,6 +419,8 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 } else {
                                     (cached_tokens as f64 / token_ids.len() as f64) * 100.0
                                 };
+                                let vram_mb = (ce.total_vram_bytes() / (1024 * 1024)) as u64;
+                                let rss_mb = current_process_rss_mb();
                                 append_daemon_run_receipt(
                                     state.zdr,
                                     RunReceipt {
@@ -433,8 +445,8 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                         )
                                             as f64,
                                         kv_hit_pct,
-                                        rss_mb: 0,
-                                        vram_mb: 0,
+                                        rss_mb,
+                                        vram_mb,
                                         stop_reason: "completed".to_string(),
                                     },
                                 );
@@ -655,12 +667,14 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
 
                 let stream_res = engine_guard.generate_stream_with_loader(
                     loader.as_ref(),
-                    None,
-                    &state.model_name,
-                    token_ids,
-                    512,
-                    eos_id,
-                    layer_streaming,
+                    oktin_core::GenerateStreamParams {
+                        tenant_id: None,
+                        model_id: &state.model_name,
+                        prompt_tokens: token_ids,
+                        max_new_tokens: 512,
+                        eos_token_id: eos_id,
+                        layer_streaming,
+                    },
                     |tok_id| {
                         if cancel_flag.load(Ordering::SeqCst) {
                             cancelled = true;
@@ -701,7 +715,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                             ),
                         );
                     }
-                    Err(EngineError::PreFlightBudgetExceeded {
+                    Err(CoreError::PreFlightBudgetExceeded {
                         estimated_mb,
                         budget_mb,
                         suggestion,

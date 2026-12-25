@@ -534,26 +534,37 @@ fn read_memory_info() -> MemoryInfo {
             }
             return info;
         }
+        MemoryInfo {
+            total_mb: 0,
+            available_mb: 0,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
-        return read_macos_memory_info();
+        read_macos_memory_info()
     }
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(info) = read_windows_memory_info() {
-            return info;
-        }
+        read_windows_memory_info().unwrap_or(MemoryInfo {
+            total_mb: 0,
+            available_mb: 0,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        })
     }
 
-    #[allow(unreachable_code)]
-    MemoryInfo {
-        total_mb: 0,
-        available_mb: 0,
-        swap_total_mb: 0,
-        swap_free_mb: 0,
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        MemoryInfo {
+            total_mb: 0,
+            available_mb: 0,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        }
     }
 }
 

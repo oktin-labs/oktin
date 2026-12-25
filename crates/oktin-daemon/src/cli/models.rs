@@ -45,11 +45,21 @@ pub(crate) fn cmd_list() {
 
 pub(crate) fn cmd_show(args: &[String]) {
     let Some(target) = args.first() else {
-        eprintln!("Error: model name or path is required. Example: oktin show qwen2.5-coder-1.5b");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_model_arg",
+            "model name or path is required. Example: oktin show qwen2.5-coder-1.5b"
+        );
         process::exit(1);
     };
     let Some(path) = resolve_model_file(target) else {
-        eprintln!("Model '{target}' was not found on disk or ~/.local/share/oktin/models/");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "model_not_found",
+            "Model '{target}' was not found on disk or ~/.local/share/oktin/models/"
+        );
         process::exit(1);
     };
     match open_model_auto(&path) {
@@ -71,7 +81,12 @@ pub(crate) fn cmd_show(args: &[String]) {
             }
         }
         Err(err) => {
-            eprintln!("Failed to read model metadata: {err}");
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "metadata_read_failed",
+                "Failed to read model metadata: {err}"
+            );
             process::exit(1);
         }
     }
@@ -196,36 +211,63 @@ pub(crate) fn cmd_rm(args: &[String]) {
                 return;
             }
             Err(err) => {
-                eprintln!("Failed to clear Q4 cache: {err}");
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "cache_clear_failed",
+                    "Failed to clear Q4 cache: {err}"
+                );
                 process::exit(1);
             }
         }
     }
     let Some(target) = args.first() else {
-        eprintln!(
-            "Error: model name is required. Example: oktin rm qwen2.5-coder-1.5b (or oktin rm --cache)"
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_model_arg",
+            "model name is required. Example: oktin rm qwen2.5-coder-1.5b (or oktin rm --cache)"
         );
         process::exit(1);
     };
     if !is_safe_model_name(target) {
-        eprintln!("Error: model name '{target}' is invalid (path traversal rejected).");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "invalid_model_name",
+            "model name '{target}' is invalid (path traversal rejected)."
+        );
         process::exit(1);
     }
     let Some(home) = env::var_os("HOME") else {
-        eprintln!("Error: HOME is not set");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_home",
+            "HOME is not set"
+        );
         process::exit(1);
     };
     let models_root = Path::new(&home).join(".local/share/oktin/models");
     let target_path = models_root.join(target);
     if target_path.is_symlink() || target_path.is_file() {
         if let Err(err) = fs::remove_file(&target_path) {
-            eprintln!("Failed to remove {}: {err}", target_path.display());
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "model_rm_failed",
+                "Failed to remove {}: {err}",
+                target_path.display()
+            );
             process::exit(1);
         }
         println!("Model '{target}' removed successfully.");
     } else if target_path.is_dir() {
         if let Err(err) = fs::remove_dir_all(&target_path) {
-            eprintln!(
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "model_rm_failed",
                 "Failed to remove directory {}: {err}",
                 target_path.display()
             );
@@ -233,49 +275,82 @@ pub(crate) fn cmd_rm(args: &[String]) {
         }
         println!("Model '{target}' removed successfully.");
     } else {
-        eprintln!("Model '{target}' was not found in ~/.local/share/oktin/models/");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "model_not_found",
+            "Model '{target}' was not found in ~/.local/share/oktin/models/"
+        );
         process::exit(1);
     }
 }
 
 pub(crate) fn cmd_pull(args: &[String]) {
     if env::var("OKTIN_OFFLINE").ok().as_deref() == Some("1") {
-        eprintln!(
-            "Error: ZDR_POLICY_BLOCK: OKTIN_OFFLINE=1 disables all outbound network calls ('oktin pull' blocked)."
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "zdr_policy_block",
+            "ZDR_POLICY_BLOCK: OKTIN_OFFLINE=1 disables all outbound network calls ('oktin pull' blocked)."
         );
         process::exit(1);
     }
     let Some(repo) = args.first() else {
-        eprintln!(
-            "Error: HuggingFace repository is required. Example: oktin pull HuggingFaceTB/SmolLM2-135M-Instruct"
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_repo_arg",
+            "HuggingFace repository is required. Example: oktin pull HuggingFaceTB/SmolLM2-135M-Instruct"
         );
         process::exit(1);
     };
     if !is_safe_hf_repo(repo) {
-        eprintln!(
-            "Error: repository '{repo}' is invalid. Use 'owner/model' without '..' or unsafe characters."
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "invalid_hf_repo",
+            "repository '{repo}' is invalid. Use 'owner/model' without '..' or unsafe characters."
         );
         process::exit(1);
     }
     let Some(home) = env::var_os("HOME") else {
-        eprintln!("Error: HOME is not set");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_home",
+            "HOME is not set"
+        );
         process::exit(1);
     };
     let slug = repo.split('/').next_back().unwrap_or(repo).to_lowercase();
     if !is_safe_model_name(&slug) {
-        eprintln!("Error: slug name '{slug}' is invalid.");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "invalid_slug",
+            "slug name '{slug}' is invalid."
+        );
         process::exit(1);
     }
     let models_root = Path::new(&home).join(".local/share/oktin/models");
     let dest_dir = models_root.join(&slug);
     if let Err(err) = fs::create_dir_all(&dest_dir) {
-        eprintln!("Failed to create directory {}: {err}", dest_dir.display());
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "dir_create_failed",
+            "Failed to create directory {}: {err}",
+            dest_dir.display()
+        );
         process::exit(1);
     }
     let root_canon = match fs::canonicalize(&models_root) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!(
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "path_resolve_failed",
                 "Failed to resolve models directory {}: {err}",
                 models_root.display()
             );
@@ -285,7 +360,10 @@ pub(crate) fn cmd_pull(args: &[String]) {
     let dest_canon = match fs::canonicalize(&dest_dir) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!(
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "path_resolve_failed",
                 "Failed to resolve model destination {}: {err}",
                 dest_dir.display()
             );
@@ -293,8 +371,11 @@ pub(crate) fn cmd_pull(args: &[String]) {
         }
     };
     if !dest_canon.starts_with(&root_canon) {
-        eprintln!(
-            "Error: destination '{}' escapes models root.",
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "path_escape_rejected",
+            "destination '{}' escapes models root.",
             dest_dir.display()
         );
         process::exit(1);
@@ -326,7 +407,12 @@ pub(crate) fn cmd_pull(args: &[String]) {
         match status {
             Ok(s) if s.success() => {
                 if let Err(err) = fs::rename(&part_dest, &final_dest) {
-                    eprintln!("Failed to move {file}.part to {file}: {err}");
+                    oktin_log!(
+                        LogLevel::Error,
+                        "oktin-cli",
+                        "download_rename_failed",
+                        "Failed to move {file}.part to {file}: {err}"
+                    );
                     process::exit(1);
                 }
                 true
@@ -336,7 +422,12 @@ pub(crate) fn cmd_pull(args: &[String]) {
                 if optional {
                     false
                 } else {
-                    eprintln!("Failed to download {file} from {url}");
+                    oktin_log!(
+                        LogLevel::Error,
+                        "oktin-cli",
+                        "download_failed",
+                        "Failed to download {file} from {url}"
+                    );
                     process::exit(1);
                 }
             }
@@ -348,7 +439,10 @@ pub(crate) fn cmd_pull(args: &[String]) {
     if !download_file("model.safetensors", true) {
         // Large models (3B/7B/8B+) use sharded SafeTensors via model.safetensors.index.json
         if !download_file("model.safetensors.index.json", true) {
-            eprintln!(
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "download_failed",
                 "Failed to download model.safetensors or model.safetensors.index.json from {repo}"
             );
             process::exit(1);
@@ -368,7 +462,12 @@ pub(crate) fn cmd_pull(args: &[String]) {
         }
         shards.sort();
         if shards.is_empty() {
-            eprintln!("No shard files found in model.safetensors.index.json");
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "invalid_shard_index",
+                "No shard files found in model.safetensors.index.json"
+            );
             process::exit(1);
         }
         println!(
@@ -389,8 +488,11 @@ pub(crate) fn cmd_trim(args: &[String]) {
     let mut client = match IpcClient::connect_at(&sock) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!(
-                "Cannot connect to Oktin daemon at {}: {err}\nFix: oktin serve --device auto --quant q4",
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "daemon_offline",
+                "Cannot connect to Oktin daemon at {}: {err} (fix: oktin serve --device auto --quant q4)",
                 sock.display()
             );
             process::exit(1);
@@ -403,7 +505,12 @@ pub(crate) fn cmd_trim(args: &[String]) {
         prompt: None,
         target_id: None,
     }) {
-        eprintln!("Failed to send TRIM request: {err}");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "trim_send_failed",
+            "Failed to send TRIM request: {err}"
+        );
         process::exit(1);
     }
     match client.read_line() {
@@ -418,9 +525,19 @@ pub(crate) fn cmd_trim(args: &[String]) {
                 reclaimed as f64 / (1024.0 * 1024.0)
             );
         }
-        Ok(None) => eprintln!("Daemon closed connection without response."),
+        Ok(None) => oktin_log!(
+            LogLevel::Warn,
+            "oktin-cli",
+            "trim_eof",
+            "Daemon closed connection without response."
+        ),
         Err(err) => {
-            eprintln!("Failed to read TRIM response: {err}");
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "trim_read_failed",
+                "Failed to read TRIM response: {err}"
+            );
             process::exit(1);
         }
     }
@@ -443,7 +560,12 @@ pub(crate) fn cmd_calibrate(args: &[String]) {
         }
     }
     let Some(model_name) = model_arg else {
-        eprintln!("Usage: oktin calibrate <model> [--dry-run] [--kv-quant bf16|q8|k8v4]");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_model_arg",
+            "Usage: oktin calibrate <model> [--dry-run] [--kv-quant bf16|q8|k8v4]"
+        );
         process::exit(1);
     };
     let path =
@@ -451,8 +573,11 @@ pub(crate) fn cmd_calibrate(args: &[String]) {
     let loader = match oktin_loader::open_model_auto(&path) {
         Ok(l) => l,
         Err(err) => {
-            eprintln!(
-                "Failed to open model '{model_name}': {err}\nFix: oktin pull <hf-repo> or verify 'oktin list'."
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "model_open_failed",
+                "Failed to open model '{model_name}': {err} (fix: oktin pull <hf-repo> or verify 'oktin list')"
             );
             process::exit(1);
         }
@@ -474,7 +599,12 @@ pub(crate) fn cmd_calibrate(args: &[String]) {
         match oktin_daemon::calibrate::save_calibration(&cal) {
             Ok(p) => println!("Saved calibration to {}", p.display()),
             Err(err) => {
-                eprintln!("Failed to save calibration: {err}");
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "calibration_save_failed",
+                    "Failed to save calibration: {err}"
+                );
                 process::exit(1);
             }
         }
@@ -644,7 +774,12 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
                 ) {
                     Ok(e) => e,
                     Err(err) => {
-                        eprintln!("Error loading BF16 reference for '{m}': {err}");
+                        oktin_log!(
+                            LogLevel::Error,
+                            "oktin-cli",
+                            "eval_model_load_failed",
+                            "Error loading BF16 reference for '{m}': {err}"
+                        );
                         process::exit(1);
                     }
                 };
@@ -655,7 +790,12 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
                 ) {
                     Ok(e) => e,
                     Err(err) => {
-                        eprintln!("Error loading Q4_G64 candidate for '{m}': {err}");
+                        oktin_log!(
+                            LogLevel::Error,
+                            "oktin-cli",
+                            "eval_model_load_failed",
+                            "Error loading Q4_G64 candidate for '{m}': {err}"
+                        );
                         process::exit(1);
                     }
                 };
@@ -753,11 +893,21 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
                 return;
             }
             Ok((None, _, _)) => {
-                eprintln!("Error: Model '{m}' not found.");
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "model_not_found",
+                    "Model '{m}' not found."
+                );
                 process::exit(1);
             }
             Err(err) => {
-                eprintln!("Error loading '{m}': {err}");
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "eval_model_load_failed",
+                    "Error loading '{m}': {err}"
+                );
                 process::exit(1);
             }
         }
@@ -804,11 +954,21 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
                 }
             }
             Ok((None, _, _)) => {
-                eprintln!("Error: Model '{m}' not found.");
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "model_not_found",
+                    "Model '{m}' not found."
+                );
                 process::exit(1);
             }
             Err(err) => {
-                eprintln!("Error loading '{m}': {err}");
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "eval_model_load_failed",
+                    "Error loading '{m}': {err}"
+                );
                 process::exit(1);
             }
         }

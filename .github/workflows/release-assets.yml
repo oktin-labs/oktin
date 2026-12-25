@@ -8,16 +8,18 @@ on:
       tag:
         description: Existing release tag to build and attach pre-built binaries to
         required: false
-        default: v0.1.2
+        default: v0.1.3
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
+    env:
+      SOURCE_DATE_EPOCH: "1700000000"
     strategy:
       fail-fast: false
       matrix:
@@ -44,13 +46,16 @@ jobs:
             archive: zip
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
         shell: bash
         run: |
-          cargo build --release -p oktin-daemon ${{ matrix.features }}
-          cargo build --release -p oktin-edge
+          if [ "${{ matrix.archive }}" = "tar" ]; then
+            export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
+          fi
+          cargo build --release --locked -p oktin-daemon ${{ matrix.features }}
+          cargo build --release --locked -p oktin-edge
       - name: Package archive (POSIX)
         if: matrix.archive == 'tar'
         shell: bash
@@ -78,16 +83,37 @@ jobs:
     name: Publish Release Assets
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Generate CycloneDX SBOM
+        env:
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "Error: release tag is empty." >&2
+            exit 1
+          fi
+          python3 scripts/generate_sbom.py --version "$TAG" > "dist/oktin-${TAG}-sbom.cdx.json"
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
           sha256sum oktin-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/oktin-*
+            dist/SHA256SUMS.txt
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

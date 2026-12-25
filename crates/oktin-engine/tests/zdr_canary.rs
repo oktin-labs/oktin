@@ -71,3 +71,40 @@ fn test_zdr_canary_zeroize_and_no_disk_leak() {
     assert_eq!(ErrorCode::ZdrPolicyBlock.as_str(), "ZDR_POLICY_BLOCK");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_zdr_structured_log_format_and_sanitization() {
+    let json_line = oktin_protocol::format_log_event(
+        oktin_protocol::LogLevel::Warn,
+        "oktin-daemon\ninjected",
+        "kv_trim\r\x1b[31m",
+        "auto-trimmed 12.5 MiB\n\"quoted\"\x00",
+        true,
+    );
+    assert!(!json_line.contains('\n'));
+    assert!(!json_line.contains('\r'));
+    assert!(!json_line.contains('\x1b'));
+    assert!(!json_line.contains('\x00'));
+    assert_eq!(
+        json_line,
+        r#"{"level":"warn","target":"oktin-daemoninjected","code":"kv_trim[31m","msg":"auto-trimmed 12.5 MiB\"quoted\""}"#
+    );
+
+    let kv_line = oktin_protocol::format_log_event(
+        oktin_protocol::LogLevel::Error,
+        "oktin-edge",
+        "bind_failed",
+        "port=8080\r\nerror=\"in use\"",
+        false,
+    );
+    assert!(!kv_line.contains('\n'));
+    assert!(!kv_line.contains('\r'));
+    assert_eq!(
+        kv_line,
+        r#"level=error target=oktin-edge code=bind_failed msg="port=8080error=\"in use\"""#
+    );
+    // Ensure exactly the 4 documented fields exist and no extra prompt/token fields are injected.
+    assert!(!kv_line.contains("prompt="));
+    assert!(!kv_line.contains("token_id="));
+    assert!(!kv_line.contains("api_key="));
+}

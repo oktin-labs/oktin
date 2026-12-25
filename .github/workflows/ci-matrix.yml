@@ -7,6 +7,9 @@ on:
     branches: [main, dev]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     name: ${{ matrix.name }}
@@ -36,9 +39,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Build release binaries
-        run: cargo build --release -p oktin-daemon -p oktin-edge
+        run: cargo build --release --locked -p oktin-daemon -p oktin-edge
       - name: Validate Vulkan 1.3 compute backend & shaders (Linux x86_64)
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -47,11 +50,11 @@ jobs:
             glslangValidator -V --target-env vulkan1.3 "$f" -o /tmp/oktin_ci.spv
           done
           rm -f /tmp/oktin_ci.spv
-          cargo check -p oktin-vulkan -p oktin-daemon --features vulkan
+          cargo check --locked -p oktin-vulkan -p oktin-daemon --features vulkan
       - name: Validate Metal compute backend & shader syntax (macOS)
         if: matrix.os == 'macos-latest'
         run: |
-          cargo check -p oktin-metal -p oktin-daemon --features metal
+          cargo check --locked -p oktin-metal -p oktin-daemon --features metal
           if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
             xcrun -sdk macosx metal -c backends/metal/q4_gemv.metal -o /tmp/q4_gemv.air
             rm -f /tmp/q4_gemv.air

@@ -1,26 +1,33 @@
-# Zero Data Retention (ZDR) Policy
+# Your Privacy (Zero Data Retention Policy)
 
-Oktin is **Zero Data Retention by default** (`ZdrMode::Strict`). Users must explicitly opt in to persistence features rather than opting out.
+**In plain English:** By default, **Oktin forgets everything as soon as your answer finishes.** It does not save your prompts, does not save AI replies, does not write chat history, does not send analytics over the internet, and locks its local connection so only your user account can access it.
 
-## Modes (`oktin_protocol::ZdrMode`)
+If you *want* faster repeated prompts or timing logs, you must turn them on yourself.
 
-| Behavior | `strict` (Default) | `ephemeral` | `standard` (Opt-In) |
+## Privacy Modes (`oktin_protocol::ZdrMode`)
+
+| Feature | `strict` (Default) | `ephemeral` (Extra Strict) | `standard` (Opt-In) |
 | :--- | :--- | :--- | :--- |
-| `.kv` disk spill (`ColdNvme`) | Hard-blocked | Hard-blocked | Opt-in (`--allow-kv-spill`) |
-| `runs.jsonl` telemetry | OFF | OFF | Opt-in (`--allow-runs-log`, `0600`) |
-| Cross-request prefix cache | OFF | OFF | Opt-in (`--allow-prefix-cache`) |
-| Prompt/token logging | Banned | Banned | Banned |
-| Host buffer wipe (`zeroize_*`) | ON | ON + `mlock` hint | Best-effort |
-| Outbound network (`OKTIN_OFFLINE=1`) | Blocked | Blocked | Blocked |
+| Save memory cache to disk (`.kv`) | Blocked | Blocked | Only with `--allow-kv-spill` |
+| Save timing receipts (`runs.jsonl`) | Off | Off | Only with `--allow-runs-log` (`0600`, no `/tmp` fallback) |
+| Reuse prompt cache across requests | Off | Off | Only with `--allow-prefix-cache` |
+| Log prompts or AI replies | Never | Never | Never |
+| Wipe temporary memory (`zeroize_*`) | On | On + `mlock` hint | Best-effort |
+| Block all downloads (`OKTIN_OFFLINE=1`) | Blocked | Blocked | Blocked |
 
-## Verification
+## Technical Guarantees
+
+- **Private local socket:** Resolved in order `OKTIN_SOCKET` → `$XDG_RUNTIME_DIR/oktin/oktin.sock` (`0700` dir) → private per-UID `$TMPDIR/oktin-<uid>/oktin.sock` (no hardcoded `/tmp/oktin.sock`). Directories are checked to reject symlinks, wrong owner UID, and open permissions (`mode & 0o077 == 0`). Socket files are bound `0600`.
+- **Safe structured logs (`oktin_protocol::oktin_log!`):** Writes sanitized `key=value` or JSON (`OKTIN_LOG_FORMAT=json`) to `stderr`, stripping `\r`, `\n`, and control characters (and escaping `< 0x20` in `escape_json`). Prompts, completions, API keys, token IDs, and raw request payloads are never logged at any level.
+
+## How to Check Yourself
 
 ```bash
 oktin zdr --check --json
 oktin zdr --purge
-cargo test -p oktin-engine --test zdr_canary
+cargo test --locked -p oktin-engine --test zdr_canary
 ```
 
-## Honest Residual Risks
+## Honest Limits
 
-Userspace software cannot protect against OS swap/hibernation without `mlock`, physical cold-boot attacks, hypervisor RAM inspection, or external clients/gateways that choose to log prompts on their own side.
+No regular desktop app can protect against your own operating system copying RAM to disk during hibernation (without `mlock`), physical memory attacks, a cloud host inspecting a virtual machine's RAM, or a separate chat app that decides to save your messages itself.

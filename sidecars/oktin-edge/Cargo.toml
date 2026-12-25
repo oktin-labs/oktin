@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 oktin-ipc = { path = "../../crates/oktin-ipc" }
+oktin-protocol = { path = "../../crates/oktin-protocol" }
 
 [lints]
 workspace = true

@@ -353,4 +353,192 @@ mod tests {
             assert!(oktin_engine_load(missing.as_ptr(), dev.as_ptr(), kv.as_ptr()).is_null());
         }
     }
+
+    #[test]
+    fn test_ffi_e2e_synthetic_safetensors_lifecycle() {
+        extern "C" fn collect_cb(
+            _token_id: u32,
+            _text_utf8: *const c_char,
+            user_data: *mut c_void,
+        ) -> i32 {
+            if !user_data.is_null() {
+                unsafe {
+                    let count = &mut *(user_data as *mut usize);
+                    *count += 1;
+                }
+            }
+            1
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("oktin_ffi_e2e_{}_{}", std::process::id(), unique));
+        std::fs::create_dir_all(&dir).expect("create temp model dir");
+
+        let hidden = 16usize;
+        let vocab = 32usize;
+        let intermediate = 32usize;
+        let heads = 2usize;
+        let kv_heads = 2usize;
+        let head_dim = hidden / heads;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+
+        let config_json = format!(
+            "{{\"hidden_size\":{hidden},\"num_hidden_layers\":1,\"vocab_size\":{vocab},\"num_attention_heads\":{heads},\"num_key_value_heads\":{kv_heads},\"intermediate_size\":{intermediate},\"rms_norm_eps\":1e-5,\"rope_theta\":10000.0,\"eos_token_id\":2,\"max_position_embeddings\":128}}"
+        );
+        std::fs::write(dir.join("config.json"), config_json).expect("write config.json");
+
+        let mut vocab_entries = Vec::new();
+        for i in 0..vocab {
+            let tok = match i {
+                0 => "<unk>".to_string(),
+                1 => "<s>".to_string(),
+                2 => "</s>".to_string(),
+                3 => "hello".to_string(),
+                4 => "world".to_string(),
+                _ => format!("t{i}"),
+            };
+            vocab_entries.push(format!("\"{tok}\":{i}"));
+        }
+        let tokenizer_json = format!(
+            "{{\"model\":{{\"vocab\":{{{}}},\"merges\":[]}},\"added_tokens\":[{{\"id\":1,\"content\":\"<s>\"}},{{\"id\":2,\"content\":\"</s>\"}}]}}",
+            vocab_entries.join(",")
+        );
+        std::fs::write(dir.join("tokenizer.json"), tokenizer_json).expect("write tokenizer.json");
+
+        let tensors: Vec<(&str, Vec<usize>, f32)> = vec![
+            ("model.embed_tokens.weight", vec![vocab, hidden], 0.05),
+            ("model.norm.weight", vec![hidden], 1.0),
+            ("model.layers.0.input_layernorm.weight", vec![hidden], 1.0),
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                vec![q_dim, hidden],
+                0.02,
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                vec![kv_dim, hidden],
+                0.02,
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight",
+                vec![kv_dim, hidden],
+                0.02,
+            ),
+            (
+                "model.layers.0.self_attn.o_proj.weight",
+                vec![hidden, q_dim],
+                0.02,
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                vec![hidden],
+                1.0,
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                vec![intermediate, hidden],
+                0.02,
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                vec![intermediate, hidden],
+                0.02,
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                vec![hidden, intermediate],
+                0.02,
+            ),
+        ];
+
+        let mut header_parts = Vec::new();
+        let mut raw_data = Vec::new();
+        for (name, shape, fill_val) in &tensors {
+            let elem_count: usize = shape.iter().product();
+            let start = raw_data.len();
+            let bits = (fill_val.to_bits() >> 16) as u16;
+            let le = bits.to_le_bytes();
+            for _ in 0..elem_count {
+                raw_data.extend_from_slice(&le);
+            }
+            let end = raw_data.len();
+            let shape_str = shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            header_parts.push(format!(
+                "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{shape_str}],\"data_offsets\":[{start},{end}]}}"
+            ));
+        }
+        let header_json = format!("{{{}}}", header_parts.join(","));
+        let mut safetensors_bytes = Vec::with_capacity(8 + header_json.len() + raw_data.len());
+        safetensors_bytes.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+        safetensors_bytes.extend_from_slice(header_json.as_bytes());
+        safetensors_bytes.extend_from_slice(&raw_data);
+        let model_file = dir.join("model.safetensors");
+        std::fs::write(&model_file, safetensors_bytes).expect("write model.safetensors");
+
+        let model_c = CString::new(model_file.to_str().expect("utf8 path")).expect("cstr");
+        let dev_c = CString::new("cpu").expect("cstr");
+        let kv_c = CString::new("k8v4").expect("cstr");
+        let prompt_c = CString::new("hello world").expect("cstr");
+        let prompt_tokens = [1u32, 3u32, 4u32];
+
+        unsafe {
+            let handle = oktin_engine_load(model_c.as_ptr(), dev_c.as_ptr(), kv_c.as_ptr());
+            assert!(
+                !handle.is_null(),
+                "oktin_engine_load must return non-null handle"
+            );
+
+            let mut stats_buf = vec![0u8; 512];
+            let stats_len = oktin_engine_stats_json(
+                handle,
+                stats_buf.as_mut_ptr() as *mut c_char,
+                stats_buf.len(),
+            );
+            assert!(stats_len > 0, "stats JSON must be non-empty");
+            let stats_str = CStr::from_ptr(stats_buf.as_ptr() as *const c_char)
+                .to_str()
+                .expect("valid UTF-8 stats JSON");
+            assert!(stats_str.contains("\"backend\":\"cpu\""));
+
+            let mut cb_count = 0usize;
+            let gen_rc = oktin_engine_generate(
+                handle,
+                prompt_tokens.as_ptr(),
+                prompt_tokens.len(),
+                2,
+                0.0,
+                Some(collect_cb),
+                (&mut cb_count as *mut usize).cast::<c_void>(),
+            );
+            assert!(gen_rc >= 0, "oktin_engine_generate must return >= 0");
+            assert_eq!(cb_count, gen_rc as usize);
+
+            let mut text_cb_count = 0usize;
+            let text_rc = oktin_engine_generate_text(
+                handle,
+                prompt_c.as_ptr(),
+                2,
+                0.0,
+                Some(collect_cb),
+                (&mut text_cb_count as *mut usize).cast::<c_void>(),
+            );
+            assert!(text_rc >= 0, "oktin_engine_generate_text must return >= 0");
+            assert_eq!(text_cb_count, text_rc as usize);
+
+            let _freed = oktin_engine_trim(handle);
+            oktin_engine_cancel(handle);
+            oktin_engine_free(handle);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

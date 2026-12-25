@@ -138,7 +138,12 @@ pub fn cmd_runs(args: &[String]) {
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
     let Some(path) = oktin_protocol::default_runs_jsonl_path() else {
-        eprintln!("No XDG_STATE_HOME or HOME set; cannot locate runs.jsonl.");
+        oktin_protocol::oktin_log!(
+            oktin_protocol::LogLevel::Error,
+            "oktin-cli",
+            "missing_state_dir",
+            "No XDG_STATE_HOME or HOME set; cannot locate runs.jsonl."
+        );
         return;
     };
     let Ok(txt) = std::fs::read_to_string(&path) else {
@@ -155,7 +160,7 @@ pub fn cmd_schema() {
     println!(
         r#"{{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Oktin Protocol Schemas (v0.1.2)",
+  "title": "Oktin Protocol Schemas (v0.1.3)",
   "type": "object",
   "properties": {{
     "kv_mode": {{ "type": "string", "enum": ["bf16", "q8", "k8v4", "turbo"] }},

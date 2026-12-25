@@ -122,6 +122,7 @@ fn find_cuda_lib_dir(nvcc: &Path) -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels/oktin_kernels.cu");
+    println!("cargo:rerun-if-changed=kernels/mini_blas_gemm.cu");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -154,38 +155,43 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let obj_path = out_dir.join("oktin_kernels.o");
+    let mini_blas_obj_path = out_dir.join("mini_blas_gemm.o");
     let lib_path = if cfg!(target_os = "windows") {
         out_dir.join("oktin_kernels.lib")
     } else {
         out_dir.join("liboktin_kernels.a")
     };
 
-    let mut cmd = Command::new(&nvcc);
-    cmd.args(["-O3", "--use_fast_math", "-Xfatbin=-compress-all"]);
-    if arch_list.len() == 1 {
-        cmd.arg(format!("-arch={}", arch_list[0]));
-    } else {
-        for arch in &arch_list {
-            cmd.arg(arch_to_gencode(arch));
+    let sources = [
+        ("kernels/oktin_kernels.cu", &obj_path),
+        ("kernels/mini_blas_gemm.cu", &mini_blas_obj_path),
+    ];
+    for (src, dst) in sources {
+        let mut cmd = Command::new(&nvcc);
+        cmd.args(["-O3", "--use_fast_math", "-Xfatbin=-compress-all"]);
+        if arch_list.len() == 1 {
+            cmd.arg(format!("-arch={}", arch_list[0]));
+        } else {
+            for arch in &arch_list {
+                cmd.arg(arch_to_gencode(arch));
+            }
         }
+        if !cfg!(target_os = "windows") {
+            cmd.args(["-Xcompiler", "-fPIC"]);
+        }
+        let status = cmd
+            .args(["-c", src, "-o"])
+            .arg(dst)
+            .status()
+            .expect("failed to invoke nvcc");
+        assert!(status.success(), "nvcc compilation of {src} failed");
     }
-    if !cfg!(target_os = "windows") {
-        cmd.args(["-Xcompiler", "-fPIC"]);
-    }
-    let status = cmd
-        .args(["-c", "kernels/oktin_kernels.cu", "-o"])
-        .arg(&obj_path)
-        .status()
-        .expect("failed to invoke nvcc");
-    assert!(
-        status.success(),
-        "nvcc compilation of oktin_kernels.cu failed"
-    );
 
     let archive_ok = if cfg!(target_os = "windows") {
         Command::new(&nvcc)
             .arg("-lib")
             .arg(&obj_path)
+            .arg(&mini_blas_obj_path)
             .arg("-o")
             .arg(&lib_path)
             .status()
@@ -196,6 +202,7 @@ fn main() {
             .args(["crs"])
             .arg(&lib_path)
             .arg(&obj_path)
+            .arg(&mini_blas_obj_path)
             .status()
             .expect("failed to invoke ar")
             .success()

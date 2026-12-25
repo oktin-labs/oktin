@@ -130,6 +130,49 @@ pub trait ComputeBackend: Send + Sync {
     fn supported_ops(&self) -> &'static [CanonicalOp] {
         &CanonicalOp::ALL
     }
+
+    /// Optional batched FP32 GEMM (`out[m, n] = sum_k a[m, k] * b[n, k]`) with a deterministic
+    /// CPU fallback so backends without a native batched GEMM remain 100% functional.
+    ///
+    /// Layout:
+    /// - `a`: row-major `[m, k]`
+    /// - `b`: row-major `[n, k]` (matches Oktin weight layout `[out_dim, in_dim]`)
+    /// - `out`: row-major `[m, n]`
+    fn batched_gemm_f32(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let a_need = m
+            .checked_mul(k)
+            .ok_or_else(|| "batched_gemm_f32: m * k overflow".to_string())?;
+        let b_need = n
+            .checked_mul(k)
+            .ok_or_else(|| "batched_gemm_f32: n * k overflow".to_string())?;
+        let out_need = m
+            .checked_mul(n)
+            .ok_or_else(|| "batched_gemm_f32: m * n overflow".to_string())?;
+        if a.len() < a_need || b.len() < b_need || out.len() < out_need {
+            return Err("batched_gemm_f32: buffer too small for requested shape".to_string());
+        }
+        for row in 0..m {
+            let a_row = &a[row * k..(row + 1) * k];
+            let out_row = &mut out[row * n..(row + 1) * n];
+            for col in 0..n {
+                let b_row = &b[col * k..(col + 1) * k];
+                let mut acc = 0.0f32;
+                for i in 0..k {
+                    acc += a_row[i] * b_row[i];
+                }
+                out_row[col] = acc;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Host-side CPU overflow layer runner for hybrid GPU+CPU execution without coupling GPU
@@ -183,5 +226,28 @@ mod tests {
         assert_eq!(backend.trim(), 0);
         assert_eq!(backend.stats().cpu_layers, 1);
         assert_eq!(backend.supported_ops().len(), 18);
+    }
+
+    #[test]
+    fn test_batched_gemm_f32_default_fallback() {
+        let backend = DummyBackend;
+        // M=2, N=3, K=4
+        let a = vec![1.0f32, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, -0.5];
+        let b = vec![
+            1.0f32, 0.0, 1.0, 0.0, // row 0
+            0.0, 2.0, 0.0, 2.0, // row 1
+            1.0, 1.0, 1.0, 1.0, // row 2
+        ];
+        let mut out = vec![0.0f32; 6];
+        backend.batched_gemm_f32(2, 3, 4, &a, &b, &mut out).unwrap();
+        let expected = [4.0f32, 12.0, 10.0, 1.0, 0.0, 1.0];
+        for (i, (&got, &exp)) in out.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() < 1e-6, "idx {i}: got {got}, exp {exp}");
+        }
+        assert!(
+            backend
+                .batched_gemm_f32(2, 3, 4, &a[..4], &b, &mut out)
+                .is_err()
+        );
     }
 }

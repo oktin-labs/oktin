@@ -51,7 +51,10 @@ pub fn cmd_launch(args: &[String]) {
             );
         }
         _ => {
-            eprintln!(
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Error,
+                "oktin-cli",
+                "invalid_launch_agent",
                 "Usage: oktin launch <opencode|claude|pi|hermes|openclaw> [--url http://127.0.0.1:8080]"
             );
             process::exit(1);

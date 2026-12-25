@@ -6,7 +6,7 @@ use oktin_daemon::{
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{IpcClient, IpcServer, Method, Request, default_socket_path, extract_json_string};
 use oktin_loader::open_model_auto;
-use oktin_protocol::clean_debug_tags;
+use oktin_protocol::{LogLevel, clean_debug_tags, oktin_log};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -47,8 +47,11 @@ fn cmd_up(args: &[String]) {
         .unwrap_or(DeviceMode::Cpu);
     let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
     let Some(mut quant_policy) = oktin_core::cpu_engine::CpuQuantPolicy::parse(&quant_mode) else {
-        eprintln!(
-            "Error: Unsupported --quant value '{quant_mode}'. Valid options: bf16, auto, q8, q6, q5, q4, q4_i64, q3, q2."
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "invalid_quant",
+            "Unsupported --quant value '{quant_mode}'. Valid options: bf16, auto, q8, q6, q5, q4, q4_i64, q3, q2."
         );
         process::exit(1);
     };
@@ -59,14 +62,20 @@ fn cmd_up(args: &[String]) {
             oktin_core::cpu_engine::CpuQuantPolicy::Fixed(t)
                 if t != oktin_quant::quant_ladder::QuantTier::Q4G64 =>
             {
-                eprintln!(
-                    "Note: CUDA backend executes Q4_G64/BF16 natively; requested {} will use Q4_G64 on GPU. Pass --device cpu for full Q2_I64–Q8_G64 ladder execution.",
+                oktin_log!(
+                    LogLevel::Info,
+                    "oktin-daemon",
+                    "cuda_quant_note",
+                    "CUDA backend executes Q4_G64/BF16 natively; requested {} will use Q4_G64 on GPU. Pass --device cpu for full Q2_I64–Q8_G64 ladder execution.",
                     t.as_str()
                 );
             }
             oktin_core::cpu_engine::CpuQuantPolicy::Auto(_) => {
-                eprintln!(
-                    "Note: CUDA backend executes Q4_G64/BF16 natively; '--quant auto' mixed-precision protection applies on CPU only (--device cpu)."
+                oktin_log!(
+                    LogLevel::Info,
+                    "oktin-daemon",
+                    "cuda_auto_quant_note",
+                    "CUDA backend executes Q4_G64/BF16 natively; '--quant auto' mixed-precision protection applies on CPU only (--device cpu)."
                 );
             }
             _ => {}
@@ -118,7 +127,12 @@ fn cmd_up(args: &[String]) {
                         vdev.device_name,
                         vdev.queue_family_index()
                     ),
-                    Err(e) => eprintln!("Vulkan Warning     : {e}"),
+                    Err(e) => oktin_log!(
+                        LogLevel::Warn,
+                        "oktin-daemon",
+                        "vulkan_probe_failed",
+                        "Vulkan probe failed: {e}"
+                    ),
                 }
             }
             "rocm" => {
@@ -168,7 +182,12 @@ fn cmd_up(args: &[String]) {
     let (model, tokenizer, model_name) = match load_optional_model_auto(model_path.as_deref()) {
         Ok(res) => res,
         Err(err) => {
-            eprintln!("Error: {err}");
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-daemon",
+                "model_load_failed",
+                "{err}"
+            );
             process::exit(1);
         }
     };
@@ -262,7 +281,12 @@ fn cmd_up(args: &[String]) {
                 state.set_cpu_q4_engine(ce);
             }
             Err(err) => {
-                eprintln!("Warning: CPU {label} load failed ({err}); falling back to BF16 mmap.");
+                oktin_log!(
+                    LogLevel::Warn,
+                    "oktin-daemon",
+                    "cpu_quant_fallback",
+                    "CPU {label} load failed ({err}); falling back to BF16 mmap."
+                );
             }
         }
     }
@@ -398,23 +422,42 @@ fn cmd_up(args: &[String]) {
                                     state.set_draft_cuda_engine(de, speculative_k);
                                 }
                                 Err(err) => {
-                                    eprintln!(
-                                        "Warning: draft CUDA load failed ({err}); continuing without speculative decoding."
+                                    oktin_log!(
+                                        LogLevel::Warn,
+                                        "oktin-daemon",
+                                        "draft_cuda_load_failed",
+                                        "draft CUDA load failed ({err}); continuing without speculative decoding."
                                     );
                                 }
                             }
                         }
                         Ok((None, _, _)) => {
-                            eprintln!("Warning: draft model not found at '{}'.", dpath.display());
+                            oktin_log!(
+                                LogLevel::Warn,
+                                "oktin-daemon",
+                                "draft_model_not_found",
+                                "draft model not found at '{}'.",
+                                dpath.display()
+                            );
                         }
                         Err(err) => {
-                            eprintln!("Warning: failed to open draft model ({err}).");
+                            oktin_log!(
+                                LogLevel::Warn,
+                                "oktin-daemon",
+                                "draft_model_open_failed",
+                                "failed to open draft model ({err})."
+                            );
                         }
                     }
                 }
             }
             Err(err) => {
-                eprintln!("Warning: CUDA upload failed ({err}); falling back to CPU execution.");
+                oktin_log!(
+                    LogLevel::Warn,
+                    "oktin-daemon",
+                    "cuda_upload_fallback",
+                    "CUDA upload failed ({err}); falling back to CPU execution."
+                );
             }
         }
     }
@@ -422,7 +465,13 @@ fn cmd_up(args: &[String]) {
     let server = match IpcServer::bind_at(&socket_path) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("Failed to bind IPC socket {}: {err}", socket_path.display());
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-daemon",
+                "ipc_bind_failed",
+                "Failed to bind IPC socket {}: {err}",
+                socket_path.display()
+            );
             process::exit(1);
         }
     };
@@ -433,7 +482,12 @@ fn cmd_up(args: &[String]) {
     );
 
     if let Err(err) = serve_server(server, state) {
-        eprintln!("Daemon stopped with error: {err}");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-daemon",
+            "daemon_stopped",
+            "Daemon stopped with error: {err}"
+        );
         process::exit(1);
     }
 }
@@ -446,7 +500,13 @@ fn cmd_status(args: &[String]) {
     let mut client = match IpcClient::connect_at(&socket_path) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("Daemon offline at {} ({err})", socket_path.display());
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "daemon_offline",
+                "Daemon offline at {} ({err})",
+                socket_path.display()
+            );
             process::exit(1);
         }
     };
@@ -509,7 +569,13 @@ fn cmd_mode(args: &[String]) {
     let mut client = match IpcClient::connect_at(&socket_path) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("Daemon offline at {} ({err})", socket_path.display());
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "daemon_offline",
+                "Daemon offline at {} ({err})",
+                socket_path.display()
+            );
             process::exit(1);
         }
     };
@@ -533,7 +599,12 @@ fn cmd_mode(args: &[String]) {
     };
 
     if let Err(err) = client.send_request(&req) {
-        eprintln!("Failed to send mode request: {err}");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "mode_send_failed",
+            "Failed to send mode request: {err}"
+        );
         process::exit(1);
     }
     if let Ok(Some(line)) = client.read_line() {
@@ -611,7 +682,12 @@ fn stream_prompt(client: &mut IpcClient, req_id: &str, model: &str, prompt: &str
         prompt: Some(prompt.to_string()),
         target_id: None,
     }) {
-        eprintln!("Failed to send request: {err}");
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "infer_send_failed",
+            "Failed to send request: {err}"
+        );
         return false;
     }
 
@@ -639,7 +715,11 @@ fn stream_prompt(client: &mut IpcClient, req_id: &str, model: &str, prompt: &str
                 return true;
             }
             _ => {
-                eprintln!("\n{line}");
+                let code = extract_json_string(&line, "code")
+                    .unwrap_or_else(|| "stream_error".to_string());
+                let msg = extract_json_string(&line, "message")
+                    .unwrap_or_else(|| "daemon returned non-delta event".to_string());
+                oktin_log!(LogLevel::Error, "oktin-cli", &code, "{msg}");
                 return false;
             }
         }
@@ -703,8 +783,11 @@ fn cmd_run(args: &[String]) {
     }
 
     if positional.is_empty() {
-        eprintln!(
-            "Error: model is required. Usage: oktin run <model> [prompt] [--cpu|--gpu|--hybrid|--auto] [--q4|--bf16]"
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_model_arg",
+            "model is required. Usage: oktin run <model> [prompt] [--cpu|--gpu|--hybrid|--auto] [--q4|--bf16]"
         );
         process::exit(1);
     }
@@ -722,12 +805,20 @@ fn cmd_run(args: &[String]) {
             .to_lowercase();
         if resolve_model_file(&slug).is_none() {
             if !is_safe_hf_repo(raw_model) {
-                eprintln!(
-                    "Error: repository '{raw_model}' is invalid. Use 'owner/model' without '..' or unsafe characters."
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "invalid_hf_repo",
+                    "repository '{raw_model}' is invalid. Use 'owner/model' without '..' or unsafe characters."
                 );
                 process::exit(1);
             }
-            eprintln!("Model '{raw_model}' not found locally; pulling from Hugging Face...");
+            oktin_log!(
+                LogLevel::Info,
+                "oktin-cli",
+                "model_auto_pull",
+                "Model '{raw_model}' not found locally; pulling from Hugging Face..."
+            );
             cmd_pull(&[raw_model.to_string()]);
         }
         pulled_slug = slug;
@@ -809,8 +900,11 @@ fn cmd_run(args: &[String]) {
             None,
         );
         if effective_device == "gpu" || effective_device == "hybrid" {
-            eprintln!(
-                "[oktin v{}] {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
+            oktin_log!(
+                LogLevel::Info,
+                "oktin-cli",
+                "run_banner",
+                "v{} {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
                 env!("CARGO_PKG_VERSION"),
                 gpu_info.name,
                 effective_device.to_uppercase(),
@@ -819,23 +913,29 @@ fn cmd_run(args: &[String]) {
                 profile.governor_mode
             );
         } else {
-            eprintln!(
-                "[oktin v{}] {model} | CPU | {} | ctx={ctx_len} | mode={:?}",
+            oktin_log!(
+                LogLevel::Info,
+                "oktin-cli",
+                "run_banner",
+                "v{} {model} | CPU | {} | ctx={ctx_len} | mode={:?}",
                 env!("CARGO_PKG_VERSION"),
                 chosen_quant.to_uppercase(),
                 profile.governor_mode
             );
         }
         if chosen_quant.eq_ignore_ascii_case("bf16") {
-            eprintln!(
-                "Note: context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048."
+            oktin_log!(
+                LogLevel::Info,
+                "oktin-cli",
+                "bf16_ctx_cap",
+                "context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048."
             );
         }
 
         match ensure_daemon_running(&socket_path, model, effective_device, chosen_quant) {
             Ok(c) => c,
             Err(err) => {
-                eprintln!("Error: {err}");
+                oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{err}");
                 process::exit(1);
             }
         }
@@ -892,8 +992,11 @@ fn cmd_default(args: &[String]) {
             let mut installed = discover_installed_models();
             installed.sort_by_key(|a| std::cmp::Reverse(a.2));
             let Some((model, _, _)) = installed.into_iter().next() else {
-                eprintln!(
-                    "Error: no models installed in ~/.local/share/oktin/models/. Run: oktin pull <hf-repo>"
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "no_models_installed",
+                    "no models installed in ~/.local/share/oktin/models/. Run: oktin pull <hf-repo>"
                 );
                 process::exit(1);
             };
@@ -905,7 +1008,7 @@ fn cmd_default(args: &[String]) {
             let mut client = match ensure_daemon_running(&socket_path, &model, dev, quant) {
                 Ok(c) => c,
                 Err(err) => {
-                    eprintln!("Error: {err}");
+                    oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{err}");
                     process::exit(1);
                 }
             };
@@ -939,7 +1042,12 @@ fn main() {
         "help" | "--help" | "-h" => {
             if let Some(sub) = args.get(1) {
                 if !print_command_help(sub) {
-                    eprintln!("Unknown command '{sub}'\n");
+                    oktin_log!(
+                        LogLevel::Error,
+                        "oktin-cli",
+                        "unknown_command",
+                        "Unknown command '{sub}'"
+                    );
                     print_usage();
                     process::exit(1);
                 }
@@ -956,10 +1064,19 @@ fn main() {
                 let cache_path = oktin_hw::microprobe::default_hw_profile_cache_path();
                 let _ = oktin_hw::microprobe::save_microprobe_cache(&cache_path, "local", &caps);
                 if let Some(bw) = caps.measured_bw_cpu_gbs {
-                    println!(
-                        "[probe] CPU stream bandwidth: {bw:.2} GB/s (cached at {})",
-                        cache_path.display()
-                    );
+                    if args[1..].iter().any(|a| a == "--json") {
+                        oktin_protocol::oktin_log!(
+                            oktin_protocol::LogLevel::Info,
+                            "oktin-daemon",
+                            "cpu_bw_probe",
+                            "CPU stream bandwidth: {bw:.2} GB/s"
+                        );
+                    } else {
+                        println!(
+                            "[probe] CPU stream bandwidth: {bw:.2} GB/s (cached at {})",
+                            cache_path.display()
+                        );
+                    }
                 }
             }
             cmd_doctor();
@@ -992,7 +1109,12 @@ fn main() {
             println!("oktin version is {}", env!("CARGO_PKG_VERSION"));
         }
         other => {
-            eprintln!("Unknown command '{other}'\n");
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "unknown_command",
+                "Unknown command '{other}'"
+            );
             print_usage();
             process::exit(1);
         }

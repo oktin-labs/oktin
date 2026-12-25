@@ -126,8 +126,11 @@ pub fn cmd_bench(
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
     let Some(model) = parse_flag_value(args, "--model") else {
-        eprintln!(
-            "Error: --model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--runs N] [--soak N] [--prompt \"...\"] [--json]"
+        oktin_protocol::oktin_log!(
+            oktin_protocol::LogLevel::Error,
+            "oktin-cli",
+            "missing_model_arg",
+            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--runs N] [--soak N] [--prompt \"...\"] [--json]"
         );
         std::process::exit(1);
     };
@@ -147,7 +150,12 @@ pub fn cmd_bench(
         Err(_) => match ensure_daemon(&socket_path, &model, &device, &quant) {
             Ok(c) => c,
             Err(err) => {
-                eprintln!("Error: {err}");
+                oktin_protocol::oktin_log!(
+                    oktin_protocol::LogLevel::Error,
+                    "oktin-cli",
+                    "bench_daemon_error",
+                    "{err}"
+                );
                 std::process::exit(1);
             }
         },
@@ -160,7 +168,13 @@ pub fn cmd_bench(
         match run_once(&mut client, &req_id, &model, &prompt) {
             Ok(r) => results.push(r),
             Err(err) => {
-                eprintln!("Error on bench run {}: {err}", i + 1);
+                oktin_protocol::oktin_log!(
+                    oktin_protocol::LogLevel::Error,
+                    "oktin-cli",
+                    "bench_run_failed",
+                    "bench run {} failed: {err}",
+                    i + 1
+                );
                 std::process::exit(1);
             }
         }

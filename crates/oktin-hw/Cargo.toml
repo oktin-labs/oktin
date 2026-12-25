@@ -7,6 +7,7 @@ license.workspace = true
 description = "Zero-dependency hardware auto-profiler and adaptive resource budget calculator for Oktin"
 
 [dependencies]
+oktin-protocol = { path = "../oktin-protocol" }
 
 [lints]
 workspace = true

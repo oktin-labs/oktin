@@ -21,11 +21,37 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Build release
-        run: cargo build --release --workspace
+        run: cargo build --release --locked --workspace
+      - name: Binary size gate
+        run: |
+          BIN="target/release/oktin"
+          MAX_BYTES=1468006
+          SIZE=$(stat -c%s "$BIN")
+          echo "Binary size: ${SIZE} bytes (budget: ${MAX_BYTES} bytes)"
+          if [ "$SIZE" -gt "$MAX_BYTES" ]; then
+            echo "Error: ${BIN} exceeds 1.4 MB CPU-only budget (${SIZE} > ${MAX_BYTES} bytes)." >&2
+            exit 1
+          fi
+      - name: Reproducibility smoke test
+        env:
+          SOURCE_DATE_EPOCH: "1700000000"
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/oktin"
+        run: |
+          trap 'rm -rf target-repro-a target-repro-b' EXIT
+          CARGO_TARGET_DIR=target-repro-a cargo build --release --locked -p oktin-daemon
+          HASH1=$(sha256sum target-repro-a/release/oktin | awk '{print $1}')
+          echo "Build A SHA-256: ${HASH1}"
+          CARGO_TARGET_DIR=target-repro-b cargo build --release --locked -p oktin-daemon
+          HASH2=$(sha256sum target-repro-b/release/oktin | awk '{print $1}')
+          echo "Build B SHA-256: ${HASH2}"
+          if [ "$HASH1" != "$HASH2" ]; then
+            echo "Error: non-deterministic rebuild (${HASH1} != ${HASH2})." >&2
+            exit 1
+          fi
 
   security-gate:
     runs-on: ubuntu-latest

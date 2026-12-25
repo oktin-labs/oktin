@@ -8,7 +8,7 @@ use std::sync::atomic::{Ordering, compiler_fence};
 pub const DEFAULT_MAX_TOKENS: usize = 512;
 
 /// Zero Data Retention (ZDR) operating mode.
-/// `Strict` is the unconditional default in Oktin v0.1.2.
+/// `Strict` is the unconditional default since Oktin v0.1.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ZdrMode {
     /// Default: zero `.kv` disk spill, zero `runs.jsonl`, zero cross-request prefix reuse, zeroize host buffers.
@@ -286,6 +286,16 @@ impl TrimLevel {
         self as u8
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::L0Normal => "normal",
+            Self::L1ShrinkScratch => "mild",
+            Self::L2EvictColdKv => "moderate",
+            Self::L3DowngradeOrUnload => "high",
+            Self::L4RejectNew => "critical",
+        }
+    }
+
     pub fn from_pressure(
         ram_avail_pct: f32,
         vram_avail_pct: Option<f32>,
@@ -422,10 +432,110 @@ pub fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
     out
+}
+
+/// ZDR-safe structured log severity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "error" | "err" => Some(Self::Error),
+            "warn" | "warning" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" | "dbg" => Some(Self::Debug),
+            _ => None,
+        }
+    }
+}
+
+/// Reads `OKTIN_LOG_LEVEL` from the environment, defaulting to [`LogLevel::Info`].
+pub fn current_log_level() -> LogLevel {
+    std::env::var("OKTIN_LOG_LEVEL")
+        .ok()
+        .and_then(|v| LogLevel::parse(&v))
+        .unwrap_or(LogLevel::Info)
+}
+
+/// Strips `\r`, `\n`, and control characters (keeping spaces and printable UTF-8) to prevent log injection.
+pub fn sanitize_log_field(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
+        .collect()
+}
+
+/// Formats a single structured log event as either JSON or compact `key=value` text.
+/// Callers must never pass prompts, completions, API keys, token IDs, or raw payloads.
+pub fn format_log_event(
+    level: LogLevel,
+    target: &str,
+    code: &str,
+    msg: &str,
+    json: bool,
+) -> String {
+    let target = sanitize_log_field(target);
+    let code = sanitize_log_field(code);
+    let msg = sanitize_log_field(msg);
+    if json {
+        format!(
+            "{{\"level\":\"{}\",\"target\":\"{}\",\"code\":\"{}\",\"msg\":\"{}\"}}",
+            level.as_str(),
+            escape_json(&target),
+            escape_json(&code),
+            escape_json(&msg),
+        )
+    } else {
+        let escaped_msg = msg.replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            "level={} target={} code={} msg=\"{}\"",
+            level.as_str(),
+            target,
+            code,
+            escaped_msg,
+        )
+    }
+}
+
+/// Emits a ZDR-safe structured log event to `stderr`, filtered by `OKTIN_LOG_LEVEL`.
+/// Uses JSON output when `OKTIN_LOG_FORMAT=json`.
+pub fn log_event(level: LogLevel, target: &str, code: &str, msg: &str) {
+    if level > current_log_level() {
+        return;
+    }
+    let json =
+        std::env::var("OKTIN_LOG_FORMAT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    eprintln!("{}", format_log_event(level, target, code, msg, json));
+}
+
+/// Emits a formatted ZDR-safe structured log event via [`log_event`].
+#[macro_export]
+macro_rules! oktin_log {
+    ($level:expr, $target:expr, $code:expr, $($arg:tt)*) => {
+        $crate::log_event($level, $target, $code, &format!($($arg)*))
+    };
 }
 
 /// Returns the default stateless run telemetry path (`$XDG_STATE_HOME/oktin/runs.jsonl` or `~/.local/state/oktin/runs.jsonl`).
@@ -610,5 +720,53 @@ mod tests {
         let mut logits = [1.5f32, -2.5, 3.25];
         zeroize_f32(&mut logits);
         assert!(logits.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn test_logger_parse_sanitize_and_format() {
+        assert_eq!(LogLevel::parse("error"), Some(LogLevel::Error));
+        assert_eq!(LogLevel::parse("ERR"), Some(LogLevel::Error));
+        assert_eq!(LogLevel::parse("warn"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse(" warning "), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("INFO"), Some(LogLevel::Info));
+        assert_eq!(LogLevel::parse("debug"), Some(LogLevel::Debug));
+        assert_eq!(LogLevel::parse("dbg"), Some(LogLevel::Debug));
+        assert_eq!(LogLevel::parse("trace"), None);
+        assert!(LogLevel::Error < LogLevel::Warn);
+        assert!(LogLevel::Warn < LogLevel::Info);
+        assert!(LogLevel::Info < LogLevel::Debug);
+        assert_eq!(LogLevel::Warn.as_str(), "warn");
+
+        let dirty = "hello\r\nworld\x1b[31m!\x00 café";
+        let clean = sanitize_log_field(dirty);
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x00'));
+        assert_eq!(clean, "helloworld[31m! café");
+
+        let json = format_log_event(
+            LogLevel::Warn,
+            "oktin-core",
+            "flash_fallback",
+            "line1\nline2 \"ok\"",
+            true,
+        );
+        assert_eq!(
+            json,
+            r#"{"level":"warn","target":"oktin-core","code":"flash_fallback","msg":"line1line2 \"ok\""}"#
+        );
+
+        let compact = format_log_event(
+            LogLevel::Info,
+            "oktin-vulkan",
+            "vk_init",
+            "device=\"gpu\"\r\nready",
+            false,
+        );
+        assert_eq!(
+            compact,
+            r#"level=info target=oktin-vulkan code=vk_init msg="device=\"gpu\"ready""#
+        );
     }
 }

@@ -122,6 +122,15 @@ impl OktinEngineBuilder {
     }
 
     pub fn build(self) -> Result<OktinEngine, EngineError> {
+        if matches!(
+            self.device,
+            DevicePolicy::Cuda | DevicePolicy::Vulkan | DevicePolicy::Metal | DevicePolicy::Rocm
+        ) {
+            return Err(EngineError::new(
+                "backend_unavailable",
+                "direct GPU dispatch in oktin-engine SDK is not yet wired; use DevicePolicy::Auto/Cpu or oktin-daemon",
+            ));
+        }
         let model_path = self
             .model_path
             .ok_or_else(|| EngineError::new("config", "model_path is required"))?;
@@ -442,5 +451,15 @@ mod tests {
         assert!(contents.contains("\"decode_tps\":91.41"));
         assert!(!contents.contains("prompt_text"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_builder_rejects_explicit_gpu_device_policy() {
+        let res = OktinEngine::builder()
+            .model_path("/nonexistent/model")
+            .device(DevicePolicy::Cuda)
+            .build();
+        let err = res.err().expect("explicit GPU policy must fail");
+        assert_eq!(err.code, "backend_unavailable");
     }
 }

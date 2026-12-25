@@ -1,0 +1,81 @@
+name: Benchmark Receipt
+description: Submit sanitized real-hardware benchmark receipts for Apple Silicon (Metal), AMD (ROCm/Vulkan), Intel Arc (Vulkan), ARM64 SBCs (RPi 5, RK3588, Orin Nano), or NVIDIA/CPU
+labels: ["benchmark-receipt", "hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `./scripts/verify_hardware.sh` (add `--model <name> --runs 3` to include TTFT and decode TPS numbers).
+        The script automatically strips `$USER`, `$HOME` paths, and hostnames and never includes prompt text.
+        Non-NVIDIA backends remain *CI-checked, awaiting hardware receipts* until verified receipts are submitted here.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Accelerator / Platform
+      description: Select the primary hardware class tested.
+      options:
+        - Apple Silicon (Metal)
+        - AMD (ROCm / HIP)
+        - AMD (Vulkan 1.3)
+        - Intel Arc (Vulkan 1.3)
+        - ARM64 SBC — Raspberry Pi 5
+        - ARM64 SBC — RK3588
+        - ARM64 SBC — Jetson Orin Nano
+        - NVIDIA (CUDA)
+        - CPU-only (x86_64 / ARM64)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU / Accelerator / Memory
+      description: Exact chip/GPU name, core count, unified or discrete memory/VRAM capacity.
+      placeholder: e.g. Apple M3 Max (30-core GPU, 36 GB unified) or RX 7900 XTX (24 GB VRAM)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS / Kernel / Driver
+      description: Operating system, kernel version, and GPU driver / toolkit version (if applicable).
+      placeholder: e.g. macOS 15.2 / Linux 6.11, Mesa RADV 24.3 or ROCm 6.2
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Oktin version
+      description: Output of `oktin --version` (or commit SHA).
+      placeholder: v0.1.3
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command run
+      description: Exact command used to produce the receipt (no private prompts or paths).
+      placeholder: ./scripts/verify_hardware.sh --model Qwen/Qwen2.5-3B-Instruct --runs 3
+    validations:
+      required: true
+  - type: textarea
+    id: receipt
+    attributes:
+      label: Sanitized `verify_hardware.sh` output (JSON / Markdown)
+      description: Paste the sanitized JSON summary or Markdown receipt block emitted by `./scripts/verify_hardware.sh`.
+    validations:
+      required: true
+  - type: textarea
+    id: zdr
+    attributes:
+      label: ZDR check result (`oktin zdr --check --json`)
+      description: Paste the sanitized output of `oktin zdr --check --json`.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes or issues encountered
+      description: Thermal throttling, build flags, driver quirks, crashes, or follow-up observations.
+    validations:
+      required: false

@@ -5,6 +5,10 @@
 #
 # Zero admin rights, zero Python, zero Docker.
 
+param(
+    [switch]$AllowUnverified
+)
+
 $ErrorActionPreference = "Stop"
 
 $InstallDir = if ($env:OKTIN_INSTALL_DIR) { $env:OKTIN_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "oktin\bin" }
@@ -14,6 +18,7 @@ $RepoUrl = if ($env:OKTIN_REPO_URL) { $env:OKTIN_REPO_URL } else { "https://gith
 $Ref = if ($env:OKTIN_REF) { $env:OKTIN_REF } else { "main" }
 $Version = if ($env:OKTIN_VERSION) { $env:OKTIN_VERSION } else { "latest" }
 $FromSource = ($env:OKTIN_FROM_SOURCE -eq "1")
+$AllowUnverified = $AllowUnverified.IsPresent -or ($env:OKTIN_ALLOW_UNVERIFIED -eq "1")
 
 $TmpDir = $null
 $WorkDir = (Get-Location).Path
@@ -70,6 +75,7 @@ function Try-InstallPrebuilt {
         return $false
     }
 
+    $ChecksumOk = $false
     try {
         Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
         $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match ("\s\*?" + [regex]::Escape($Asset) + "$") } | Select-Object -First 1
@@ -81,9 +87,20 @@ function Try-InstallPrebuilt {
                 return $false
             }
             Write-Host "==> Verified SHA256 checksum."
+            $ChecksumOk = $true
+        } else {
+            Write-Warning "Checksum entry for $Asset not found in SHA256SUMS.txt."
         }
     } catch {
-        Write-Warning "SHA256SUMS.txt not available; skipping checksum verification."
+        Write-Warning "SHA256SUMS.txt could not be downloaded from $BaseUrl/SHA256SUMS.txt."
+    }
+    if (-not $ChecksumOk) {
+        if ($AllowUnverified) {
+            Write-Warning "Continuing without SHA256 verification due to -AllowUnverified."
+        } else {
+            Write-Warning "Refusing unverified binary (pass -AllowUnverified or set OKTIN_FROM_SOURCE=1)."
+            return $false
+        }
     }
 
     Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
@@ -145,7 +162,7 @@ try {
             $Detected = $Backend -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ }
         }
 
-        $DaemonArgs = @("build", "--release", "-p", "oktin-daemon")
+        $DaemonArgs = @("build", "--release", "--locked", "-p", "oktin-daemon")
         if ($Detected.Count -gt 0) {
             $FeatureStr = ($Detected -join ",")
             $DaemonArgs += @("--features", $FeatureStr)
@@ -157,7 +174,7 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         Write-Host "==> Building oktin-edge (release)..."
-        cargo build --release -p oktin-edge
+        cargo build --release --locked -p oktin-edge
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null

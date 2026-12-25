@@ -1,7 +1,7 @@
 pub mod calibrate;
 pub mod cuda_loader;
 
-use oktin_core::{EngineError, TransformerEngine};
+use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{
     IpcError, IpcServer, IpcStream, Method, ModelDescriptor, Request, TokenUsage, format_cancelled,
@@ -9,7 +9,7 @@ use oktin_ipc::{
     format_preflight_rejected,
 };
 use oktin_loader::{MappedModel, ModelFormatLoader, open_model_auto};
-use oktin_protocol::{RunReceipt, ZdrMode, ZdrPolicy};
+use oktin_protocol::{LogLevel, RunReceipt, ZdrMode, ZdrPolicy, oktin_log};
 use oktin_scheduler::{BatchScheduler, BatchTicket};
 use oktin_tokenizer::BpeTokenizer;
 use std::collections::HashMap;
@@ -20,6 +20,31 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "cuda")]
+pub struct CudaRuntimeState {
+    pub engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
+    pub draft_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
+    pub speculative_k: AtomicUsize,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaRuntimeState {
+    pub fn new() -> Self {
+        Self {
+            engine: Mutex::new(None),
+            draft_engine: Mutex::new(None),
+            speculative_k: AtomicUsize::new(4),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Default for CudaRuntimeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct DaemonState {
     pub profile: HardwareProfile,
     pub model: Option<Box<dyn ModelFormatLoader>>,
@@ -29,11 +54,7 @@ pub struct DaemonState {
     pub backend_engine: Mutex<Option<Box<dyn oktin_backend::ComputeBackend>>>,
     pub cpu_q4_engine: Mutex<Option<oktin_core::CpuResidentEngine>>,
     #[cfg(feature = "cuda")]
-    pub cuda_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
-    #[cfg(feature = "cuda")]
-    pub draft_cuda_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
-    #[cfg(feature = "cuda")]
-    pub speculative_k: std::sync::atomic::AtomicUsize,
+    pub cuda: CudaRuntimeState,
     pub json_mode: AtomicBool,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
     pub live_prefill_chunk: AtomicUsize,
@@ -73,11 +94,7 @@ impl DaemonState {
             backend_engine: Mutex::new(None),
             cpu_q4_engine: Mutex::new(None),
             #[cfg(feature = "cuda")]
-            cuda_engine: Mutex::new(None),
-            #[cfg(feature = "cuda")]
-            draft_cuda_engine: Mutex::new(None),
-            #[cfg(feature = "cuda")]
-            speculative_k: std::sync::atomic::AtomicUsize::new(4),
+            cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
             governor_mode: Mutex::new(oktin_hw::governor::GovernorMode::Auto),
             live_prefill_chunk: AtomicUsize::new(32),
@@ -160,18 +177,21 @@ impl DaemonState {
                     .live_trim_level
                     .store(plan.trim_level.as_u8(), Ordering::Relaxed);
 
-                if plan.trim_level >= oktin_hw::governor::TrimLevel::High
+                if plan.trim_level >= oktin_hw::governor::TrimLevel::L3DowngradeOrUnload
                     && last_auto_trim.elapsed() >= Duration::from_secs(5)
                 {
                     last_auto_trim = Instant::now();
                     #[cfg(feature = "cuda")]
-                    if let Ok(mut cg) = state.cuda_engine.try_lock()
+                    if let Ok(mut cg) = state.cuda.engine.try_lock()
                         && let Some(ref mut ce) = *cg
                     {
                         let freed = ce.trim_memory();
                         if freed > 0 {
-                            eprintln!(
-                                "[governor] level={} auto-trimmed {:.1} MiB KV/scratch (psi_some={:.1}%, thermal={:?})",
+                            oktin_log!(
+                                LogLevel::Info,
+                                "oktin-daemon",
+                                "governor_auto_trim",
+                                "level={} auto-trimmed {:.1} MiB KV/scratch (psi_some={:.1}%, thermal={:?})",
                                 plan.trim_level.as_str(),
                                 freed as f64 / (1024.0 * 1024.0),
                                 plan.psi_mem_some,
@@ -206,7 +226,7 @@ impl DaemonState {
 
     #[cfg(feature = "cuda")]
     pub fn set_cuda_engine(&self, engine: oktin_cuda::resident::ResidentCudaEngine) {
-        if let Ok(mut g) = self.cuda_engine.lock() {
+        if let Ok(mut g) = self.cuda.engine.lock() {
             *g = Some(engine);
         }
     }
@@ -217,9 +237,10 @@ impl DaemonState {
         engine: oktin_cuda::resident::ResidentCudaEngine,
         draft_k: usize,
     ) {
-        self.speculative_k
+        self.cuda
+            .speculative_k
             .store(draft_k.clamp(1, 8), Ordering::SeqCst);
-        if let Ok(mut g) = self.draft_cuda_engine.lock() {
+        if let Ok(mut g) = self.cuda.draft_engine.lock() {
             *g = Some(engine);
         }
     }
@@ -335,6 +356,27 @@ pub(crate) fn tokenize_words(text: &str) -> Vec<u32> {
             h % 1000
         })
         .collect()
+}
+
+/// Returns the current process resident set size (RSS) in MiB by reading
+/// `/proc/self/statm` on Linux. Returns `0` on unsupported platforms or errors.
+pub fn current_process_rss_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+            && let Some(rss_pages_str) = statm.split_whitespace().nth(1)
+            && let Ok(rss_pages) = rss_pages_str.parse::<u64>()
+        {
+            let page_size = oktin_hw::profile::detect_page_size() as u64;
+            let bytes = rss_pages.saturating_mul(if page_size > 0 { page_size } else { 4096 });
+            return bytes / (1024 * 1024);
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 pub(crate) fn append_daemon_run_receipt(zdr: ZdrPolicy, receipt: RunReceipt) {

@@ -6,6 +6,7 @@ pub(crate) fn cmd_profile() {
 }
 
 pub(crate) fn cmd_doctor() {
+    let as_json = std::env::args().any(|a| a == "--json");
     let profile = HardwareProfile::detect();
     let gpu = CudaDeviceInfo::detect();
     let vram = VramBudget::from_info(&gpu, 512);
@@ -13,6 +14,33 @@ pub(crate) fn cmd_doctor() {
     let sock = default_socket_path();
     let daemon_online = IpcClient::connect_at(&sock).is_ok();
     let cuda_compiled = cfg!(feature = "cuda");
+
+    if as_json {
+        let cuda_arg = if gpu.available {
+            Some((gpu.name.clone(), gpu.compute_cap.clone()))
+        } else {
+            None
+        };
+        let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(
+            oktin_hw::governor::GovernorMode::Auto,
+            cuda_arg,
+        );
+        let exec_plan = dev_profile.build_execution_plan(None);
+        println!(
+            "{}",
+            format_doctor_json(&DoctorJsonContext {
+                profile: &profile,
+                gpu: &gpu,
+                vram: &vram,
+                dev_profile: &dev_profile,
+                exec_plan: &exec_plan,
+                models_installed: models.len(),
+                daemon_online,
+                sock: &sock,
+            })
+        );
+        return;
+    }
 
     println!(
         "=== Oktin Doctor Diagnostic Report (v{}) ===",
@@ -160,6 +188,81 @@ pub(crate) fn cmd_doctor() {
             sock.display()
         );
     }
+    println!(
+        "[Tip] Recommended      : {}",
+        recommended_run_tip(gpu.available, vram.usable_vram_mb)
+    );
+}
+
+pub(crate) fn recommended_run_tip(gpu_available: bool, usable_vram_mb: u64) -> &'static str {
+    if gpu_available && usable_vram_mb >= 3000 {
+        "oktin run <model> --device gpu --quant q4 (add --mode shared for zero-freeze laptop/desktop coexistence)"
+    } else if gpu_available {
+        "oktin run <model> --device auto --quant q4 --mode shared"
+    } else {
+        "oktin run <model> --device cpu --quant q4 --mode shared"
+    }
+}
+
+struct DoctorJsonContext<'a> {
+    profile: &'a HardwareProfile,
+    gpu: &'a CudaDeviceInfo,
+    vram: &'a VramBudget,
+    dev_profile: &'a oktin_hw::profile::OktinDeviceProfile,
+    exec_plan: &'a oktin_hw::profile::ExecutionPlan,
+    models_installed: usize,
+    daemon_online: bool,
+    sock: &'a std::path::Path,
+}
+
+fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
+    let DoctorJsonContext {
+        profile,
+        gpu,
+        vram,
+        dev_profile,
+        exec_plan,
+        models_installed,
+        daemon_online,
+        sock,
+    } = *ctx;
+    let simd_json: Vec<String> = profile
+        .simd_features
+        .iter()
+        .map(|s| format!("\"{}\"", oktin_ipc::escape_json(s)))
+        .collect();
+    format!(
+        "{{\"schema\":\"oktin.doctor.v1\",\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"logical_cores\":{},\"thread_budget\":{},\"simd_features\":[{}]}},\"memory\":{{\"total_mb\":{},\"available_mb\":{},\"hot_ram_budget_mb\":{}}},\"gpu\":{{\"available\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"vram_usable_mb\":{}}},\"storage\":{{\"class\":\"{}\",\"page_size\":{},\"sector_size\":{},\"io_strategy\":\"{:?}\",\"io_chunk_kb\":{},\"kv_compressor\":\"{}\"}},\"models_installed\":{},\"backends\":{{\"cpu\":true,\"cuda\":{},\"rocm\":{},\"metal\":{},\"vulkan\":{}}},\"daemon\":{{\"online\":{},\"socket\":\"{}\"}}}}",
+        oktin_ipc::escape_json(env!("CARGO_PKG_VERSION")),
+        oktin_ipc::escape_json(std::env::consts::OS),
+        oktin_ipc::escape_json(std::env::consts::ARCH),
+        profile.logical_cores,
+        profile.budget.thread_budget,
+        simd_json.join(","),
+        profile.memory.total_mb,
+        profile.memory.available_mb,
+        profile.budget.hot_ram_budget_mb,
+        gpu.available,
+        oktin_ipc::escape_json(&gpu.name),
+        oktin_ipc::escape_json(&gpu.compute_cap),
+        oktin_ipc::escape_json(&gpu.driver_version),
+        gpu.total_vram_mb,
+        gpu.free_vram_mb,
+        vram.usable_vram_mb,
+        oktin_ipc::escape_json(dev_profile.storage_class.as_str()),
+        dev_profile.page_size,
+        dev_profile.fs_sector_size,
+        exec_plan.io_strategy,
+        exec_plan.io_chunk_bytes / 1024,
+        oktin_ipc::escape_json(exec_plan.kv_compressor),
+        models_installed,
+        cfg!(feature = "cuda"),
+        oktin_rocm::is_compiled(),
+        oktin_metal::is_compiled(),
+        oktin_vulkan::is_compiled(),
+        daemon_online,
+        oktin_ipc::escape_json(&sock.display().to_string()),
+    )
 }
 
 pub(crate) fn parse_zdr_policy(args: &[String]) -> oktin_protocol::ZdrPolicy {
@@ -167,8 +270,11 @@ pub(crate) fn parse_zdr_policy(args: &[String]) -> oktin_protocol::ZdrPolicy {
         .or_else(|| std::env::var("OKTIN_ZDR_MODE").ok())
         .unwrap_or_else(|| "strict".to_string());
     let Some(mode) = oktin_protocol::ZdrMode::parse(&mode_str) else {
-        eprintln!(
-            "Error: Unsupported --zdr-mode '{mode_str}'. Valid options: strict, ephemeral, standard."
+        oktin_protocol::oktin_log!(
+            oktin_protocol::LogLevel::Error,
+            "oktin-cli",
+            "invalid_zdr_mode",
+            "Unsupported --zdr-mode '{mode_str}'. Valid options: strict, ephemeral, standard."
         );
         process::exit(1);
     };
@@ -184,4 +290,60 @@ pub(crate) fn parse_zdr_policy(args: &[String]) -> oktin_protocol::ZdrPolicy {
         false,
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_json_contains_schema_and_sections() {
+        let profile = HardwareProfile::detect();
+        let gpu = CudaDeviceInfo::detect();
+        let vram = VramBudget::from_info(&gpu, 512);
+        let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(
+            oktin_hw::governor::GovernorMode::Auto,
+            None,
+        );
+        let exec_plan = dev_profile.build_execution_plan(None);
+        let json = format_doctor_json(&DoctorJsonContext {
+            profile: &profile,
+            gpu: &gpu,
+            vram: &vram,
+            dev_profile: &dev_profile,
+            exec_plan: &exec_plan,
+            models_installed: 0,
+            daemon_online: false,
+            sock: std::path::Path::new("/run/user/1000/oktin/oktin.sock"),
+        });
+        assert!(json.starts_with('{') && json.ends_with('}'));
+        assert!(json.contains("\"schema\":\"oktin.doctor.v1\""));
+        assert!(json.contains("\"cpu\":{"));
+        assert!(json.contains("\"memory\":{"));
+        assert!(json.contains("\"gpu\":{"));
+        assert!(json.contains("\"storage\":{"));
+        assert!(json.contains("\"backends\":{\"cpu\":true,"));
+        assert!(json.contains(
+            "\"daemon\":{\"online\":false,\"socket\":\"/run/user/1000/oktin/oktin.sock\"}"
+        ));
+    }
+
+    #[test]
+    fn recommended_run_tip_matches_hardware_tier() {
+        let gpu_high = recommended_run_tip(true, 3000);
+        assert!(gpu_high.contains("--device gpu --quant q4"));
+        assert!(gpu_high.contains("--mode shared"));
+
+        let gpu_low = recommended_run_tip(true, 2999);
+        assert_eq!(
+            gpu_low,
+            "oktin run <model> --device auto --quant q4 --mode shared"
+        );
+
+        let cpu_only = recommended_run_tip(false, 8192);
+        assert_eq!(
+            cpu_only,
+            "oktin run <model> --device cpu --quant q4 --mode shared"
+        );
+    }
 }

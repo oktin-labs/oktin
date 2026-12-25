@@ -161,6 +161,17 @@ mod runtime {
         pub device_name: String,
     }
 
+    struct DispatchSpec<'a> {
+        dsl: vk::DescriptorSetLayout,
+        pl: vk::PipelineLayout,
+        pipe: vk::Pipeline,
+        bufs: &'a [(vk::Buffer, u64)],
+        push_consts: &'a [u8],
+        groups_x: u32,
+        out_buf_mem: vk::DeviceMemory,
+        out_len_bytes: usize,
+    }
+
     impl VulkanComputeDevice {
         pub fn new() -> Result<Self, VulkanError> {
             // SAFETY: dynamically loads the system Vulkan loader (libvulkan.so.1 / vulkan-1.dll).
@@ -353,18 +364,17 @@ mod runtime {
             Ok((buf, mem))
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn dispatch_and_read(
-            &self,
-            dsl: vk::DescriptorSetLayout,
-            pl: vk::PipelineLayout,
-            pipe: vk::Pipeline,
-            bufs: &[(vk::Buffer, u64)],
-            push_consts: &[u8],
-            groups_x: u32,
-            out_buf_mem: vk::DeviceMemory,
-            out_len_bytes: usize,
-        ) -> Result<Vec<u8>, VulkanError> {
+        fn dispatch_and_read(&self, spec: DispatchSpec<'_>) -> Result<Vec<u8>, VulkanError> {
+            let DispatchSpec {
+                dsl,
+                pl,
+                pipe,
+                bufs,
+                push_consts,
+                groups_x,
+                out_buf_mem,
+                out_len_bytes,
+            } = spec;
             let pool_sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(bufs.len() as u32)];
@@ -497,21 +507,21 @@ mod runtime {
             let mut pc = [0u8; 8];
             pc[0..4].copy_from_slice(&(out_dim as u32).to_le_bytes());
             pc[4..8].copy_from_slice(&(in_dim as u32).to_le_bytes());
-            let res = self.dispatch_and_read(
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
-                &[
+            let res = self.dispatch_and_read(DispatchSpec {
+                dsl: self.q4_dsl,
+                pl: self.q4_pl,
+                pipe: self.q4_pipe,
+                bufs: &[
                     (bw, packed.len().max(16) as u64),
                     (bs, s_bytes.len().max(16) as u64),
                     (bx, x_bytes.len().max(16) as u64),
                     (by, y_len.max(16) as u64),
                 ],
-                &pc,
-                out_dim as u32,
-                my,
-                y_len,
-            );
+                push_consts: &pc,
+                groups_x: out_dim as u32,
+                out_buf_mem: my,
+                out_len_bytes: y_len,
+            });
             unsafe {
                 for (b, m) in [(bw, mw), (bs, ms), (bx, mx), (by, my)] {
                     self.device.destroy_buffer(b, None);
@@ -539,20 +549,20 @@ mod runtime {
             let mut pc = [0u8; 8];
             pc[0..4].copy_from_slice(&(n as u32).to_le_bytes());
             pc[4..8].copy_from_slice(&eps.to_le_bytes());
-            let res = self.dispatch_and_read(
-                self.rms_dsl,
-                self.rms_pl,
-                self.rms_pipe,
-                &[
+            let res = self.dispatch_and_read(DispatchSpec {
+                dsl: self.rms_dsl,
+                pl: self.rms_pl,
+                pipe: self.rms_pipe,
+                bufs: &[
                     (bx, byte_len.max(16) as u64),
                     (bw, byte_len.max(16) as u64),
                     (by, byte_len.max(16) as u64),
                 ],
-                &pc,
-                1,
-                my,
-                byte_len,
-            );
+                push_consts: &pc,
+                groups_x: 1,
+                out_buf_mem: my,
+                out_len_bytes: byte_len,
+            });
             unsafe {
                 for (b, m) in [(bx, mx), (bw, mw), (by, my)] {
                     self.device.destroy_buffer(b, None);
@@ -615,21 +625,21 @@ mod runtime {
             let mut pc = [0u8; 8];
             pc[0..4].copy_from_slice(&(w.out_dim as u32).to_le_bytes());
             pc[4..8].copy_from_slice(&(w.in_dim as u32).to_le_bytes());
-            let res = self.dispatch_and_read(
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
-                &[
+            let res = self.dispatch_and_read(DispatchSpec {
+                dsl: self.q4_dsl,
+                pl: self.q4_pl,
+                pipe: self.q4_pipe,
+                bufs: &[
                     (w.buf_w, w.w_bytes),
                     (w.buf_s, w.s_bytes),
                     (bx, x_bytes.len().max(16) as u64),
                     (by, y_len.max(16) as u64),
                 ],
-                &pc,
-                w.out_dim as u32,
-                my,
-                y_len,
-            );
+                push_consts: &pc,
+                groups_x: w.out_dim as u32,
+                out_buf_mem: my,
+                out_len_bytes: y_len,
+            });
             unsafe {
                 self.device.destroy_buffer(bx, None);
                 self.device.free_memory(mx, None);
@@ -959,12 +969,18 @@ mod tests {
         {
             assert!(is_compiled());
             let Ok(dev) = VulkanComputeDevice::new() else {
-                eprintln!(
+                oktin_protocol::oktin_log!(
+                    oktin_protocol::LogLevel::Warn,
+                    "oktin-vulkan",
+                    "no_device",
                     "No Vulkan 1.3 compute GPU present on this runner; skipping live parity."
                 );
                 return;
             };
-            eprintln!(
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Info,
+                "oktin-vulkan",
+                "device_detected",
                 "Testing live Vulkan 1.3 compute on: {} (queue_family={})",
                 dev.device_name,
                 dev.queue_family_index()

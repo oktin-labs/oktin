@@ -1,6 +1,7 @@
 use std::fmt;
 use std::process::Command;
 
+pub mod mini_blas;
 pub mod nvrtc;
 pub mod resident;
 
@@ -43,6 +44,10 @@ impl CudaDeviceInfo {
     pub fn detect() -> Self {
         #[cfg(feature = "cuda")]
         {
+            if std::env::var("OKTIN_CUDA_SPIN").as_deref() != Ok("1") {
+                // SAFETY: Configures CUDA host sync schedule before context creation; benign no-op if already active.
+                let _ = unsafe { ffi::oktin_cuda_enable_blocking_sync() };
+            }
             if unsafe { ffi::oktin_cuda_device_count() } > 0 {
                 let mut free_b: usize = 0;
                 let mut total_b: usize = 0;
@@ -257,6 +262,7 @@ mod ffi {
 
     unsafe extern "C" {
         pub fn oktin_cuda_device_count() -> i32;
+        pub fn oktin_cuda_enable_blocking_sync() -> i32;
         pub fn oktin_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
         pub fn oktin_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn oktin_cuda_synchronize() -> i32;
@@ -316,6 +322,19 @@ pub struct CudaDevice {
     pub budget: VramBudget,
 }
 
+/// Parameters for [`CudaDevice::gqa_attention_kv`].
+#[cfg(feature = "cuda")]
+pub struct GqaAttentionParams<'a> {
+    pub q: &'a [f32],
+    pub k_cache: &'a [f32],
+    pub v_cache: &'a [f32],
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub seq_len: usize,
+    pub scale: f32,
+}
+
 impl CudaDevice {
     pub fn new(safety_margin_mb: u64) -> Result<Self, CudaError> {
         let info = CudaDeviceInfo::detect();
@@ -334,20 +353,19 @@ impl CudaDevice {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn gqa_attention_kv(
-        &self,
-        q: &[f32],
-        k_cache: &[f32],
-        v_cache: &[f32],
-        num_heads: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        seq_len: usize,
-        scale: f32,
-    ) -> Result<Vec<f32>, CudaError> {
+    pub fn gqa_attention_kv(&self, params: GqaAttentionParams<'_>) -> Result<Vec<f32>, CudaError> {
         use crate::resident::DeviceBuf;
         use std::ffi::c_void;
+        let GqaAttentionParams {
+            q,
+            k_cache,
+            v_cache,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            seq_len,
+            scale,
+        } = params;
         let out_len = num_heads * head_dim;
         unsafe {
             let chk = |rc: i32| {

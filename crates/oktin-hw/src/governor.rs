@@ -44,32 +44,7 @@ impl fmt::Display for GovernorMode {
     }
 }
 
-/// Deterministic pressure & thermal escalation ladder (Levels 0–4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum TrimLevel {
-    #[default]
-    Normal = 0,
-    Mild = 1,
-    Moderate = 2,
-    High = 3,
-    Critical = 4,
-}
-
-impl TrimLevel {
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Mild => "mild",
-            Self::Moderate => "moderate",
-            Self::High => "high",
-            Self::Critical => "critical",
-        }
-    }
-}
+pub use oktin_protocol::TrimLevel;
 
 /// Parsed Linux Pressure Stall Information (PSI) reading from `/proc/pressure/*`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -255,7 +230,7 @@ pub fn evaluate_trim_level(
     thermal_c: Option<f32>,
 ) -> TrimLevel {
     if avail_ram_mb < 256 || thermal_c.is_some_and(|t| t >= 90.0) {
-        return TrimLevel::Critical;
+        return TrimLevel::L4RejectNew;
     }
 
     if mode == GovernorMode::Dedicated {
@@ -264,22 +239,58 @@ pub fn evaluate_trim_level(
             || psi_mem.full_avg10 >= 15.0
             || thermal_c.is_some_and(|t| t >= 85.0)
         {
-            TrimLevel::High
+            TrimLevel::L3DowngradeOrUnload
         } else {
-            TrimLevel::Normal
+            TrimLevel::L0Normal
         };
     }
 
     if avail_ram_mb < 512 || psi_mem.full_avg10 >= 5.0 || thermal_c.is_some_and(|t| t >= 82.0) {
-        return TrimLevel::High;
+        return TrimLevel::L3DowngradeOrUnload;
     }
     if avail_ram_mb < 1024 || psi_mem.some_avg10 >= 15.0 || thermal_c.is_some_and(|t| t >= 76.0) {
-        return TrimLevel::Moderate;
+        return TrimLevel::L2EvictColdKv;
     }
     if psi_mem.some_avg10 >= 5.0 || thermal_c.is_some_and(|t| t >= 70.0) {
-        return TrimLevel::Mild;
+        return TrimLevel::L1ShrinkScratch;
     }
-    TrimLevel::Normal
+    TrimLevel::L0Normal
+}
+
+/// Threshold constants for zero-freeze desktop coexistence.
+const AUTO_PRESSURE_CPU_SOME_AVG10: f32 = 15.0;
+const AUTO_PRESSURE_MEM_SOME_AVG10: f32 = 5.0;
+const AUTO_PRESSURE_THERMAL_C: f32 = 80.0;
+const AUTO_IDLE_CPU_SOME_AVG10: f32 = 2.0;
+const AUTO_IDLE_MEM_SOME_AVG10: f32 = 1.0;
+const AUTO_IDLE_THERMAL_C: f32 = 75.0;
+const DEDICATED_CRITICAL_THERMAL_C: f32 = 92.0;
+
+/// Returns `true` when CPU/memory PSI or thermal readings indicate active host contention.
+pub fn is_desktop_pressured(
+    psi_mem: PsiSample,
+    psi_cpu: PsiSample,
+    thermal_c: Option<f32>,
+) -> bool {
+    psi_cpu.some_avg10 >= AUTO_PRESSURE_CPU_SOME_AVG10
+        || psi_mem.some_avg10 >= AUTO_PRESSURE_MEM_SOME_AVG10
+        || thermal_c.is_some_and(|t| t >= AUTO_PRESSURE_THERMAL_C)
+}
+
+/// Returns `true` when the host is cool and idle enough to unlock full throughput in `Auto` mode.
+fn is_host_idle_and_cool(psi_mem: PsiSample, psi_cpu: PsiSample, thermal_c: Option<f32>) -> bool {
+    psi_cpu.some_avg10 < AUTO_IDLE_CPU_SOME_AVG10
+        && psi_mem.some_avg10 < AUTO_IDLE_MEM_SOME_AVG10
+        && thermal_c.is_none_or(|t| t < AUTO_IDLE_THERMAL_C)
+}
+
+/// Target POSIX `nice` value for the given governor mode and contention state.
+fn target_nice(mode: GovernorMode, pressured: bool) -> i32 {
+    match mode {
+        GovernorMode::Shared => 5,
+        GovernorMode::Auto if pressured => 5,
+        GovernorMode::Auto | GovernorMode::Dedicated => 0,
+    }
 }
 
 /// Effective runtime parameters derived by the Elastic Resource Governor.
@@ -294,7 +305,7 @@ pub struct GovernorPlan {
     pub thermal_c: Option<f32>,
 }
 
-/// Computes the live governor plan for the current host state.
+/// Computes the live governor plan for the current host state (memory PSI + thermal).
 pub fn compute_governor_plan(
     mode: GovernorMode,
     total_ram_mb: u64,
@@ -302,18 +313,73 @@ pub fn compute_governor_plan(
     psi_mem: PsiSample,
     thermal_c: Option<f32>,
 ) -> GovernorPlan {
+    compute_governor_plan_with_cpu(
+        mode,
+        total_ram_mb,
+        avail_ram_mb,
+        psi_mem,
+        PsiSample::default(),
+        thermal_c,
+    )
+}
+
+/// Computes the live governor plan using memory PSI, CPU PSI, and thermal inputs.
+pub fn compute_governor_plan_with_cpu(
+    mode: GovernorMode,
+    total_ram_mb: u64,
+    avail_ram_mb: u64,
+    psi_mem: PsiSample,
+    psi_cpu: PsiSample,
+    thermal_c: Option<f32>,
+) -> GovernorPlan {
     let trim_level = evaluate_trim_level(mode, avail_ram_mb, psi_mem, thermal_c);
-    let prefill_chunk = match (mode, trim_level) {
-        (GovernorMode::Dedicated, TrimLevel::Normal) => 64,
-        (_, TrimLevel::Normal) => 32,
-        (_, TrimLevel::Mild) => 16,
-        (_, TrimLevel::Moderate | TrimLevel::High | TrimLevel::Critical) => 8,
-    };
-    let yield_ms = match (mode, trim_level) {
-        (GovernorMode::Dedicated, _) => 0,
-        (_, TrimLevel::Normal) => 0,
-        (_, TrimLevel::Mild) => 1,
-        (_, TrimLevel::Moderate | TrimLevel::High | TrimLevel::Critical) => 2,
+    let (prefill_chunk, yield_ms) = match mode {
+        GovernorMode::Dedicated => {
+            if thermal_c.is_some_and(|t| t >= DEDICATED_CRITICAL_THERMAL_C) {
+                // Keep chunk >= 32 so GPU stays on the SMEM INT8 DP4A path (4x less DRAM energy/token)
+                // while yielding 2ms between chunks for thermal relief.
+                (32, 2)
+            } else {
+                // Full silicon throughput: unrestricted chunk (0) and zero voluntary yield.
+                (0, 0)
+            }
+        }
+        GovernorMode::Shared => match trim_level {
+            TrimLevel::L0Normal => (32, 1),
+            TrimLevel::L1ShrinkScratch => (16, 2),
+            TrimLevel::L2EvictColdKv | TrimLevel::L3DowngradeOrUnload | TrimLevel::L4RejectNew => {
+                (8, 4)
+            }
+        },
+        GovernorMode::Auto => {
+            let critical = matches!(
+                trim_level,
+                TrimLevel::L3DowngradeOrUnload | TrimLevel::L4RejectNew
+            ) || psi_cpu.some_avg10 >= 40.0
+                || psi_mem.some_avg10 >= 15.0
+                || thermal_c.is_some_and(|t| t >= 88.0);
+            let high = matches!(trim_level, TrimLevel::L2EvictColdKv)
+                || psi_cpu.some_avg10 >= 25.0
+                || psi_mem.some_avg10 >= 10.0
+                || thermal_c.is_some_and(|t| t >= 84.0);
+            let moderate = is_desktop_pressured(psi_mem, psi_cpu, thermal_c)
+                || matches!(trim_level, TrimLevel::L1ShrinkScratch);
+
+            if critical {
+                // Keep chunk >= 32 to avoid the 4x slower/hotter DRAM-bound fallback below SMEM DP4A crossover.
+                (32, 4)
+            } else if high {
+                (64, 2)
+            } else if moderate {
+                (64, 1)
+            } else if is_host_idle_and_cool(psi_mem, psi_cpu, thermal_c) {
+                // Idle/cool: unlock full speed (0 = unrestricted 128).
+                (0, 0)
+            } else {
+                // Transition hysteresis band between idle and pressured.
+                (64, 1)
+            }
+        }
     };
     // Adaptive low-RAM rule derived from available memory headroom (pure, no fixed total-RAM ceiling).
     let recommended_kv_quant = if (avail_ram_mb > 0 && avail_ram_mb <= 4096)
@@ -334,21 +400,28 @@ pub fn compute_governor_plan(
     }
 }
 
-/// Applies best-effort OS-native scheduling priority / QoS for the active governor mode:
-/// - Linux: `setpriority(PRIO_PROCESS, 0, nice)` (`+5` in `shared`, `0` otherwise)
-/// - macOS: `pthread_set_qos_class_self_np` (`UTILITY` in `shared`, `USER_INTERACTIVE` in `dedicated`)
-/// - Windows: `SetProcessInformation(ProcessPowerThrottling)` (`EcoQoS` on in `shared`, off in `dedicated`)
+/// Applies best-effort OS-native scheduling priority / QoS for the active governor mode
+/// using live host pressure signals for `Auto` mode.
+/// - Linux: `setpriority(PRIO_PROCESS, 0, nice)` (`+5` in `shared` or pressured `auto`, `0` otherwise)
+/// - macOS: `pthread_set_qos_class_self_np` (`UTILITY` in `shared` or pressured `auto`, `USER_INTERACTIVE` in `dedicated`)
+/// - Windows: `SetProcessInformation(ProcessPowerThrottling)` (`EcoQoS` on in `shared` or pressured `auto`, off otherwise)
 pub fn apply_os_qos(mode: GovernorMode) {
+    let pressured = mode == GovernorMode::Auto
+        && is_desktop_pressured(read_psi_memory(), read_psi_cpu(), read_thermal_max_c());
+    apply_os_qos_with_pressure(mode, pressured);
+}
+
+/// Applies best-effort OS-native scheduling priority / QoS for an explicit contention state.
+pub fn apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) {
+    let soften = matches!(mode, GovernorMode::Shared) || (mode == GovernorMode::Auto && pressured);
+
     #[cfg(target_os = "linux")]
     {
         unsafe extern "C" {
             fn setpriority(which: i32, who: u32, prio: i32) -> i32;
         }
         const PRIO_PROCESS: i32 = 0;
-        let prio = match mode {
-            GovernorMode::Shared => 5,
-            GovernorMode::Auto | GovernorMode::Dedicated => 0,
-        };
+        let prio = target_nice(mode, pressured);
         // SAFETY: Standard POSIX setpriority syscall on current process (who=0).
         let _ = unsafe { setpriority(PRIO_PROCESS, 0, prio) };
     }
@@ -361,10 +434,12 @@ pub fn apply_os_qos(mode: GovernorMode) {
         const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
         const QOS_CLASS_DEFAULT: u32 = 0x15;
         const QOS_CLASS_UTILITY: u32 = 0x11;
-        let cls = match mode {
-            GovernorMode::Shared => QOS_CLASS_UTILITY,
-            GovernorMode::Auto => QOS_CLASS_DEFAULT,
-            GovernorMode::Dedicated => QOS_CLASS_USER_INTERACTIVE,
+        let cls = if soften {
+            QOS_CLASS_UTILITY
+        } else if mode == GovernorMode::Dedicated {
+            QOS_CLASS_USER_INTERACTIVE
+        } else {
+            QOS_CLASS_DEFAULT
         };
         // SAFETY: Standard Apple libpthread QoS hint for the current thread.
         let _ = unsafe { pthread_set_qos_class_self_np(cls, 0) };
@@ -394,7 +469,7 @@ pub fn apply_os_qos(mode: GovernorMode) {
         let state = ProcessPowerThrottlingState {
             version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            state_mask: if mode == GovernorMode::Shared {
+            state_mask: if soften {
                 PROCESS_POWER_THROTTLING_EXECUTION_SPEED
             } else {
                 0
@@ -410,14 +485,17 @@ pub fn apply_os_qos(mode: GovernorMode) {
             )
         };
     }
+
+    let _ = soften;
 }
 
 /// Convenience helper sampling live host metrics and computing the active plan.
 pub fn sample_live_plan(mode: GovernorMode, total_ram_mb: u64) -> GovernorPlan {
     let avail = crate::available_ram_mb();
     let psi_mem = read_psi_memory();
+    let psi_cpu = read_psi_cpu();
     let thermal = read_thermal_max_c();
-    compute_governor_plan(mode, total_ram_mb, avail, psi_mem, thermal)
+    compute_governor_plan_with_cpu(mode, total_ram_mb, avail, psi_mem, psi_cpu, thermal)
 }
 
 #[cfg(test)]
@@ -441,15 +519,15 @@ full avg10=2.75 avg60=0.50 avg300=0.10 total=4567
         let calm = PsiSample::default();
         assert_eq!(
             evaluate_trim_level(GovernorMode::Auto, 4096, calm, Some(55.0)),
-            TrimLevel::Normal
+            TrimLevel::L0Normal
         );
         assert_eq!(
             evaluate_trim_level(GovernorMode::Shared, 4096, calm, Some(72.0)),
-            TrimLevel::Mild
+            TrimLevel::L1ShrinkScratch
         );
         assert_eq!(
             evaluate_trim_level(GovernorMode::Shared, 900, calm, Some(60.0)),
-            TrimLevel::Moderate
+            TrimLevel::L2EvictColdKv
         );
         let severe = PsiSample {
             some_avg10: 25.0,
@@ -458,16 +536,16 @@ full avg10=2.75 avg60=0.50 avg300=0.10 total=4567
         };
         assert_eq!(
             evaluate_trim_level(GovernorMode::Auto, 4096, severe, Some(60.0)),
-            TrimLevel::High
+            TrimLevel::L3DowngradeOrUnload
         );
         // Dedicated ignores mild/moderate pressure until severe hazard.
         assert_eq!(
             evaluate_trim_level(GovernorMode::Dedicated, 4096, severe, Some(75.0)),
-            TrimLevel::Normal
+            TrimLevel::L0Normal
         );
         assert_eq!(
             evaluate_trim_level(GovernorMode::Dedicated, 200, calm, Some(60.0)),
-            TrimLevel::Critical
+            TrimLevel::L4RejectNew
         );
     }
 
@@ -485,5 +563,169 @@ full avg10=2.75 avg60=0.50 avg300=0.10 total=4567
         assert_eq!(parse_thermal_millic("68500\n"), Some(68.5));
         assert_eq!(parse_thermal_millic("bad"), None);
         assert_eq!(parse_thermal_millic("-50000"), None);
+    }
+
+    #[test]
+    fn test_auto_mode_idle_cool_and_pressure_step_down() {
+        let calm = PsiSample {
+            some_avg10: 0.5,
+            ..Default::default()
+        };
+        // Idle & cool unlocks unrestricted throughput (0 = 128) with zero yield.
+        let idle = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16384,
+            12288,
+            calm,
+            calm,
+            Some(55.0),
+        );
+        assert_eq!(idle.prefill_chunk, 0);
+        assert_eq!(idle.yield_ms, 0);
+        assert!(!is_desktop_pressured(calm, calm, Some(55.0)));
+        assert_eq!(target_nice(GovernorMode::Auto, false), 0);
+
+        // Moderate CPU pressure (>= 15.0) steps down to 64 / 1ms and softens OS priority.
+        let cpu_mod = PsiSample {
+            some_avg10: 15.0,
+            ..Default::default()
+        };
+        let p_cpu_mod = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16384,
+            12288,
+            calm,
+            cpu_mod,
+            Some(55.0),
+        );
+        assert_eq!(p_cpu_mod.prefill_chunk, 64);
+        assert_eq!(p_cpu_mod.yield_ms, 1);
+        assert!(is_desktop_pressured(calm, cpu_mod, Some(55.0)));
+        assert_eq!(target_nice(GovernorMode::Auto, true), 5);
+
+        // Higher CPU pressure (>= 25.0) keeps SMEM DP4A active at 64 / 2ms.
+        let cpu_high = PsiSample {
+            some_avg10: 30.0,
+            ..Default::default()
+        };
+        let p_cpu_high = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16384,
+            12288,
+            calm,
+            cpu_high,
+            Some(55.0),
+        );
+        assert_eq!(p_cpu_high.prefill_chunk, 64);
+        assert_eq!(p_cpu_high.yield_ms, 2);
+
+        // Severe CPU pressure (>= 40.0) steps down to 32 / 4ms (SMEM DP4A floor).
+        let cpu_sev = PsiSample {
+            some_avg10: 42.0,
+            ..Default::default()
+        };
+        let p_cpu_sev = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16384,
+            12288,
+            calm,
+            cpu_sev,
+            Some(55.0),
+        );
+        assert_eq!(p_cpu_sev.prefill_chunk, 32);
+        assert_eq!(p_cpu_sev.yield_ms, 4);
+
+        // Memory pressure (>= 5.0) and thermal pressure (>= 80.0) trigger coexistence backoff.
+        let mem_press = PsiSample {
+            some_avg10: 5.0,
+            ..Default::default()
+        };
+        let p_mem = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16384,
+            12288,
+            mem_press,
+            calm,
+            Some(55.0),
+        );
+        assert_eq!(p_mem.prefill_chunk, 64);
+        assert!(p_mem.yield_ms >= 1);
+        assert!(is_desktop_pressured(mem_press, calm, Some(55.0)));
+
+        let p_therm = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16384,
+            12288,
+            calm,
+            calm,
+            Some(80.0),
+        );
+        assert_eq!(p_therm.prefill_chunk, 64);
+        assert!(p_therm.yield_ms >= 2);
+        assert!(is_desktop_pressured(calm, calm, Some(80.0)));
+    }
+
+    #[test]
+    fn test_shared_mode_always_protects_desktop() {
+        let calm = PsiSample::default();
+        let p = compute_governor_plan_with_cpu(
+            GovernorMode::Shared,
+            16384,
+            12288,
+            calm,
+            calm,
+            Some(45.0),
+        );
+        assert!(p.prefill_chunk > 0 && p.prefill_chunk <= 32);
+        assert!(p.yield_ms >= 1);
+        assert_eq!(target_nice(GovernorMode::Shared, false), 5);
+        assert_eq!(target_nice(GovernorMode::Shared, true), 5);
+
+        let pressured = PsiSample {
+            some_avg10: 20.0,
+            full_avg10: 6.0,
+            ..Default::default()
+        };
+        let p_high = compute_governor_plan_with_cpu(
+            GovernorMode::Shared,
+            16384,
+            12288,
+            pressured,
+            pressured,
+            Some(83.0),
+        );
+        assert!(p_high.prefill_chunk > 0 && p_high.prefill_chunk <= 32);
+        assert!(p_high.yield_ms >= 1);
+    }
+
+    #[test]
+    fn test_dedicated_mode_full_throughput_and_critical_thermal_backoff() {
+        let heavy = PsiSample {
+            some_avg10: 50.0,
+            full_avg10: 10.0,
+            ..Default::default()
+        };
+        let normal = compute_governor_plan_with_cpu(
+            GovernorMode::Dedicated,
+            16384,
+            12288,
+            heavy,
+            heavy,
+            Some(88.0),
+        );
+        assert_eq!(normal.prefill_chunk, 0);
+        assert_eq!(normal.yield_ms, 0);
+        assert_eq!(target_nice(GovernorMode::Dedicated, true), 0);
+
+        let critical = compute_governor_plan_with_cpu(
+            GovernorMode::Dedicated,
+            16384,
+            12288,
+            PsiSample::default(),
+            PsiSample::default(),
+            Some(92.0),
+        );
+        assert_eq!(critical.prefill_chunk, 32);
+        assert!(critical.yield_ms >= 1);
     }
 }

@@ -115,3 +115,22 @@ fn test_strict_pure_engine_workspace_dag() {
         );
     }
 }
+
+#[test]
+fn test_non_dev_deps_detects_forbidden_runtime_dep_and_ignores_dev() {
+    let synthetic = r#"{"packages":[{"name":"oktin-fake","version":"0.1.0","dependencies":[{"name":"oktin-core","kind":null},{"name":"oktin-daemon","kind":"dev"}],"targets":[]}]}"#;
+    let deps = non_dev_deps_for_package(synthetic, "oktin-fake");
+    assert_eq!(
+        deps.len(),
+        1,
+        "only non-dev dependencies should be returned"
+    );
+    assert!(
+        deps[0].contains("\"name\":\"oktin-core\""),
+        "runtime dependency on oktin-core must be detected"
+    );
+    assert!(
+        !deps.iter().any(|d| d.contains("\"name\":\"oktin-daemon\"")),
+        "dev dependency must be ignored"
+    );
+}

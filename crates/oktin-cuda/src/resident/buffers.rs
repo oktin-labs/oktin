@@ -147,6 +147,19 @@ pub enum DeviceWeight {
     Q4 { data: DeviceBuf, scales: DeviceBuf },
 }
 
+/// Arguments for [`DeviceWeight::gemm_batch_dp4a`].
+#[cfg(feature = "cuda")]
+pub struct GemmBatchDp4aArgs {
+    pub d_x: *const f32,
+    pub d_x_pairs: *const c_void,
+    pub d_x_scales: *const f32,
+    pub d_x_bias: *const f32,
+    pub d_out: *mut f32,
+    pub batch_m: i32,
+    pub out_dim: i32,
+    pub in_dim: i32,
+}
+
 #[cfg(feature = "cuda")]
 impl DeviceWeight {
     pub fn upload_bf16(raw: &[u8]) -> Result<Self, CudaError> {
@@ -237,7 +250,22 @@ impl DeviceWeight {
         unsafe {
             match self {
                 Self::Bf16(b) => {
-                    oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
+                    if batch_m > 64 && out_dim > 0 && in_dim > 0 {
+                        // SAFETY: Caller guarantees `d_x` holds at least `batch_m * in_dim` valid f32
+                        // elements, `d_out` holds at least `batch_m * out_dim` writable f32 elements,
+                        // and `b` holds the BF16 weight matrix `[out_dim, in_dim]`.
+                        // Benchmarked 1.45x-1.73x faster than `oktin_bf16_gemv_matmul` on RTX 3050 for M > 64.
+                        crate::mini_blas::bf16_gemm_device(
+                            b.as_ptr(),
+                            d_x,
+                            d_out,
+                            batch_m as usize,
+                            out_dim as usize,
+                            in_dim as usize,
+                        )
+                    } else {
+                        oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
+                    }
                 }
                 Self::Q4 { data, scales } => oktin_q4_gemm_prefill(
                     data.as_ptr() as *const u8,
@@ -256,22 +284,36 @@ impl DeviceWeight {
     /// For `Q4` weights with `in_dim % 64 == 0`, `d_x_pairs`, `d_x_scales`, and `d_x_bias` must
     /// hold the `oktin_quantize_q8_g64_batch` output for `d_x`.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn gemm_batch_dp4a(
-        &self,
-        d_x: *const f32,
-        d_x_pairs: *const c_void,
-        d_x_scales: *const f32,
-        d_x_bias: *const f32,
-        d_out: *mut f32,
-        batch_m: i32,
-        out_dim: i32,
-        in_dim: i32,
-    ) -> i32 {
+    pub unsafe fn gemm_batch_dp4a(&self, args: GemmBatchDp4aArgs) -> i32 {
+        let GemmBatchDp4aArgs {
+            d_x,
+            d_x_pairs,
+            d_x_scales,
+            d_x_bias,
+            d_out,
+            batch_m,
+            out_dim,
+            in_dim,
+        } = args;
         unsafe {
             match self {
                 Self::Bf16(b) => {
-                    oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
+                    if batch_m > 64 && out_dim > 0 && in_dim > 0 {
+                        // SAFETY: Caller guarantees `d_x` holds at least `batch_m * in_dim` valid f32
+                        // elements, `d_out` holds at least `batch_m * out_dim` writable f32 elements,
+                        // and `b` holds the BF16 weight matrix `[out_dim, in_dim]`.
+                        // Benchmarked 1.45x-1.73x faster than `oktin_bf16_gemv_matmul` on RTX 3050 for M > 64.
+                        crate::mini_blas::bf16_gemm_device(
+                            b.as_ptr(),
+                            d_x,
+                            d_out,
+                            batch_m as usize,
+                            out_dim as usize,
+                            in_dim as usize,
+                        )
+                    } else {
+                        oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
+                    }
                 }
                 Self::Q4 { data, scales } => {
                     if in_dim > 0 && (in_dim % 64) == 0 {
@@ -298,6 +340,84 @@ impl DeviceWeight {
                         )
                     }
                 }
+            }
+        }
+    }
+
+    /// Stream-explicit variant of [`Self::gemm_batch_dp4a`] that dispatches the SMEM-tiled
+    /// INT8 `__dp4a` prefill kernel on `stream` for `Q4` weights when `batch_m >= 32` and
+    /// `in_dim % 64 == 0` (benchmarked 1.86x–4.80x faster on RTX 3050).
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Self::gemm_batch_dp4a`]. Additionally, `stream` must be
+    /// the active CUDA stream for preceding/subsequent kernels so launches stay ordered.
+    #[inline]
+    pub unsafe fn gemm_batch_dp4a_on_stream(
+        &self,
+        args: GemmBatchDp4aArgs,
+        stream: *mut c_void,
+    ) -> i32 {
+        if args.batch_m >= 32
+            && args.out_dim > 0
+            && args.in_dim > 0
+            && (args.in_dim % 64) == 0
+            && let Self::Q4 { data, scales } = self
+        {
+            // SAFETY: Caller guarantees `args` pointers match `[out_dim, in_dim/2]`,
+            // `[out_dim, in_dim/64]`, `[batch_m, in_dim/8]`, `[batch_m, in_dim/64]`, and
+            // `[batch_m, out_dim]` with `in_dim % 64 == 0`, and `stream` is the active stream.
+            return unsafe {
+                crate::mini_blas::q4_dp4a_prefill_device(crate::mini_blas::Q4Dp4aPrefillArgs {
+                    d_weight_q4: data.as_ptr() as *const u8,
+                    d_scales_bf16: scales.as_ptr() as *const c_void,
+                    d_x_pairs: args.d_x_pairs,
+                    d_x_scales: args.d_x_scales,
+                    d_x_bias: args.d_x_bias,
+                    d_out: args.d_out,
+                    m: args.batch_m as usize,
+                    n: args.out_dim as usize,
+                    k: args.in_dim as usize,
+                    stream,
+                })
+            };
+        }
+        // SAFETY: Caller satisfies all `gemm_batch_dp4a` preconditions.
+        unsafe { self.gemm_batch_dp4a(args) }
+    }
+
+    /// Launches the Mini-LLM-BLAS regime-selected BF16 or Q4_G64 GEMM kernel into `d_out`.
+    ///
+    /// # Safety
+    /// `d_x` must point to at least `batch_m * in_dim` valid device `f32` elements and `d_out`
+    /// must point to at least `batch_m * out_dim` writable device `f32` elements.
+    #[inline]
+    pub unsafe fn gemm_mini_blas(
+        &self,
+        d_x: *const f32,
+        d_out: *mut f32,
+        batch_m: usize,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> i32 {
+        unsafe {
+            match self {
+                Self::Bf16(b) => crate::mini_blas::bf16_gemm_device(
+                    b.as_ptr(),
+                    d_x,
+                    d_out,
+                    batch_m,
+                    out_dim,
+                    in_dim,
+                ),
+                Self::Q4 { data, scales } => crate::mini_blas::q4_gemm_device(
+                    data.as_ptr() as *const u8,
+                    scales.as_ptr() as *const c_void,
+                    d_x,
+                    d_out,
+                    batch_m,
+                    out_dim,
+                    in_dim,
+                ),
             }
         }
     }

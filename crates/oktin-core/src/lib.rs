@@ -21,6 +21,7 @@ type LayerKvPair = (Vec<Vec<f32>>, Vec<Vec<f32>>);
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_bf16_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX2+FMA support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 2)`.
     unsafe {
         use std::arch::x86_64::*;
         let n = vec.len().min(row_bytes.len() / 2);
@@ -62,6 +63,7 @@ unsafe fn dot_bf16_4rows_avx2(
     vec: &[f32],
     out4: &mut [f32; 4],
 ) {
+    // SAFETY: Caller guarantees AVX2+FMA support and `data.len() >= (r0 + 4) * in_dim * 2`; `i` stays `< n = vec.len().min(in_dim)`.
     unsafe {
         use std::arch::x86_64::*;
         let stride = in_dim * 2;
@@ -129,6 +131,7 @@ unsafe fn dot_bf16_4rows_avx512(
     vec: &[f32],
     out4: &mut [f32; 4],
 ) {
+    // SAFETY: Caller guarantees AVX-512F support and `data.len() >= (r0 + 4) * in_dim * 2`; `i` stays `< n = vec.len().min(in_dim)`.
     unsafe {
         use std::arch::x86_64::*;
         let stride = in_dim * 2;
@@ -205,11 +208,13 @@ pub(crate) fn dot_bf16_4rows(
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
             unsafe { dot_bf16_4rows_avx512(data, r0, in_dim, vec, out4) };
             return;
         }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
+            // SAFETY: AVX2+FMA detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
             unsafe { dot_bf16_4rows_avx2(data, r0, in_dim, vec, out4) };
             return;
         }
@@ -224,6 +229,7 @@ pub(crate) fn dot_bf16_4rows(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_f32_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX2+FMA support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 4)`.
     unsafe {
         use std::arch::x86_64::*;
         let n = vec.len().min(row_bytes.len() / 4);
@@ -260,6 +266,7 @@ unsafe fn dot_f32_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_bf16_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX-512F support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 2)`.
     unsafe {
         use std::arch::x86_64::*;
         let n = vec.len().min(row_bytes.len() / 2);
@@ -292,6 +299,7 @@ unsafe fn dot_bf16_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_f32_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX-512F support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 4)`.
     unsafe {
         use std::arch::x86_64::*;
         let n = vec.len().min(row_bytes.len() / 4);
@@ -327,7 +335,7 @@ mod math_ops;
 pub use math_ops::*;
 
 #[derive(Debug)]
-pub enum EngineError {
+pub enum CoreError {
     EmptyPrompt,
     ModelSliceError(String),
     PreFlightBudgetExceeded {
@@ -341,12 +349,12 @@ pub enum EngineError {
     },
 }
 
-impl fmt::Display for EngineError {
+impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EngineError::EmptyPrompt => write!(f, "prompt tokens cannot be empty"),
-            EngineError::ModelSliceError(msg) => write!(f, "model slice error: {msg}"),
-            EngineError::PreFlightBudgetExceeded {
+            CoreError::EmptyPrompt => write!(f, "prompt tokens cannot be empty"),
+            CoreError::ModelSliceError(msg) => write!(f, "model slice error: {msg}"),
+            CoreError::PreFlightBudgetExceeded {
                 estimated_mb,
                 budget_mb,
                 suggestion,
@@ -354,7 +362,7 @@ impl fmt::Display for EngineError {
                 f,
                 "pre-flight rejected: estimated memory {estimated_mb} MB exceeds budget {budget_mb} MB. Suggestion: {suggestion}"
             ),
-            EngineError::MemoryPressureThrottled {
+            CoreError::MemoryPressureThrottled {
                 psi_avg10,
                 threshold,
             } => write!(
@@ -365,7 +373,29 @@ impl fmt::Display for EngineError {
     }
 }
 
-impl std::error::Error for EngineError {}
+impl std::error::Error for CoreError {}
+
+impl From<CoreError> for oktin_protocol::EngineError {
+    fn from(err: CoreError) -> Self {
+        let code = match &err {
+            CoreError::EmptyPrompt => "EMPTY_PROMPT",
+            CoreError::ModelSliceError(_) => "MODEL_SLICE_ERROR",
+            CoreError::PreFlightBudgetExceeded { .. } => "PREFLIGHT_BUDGET_EXCEEDED",
+            CoreError::MemoryPressureThrottled { .. } => "MEMORY_PRESSURE_THROTTLED",
+        };
+        Self::new(code, err.to_string())
+    }
+}
+
+/// Parameters for [`TransformerEngine::generate_stream_with_loader`].
+pub struct GenerateStreamParams<'a> {
+    pub tenant_id: Option<&'a str>,
+    pub model_id: &'a str,
+    pub prompt_tokens: &'a [u32],
+    pub max_new_tokens: usize,
+    pub eos_token_id: Option<u32>,
+    pub layer_streaming: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct ForwardResult {
@@ -487,12 +517,12 @@ impl TransformerEngine {
     }
 
     /// Estimates working memory footprint before allocating KV blocks or executing tensor ops.
-    pub fn pre_flight_check(&self, token_count: usize) -> Result<(), EngineError> {
+    pub fn pre_flight_check(&self, token_count: usize) -> Result<(), CoreError> {
         // Check Linux PSI stall pressure
         if let Some(psi) = read_linux_memory_psi()
             && psi >= self.psi_threshold
         {
-            return Err(EngineError::MemoryPressureThrottled {
+            return Err(CoreError::MemoryPressureThrottled {
                 psi_avg10: psi,
                 threshold: self.psi_threshold,
             });
@@ -506,7 +536,7 @@ impl TransformerEngine {
         let estimated_working_mb = ((estimated_kv_bytes + 2 * 1024 * 1024) / (1024 * 1024)) as u64;
 
         if self.hot_ram_budget_mb > 0 && estimated_working_mb > self.hot_ram_budget_mb {
-            return Err(EngineError::PreFlightBudgetExceeded {
+            return Err(CoreError::PreFlightBudgetExceeded {
                 estimated_mb: estimated_working_mb,
                 budget_mb: self.hot_ram_budget_mb,
                 suggestion: "Use /mode safe or reduce context token count",
@@ -522,9 +552,9 @@ impl TransformerEngine {
         tenant_id: Option<&str>,
         model_id: &str,
         tokens: &[u32],
-    ) -> Result<ForwardResult, EngineError> {
+    ) -> Result<ForwardResult, CoreError> {
         if tokens.is_empty() {
-            return Err(EngineError::EmptyPrompt);
+            return Err(CoreError::EmptyPrompt);
         }
 
         self.pre_flight_check(tokens.len())?;
@@ -614,13 +644,13 @@ impl TransformerEngine {
     fn find_entry<'a>(
         entries: &'a [TensorEntry],
         candidates: &[&str],
-    ) -> Result<&'a TensorEntry, EngineError> {
+    ) -> Result<&'a TensorEntry, CoreError> {
         for name in candidates {
             if let Some(e) = entries.iter().find(|e| e.name == *name) {
                 return Ok(e);
             }
         }
-        Err(EngineError::ModelSliceError(format!(
+        Err(CoreError::ModelSliceError(format!(
             "missing tensor, tried: {}",
             candidates.join(", ")
         )))
@@ -654,9 +684,9 @@ impl TransformerEngine {
         model_id: &str,
         tokens: &[u32],
         layer_streaming: bool,
-    ) -> Result<ForwardResult, EngineError> {
+    ) -> Result<ForwardResult, CoreError> {
         if tokens.is_empty() {
-            return Err(EngineError::EmptyPrompt);
+            return Err(CoreError::EmptyPrompt);
         }
 
         self.pre_flight_check(tokens.len())?;
@@ -885,7 +915,7 @@ impl TransformerEngine {
 
         let final_norm_e = Self::find_entry(entries, &["model.norm.weight", "norm.weight"])?;
         let final_norm_w = decode_tensor_f32(loader, final_norm_e)?;
-        let last_state = states.last().ok_or(EngineError::EmptyPrompt)?;
+        let last_state = states.last().ok_or(CoreError::EmptyPrompt)?;
         let final_hidden = rms_norm_weighted(last_state, &final_norm_w, rms_eps);
 
         // Update KV Cache with MiKV roles
@@ -930,9 +960,9 @@ impl TransformerEngine {
         start_pos: usize,
         layer_kv: &mut [LayerKvPair],
         layer_streaming: bool,
-    ) -> Result<u32, EngineError> {
+    ) -> Result<u32, CoreError> {
         if step_tokens.is_empty() {
-            return Err(EngineError::EmptyPrompt);
+            return Err(CoreError::EmptyPrompt);
         }
 
         let entries = loader.tensor_entries();
@@ -1149,7 +1179,7 @@ impl TransformerEngine {
 
         let final_norm_e = Self::find_entry(entries, &["model.norm.weight", "norm.weight"])?;
         let final_norm_w = decode_tensor_f32(loader, final_norm_e)?;
-        let last_state = states.last().ok_or(EngineError::EmptyPrompt)?;
+        let last_state = states.last().ok_or(CoreError::EmptyPrompt)?;
         let final_hidden = rms_norm_weighted(last_state, &final_norm_w, rms_eps);
 
         let lm_head_entry = Self::find_entry(entries, &["lm_head.weight"]).unwrap_or(embed_entry);
@@ -1160,23 +1190,25 @@ impl TransformerEngine {
     /// Autoregressive token generation loop backed by `ModelFormatLoader` with incremental per-layer KV cache.
     /// Calls `on_token(token_id)` for each generated token; stops if `on_token` returns `false`,
     /// if `eos_token_id` is reached, or after `max_new_tokens`.
-    #[allow(clippy::too_many_arguments)]
     pub fn generate_stream_with_loader<F>(
         &mut self,
         loader: &dyn ModelFormatLoader,
-        _tenant_id: Option<&str>,
-        model_id: &str,
-        prompt_tokens: &[u32],
-        max_new_tokens: usize,
-        eos_token_id: Option<u32>,
-        layer_streaming: bool,
+        params: GenerateStreamParams<'_>,
         mut on_token: F,
-    ) -> Result<(usize, usize, usize), EngineError>
+    ) -> Result<(usize, usize, usize), CoreError>
     where
         F: FnMut(u32) -> bool,
     {
+        let GenerateStreamParams {
+            tenant_id: _tenant_id,
+            model_id,
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            layer_streaming,
+        } = params;
         if prompt_tokens.is_empty() {
-            return Err(EngineError::EmptyPrompt);
+            return Err(CoreError::EmptyPrompt);
         }
         self.pre_flight_check(prompt_tokens.len() + max_new_tokens)?;
 

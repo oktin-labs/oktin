@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -171,15 +171,62 @@ impl fmt::Display for EdgeError {
 
 impl std::error::Error for EdgeError {}
 
+pub const DEFAULT_MAX_ACTIVE_CONNECTIONS: usize = 256;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB DoS cap
+const OVERLOADED_BODY: &str =
+    r#"{"error":{"message":"server busy","type":"server_error","code":"server_overloaded"}}"#;
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct EdgeServer {
     listener: TcpListener,
     gateway: Arc<CommercialGateway>,
+    max_connections: usize,
+    active_connections: Arc<AtomicUsize>,
 }
 
 impl EdgeServer {
     pub fn bind(addr: SocketAddr, gateway: Arc<CommercialGateway>) -> Result<Self, io::Error> {
         let listener = TcpListener::bind(addr)?;
-        Ok(Self { listener, gateway })
+        Ok(Self {
+            listener,
+            gateway,
+            max_connections: DEFAULT_MAX_ACTIVE_CONNECTIONS,
+            active_connections: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
+    }
+
+    fn try_acquire_conn(&self) -> Option<ConnGuard> {
+        let mut cur = self.active_connections.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_connections {
+                return None;
+            }
+            match self.active_connections.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(ConnGuard(Arc::clone(&self.active_connections))),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, io::Error> {
@@ -188,12 +235,23 @@ impl EdgeServer {
 
     pub fn serve(&self) -> Result<(), io::Error> {
         for incoming in self.listener.incoming() {
-            let Ok(stream) = incoming else {
+            let Ok(mut stream) = incoming else {
                 std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            let Some(conn_guard) = self.try_acquire_conn() else {
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    OVERLOADED_BODY.len(),
+                    OVERLOADED_BODY
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
                 continue;
             };
             let gw = Arc::clone(&self.gateway);
             std::thread::spawn(move || {
+                let _guard = conn_guard;
                 let _ = handle_http_connection(stream, gw);
             });
         }
@@ -245,6 +303,9 @@ fn handle_http_connection(
 
     let mut auth_header: Option<String> = None;
     let mut content_length: usize = 0;
+    let mut seen_content_length = false;
+    let mut has_transfer_encoding = false;
+    let mut has_origin = false;
 
     let mut header_line = String::new();
     let mut header_count: usize = 0;
@@ -286,14 +347,68 @@ fn handle_http_connection(
             if name.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(val.trim().to_string());
             } else if name.eq_ignore_ascii_case("content-length") {
-                content_length = val.trim().parse().unwrap_or(0);
+                if seen_content_length {
+                    write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        b"{\"error\":{\"message\":\"duplicate Content-Length header\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request\"}}",
+                    )?;
+                    return Ok(());
+                }
+                seen_content_length = true;
+                match val.trim().parse::<usize>() {
+                    Ok(v) => content_length = v,
+                    Err(_) => {
+                        write_http_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            b"{\"error\":{\"message\":\"invalid Content-Length header\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request\"}}",
+                        )?;
+                        return Ok(());
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
+            } else if name.eq_ignore_ascii_case("origin") {
+                has_origin = true;
             }
         }
     }
 
+    if has_transfer_encoding {
+        write_http_response(
+            &mut stream,
+            501,
+            "Not Implemented",
+            "application/json",
+            b"{\"error\":{\"message\":\"Transfer-Encoding is not supported\",\"type\":\"invalid_request_error\",\"code\":\"not_implemented\"}}",
+        )?;
+        return Ok(());
+    }
+
+    // Prevent cross-origin browser CSRF when running with --no-auth-loopback.
+    if gw.allow_loopback_no_auth() && has_origin && auth_header.is_none() {
+        write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "application/json",
+            b"{\"error\":{\"message\":\"cross-origin browser requests blocked in no-auth loopback mode\",\"type\":\"invalid_request_error\",\"code\":\"forbidden\"}}",
+        )?;
+        return Ok(());
+    }
+
     // CORS preflight (OPTIONS)
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp = if gw.allow_loopback_no_auth() {
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        };
         stream.write_all(resp.as_bytes())?;
         stream.flush()?;
         return Ok(());
@@ -470,7 +585,6 @@ fn handle_http_connection(
 
     // Route: POST /v1/messages/count_tokens (Anthropic token-count endpoint)
     if method == "POST" && path == "/v1/messages/count_tokens" {
-        const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
         if content_length > MAX_BODY_BYTES {
             write_http_response(
                 &mut stream,
@@ -494,7 +608,6 @@ fn handle_http_connection(
 
     // Route: POST /v1/messages (Anthropic Messages API compatible bridge)
     if method == "POST" && path == "/v1/messages" {
-        const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
         if content_length > MAX_BODY_BYTES {
             write_http_response(
                 &mut stream,
@@ -807,7 +920,6 @@ fn handle_http_connection(
 
     // Route: POST /v1/chat/completions
     if method == "POST" && path == "/v1/chat/completions" {
-        const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB DoS cap
         if content_length > MAX_BODY_BYTES {
             let body = "{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}";
             write_http_response(
@@ -1055,3 +1167,36 @@ fn handle_http_connection(
 
 mod helpers;
 use helpers::*;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn test_try_acquire_conn_enforces_cap_and_releases_on_drop() {
+        let gw = Arc::new(CommercialGateway::new("/tmp/oktin-nonexistent-test.sock"));
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+        let server = EdgeServer::bind(addr, gw)
+            .expect("bind ephemeral port")
+            .with_max_connections(2);
+
+        assert_eq!(server.active_connections(), 0);
+        assert_eq!(OVERLOADED_BODY.len(), 84);
+
+        let g1 = server.try_acquire_conn().expect("first conn");
+        assert_eq!(server.active_connections(), 1);
+        let g2 = server.try_acquire_conn().expect("second conn");
+        assert_eq!(server.active_connections(), 2);
+        assert!(server.try_acquire_conn().is_none(), "must reject at cap");
+
+        drop(g1);
+        assert_eq!(server.active_connections(), 1);
+        let g3 = server.try_acquire_conn().expect("slot released after drop");
+        assert_eq!(server.active_connections(), 2);
+        assert!(server.try_acquire_conn().is_none(), "must reject at cap");
+
+        drop(g2);
+        drop(g3);
+        assert_eq!(server.active_connections(), 0);
+    }
+}

@@ -163,6 +163,7 @@ unsafe fn dot_q4_g64_vnni(
     q8_scales: &[f32],
     q8_bias: &[f32],
 ) -> f32 {
+    // SAFETY: Caller guarantees AVX-512 VNNI support and slice lengths matching `scales.len()` groups of 64 elements.
     unsafe {
         use std::arch::x86_64::*;
         let mask0f = _mm256_set1_epi8(0x0F);
@@ -192,6 +193,7 @@ unsafe fn dot_q4_g64_vnni(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn dot_q4_g64_vnni_4rows(m: &Q4Matrix, r0: usize, x: &PreparedInput, out4: &mut [f32; 4]) {
+    // SAFETY: Caller guarantees AVX-512 VNNI support, `r0 + 3 < m.out_dim`, and `x` prepared for `m.in_dim`.
     unsafe {
         use std::arch::x86_64::*;
         let ppr = m.in_dim / 2;
@@ -252,6 +254,7 @@ unsafe fn dot_q4_g64_vnni_4rows(m: &Q4Matrix, r0: usize, x: &PreparedInput, out4
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_q4_g64_avx512(packed: &[u8], scales: &[f32], even: &[f32], odd: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX-512F support and slice lengths matching `scales.len()` groups of 64 elements.
     unsafe {
         use std::arch::x86_64::*;
         debug_assert!(packed.len() >= scales.len() * 32);
@@ -283,6 +286,7 @@ unsafe fn dot_q4_g64_avx512(packed: &[u8], scales: &[f32], even: &[f32], odd: &[
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q4_g64_avx2(packed: &[u8], scales: &[f32], even: &[f32], odd: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX2+FMA support and slice lengths matching `scales.len()` groups of 64 elements.
     unsafe {
         use std::arch::x86_64::*;
         debug_assert!(packed.len() >= scales.len() * 32);

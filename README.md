@@ -4,21 +4,20 @@
 
 # Oktin
 
-**A simple, fast LLM engine written in Rust.**
+**Run AI language models on your own computer — fast, tiny, private, and simple.**
 
 No chat UI. No agent bloat. No Python. No Docker. No wrappers.
 
-Oktin does one job well: load a model and generate text. It reads Hugging Face `SafeTensors` models directly (or `.oktin` cache files) and runs on your laptop, desktop, or server as:
-- a **1.5 MB** command-line binary (`oktin`, `1.2 MB` CPU-only),
-- a **Rust library** (`oktin-engine`),
-- a **C library** (`oktin-ffi`) for Python, Go, Node, Swift, or C#, or
-- a local **OpenAI/Anthropic-compatible API** (`oktin-edge`).
-
-Use whatever client or UI you like (OpenCode, Claude Code, or your own app) on top of Oktin.
+Think of Oktin as the **quiet engine under the hood**. It does one job well: open a Hugging Face AI model file (`SafeTensors`) and turn your prompt into text on your laptop, desktop, or server. You can use Oktin as:
+- a **tiny command-line app** (`oktin` — **1.50 MiB** with NVIDIA GPU support, **1.13 MiB** CPU-only),
+- a **Rust library** (`oktin-engine`) inside your own app,
+- a **C library** (`oktin-ffi`) for Python, Go, Node, Swift, Zig, or C#, or
+- a **local API server** (`oktin-edge`) that works with OpenAI/Anthropic-compatible tools (like OpenCode or Claude Code).
 
 <p>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.101%2B-black?style=flat-square" alt="Rust" height="20" /></a>
-  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-black?style=flat-square" alt="License" height="20" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.3-black?style=flat-square" alt="Release v0.1.3" height="20" /></a>
+  <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/License-Apache--2.0%20OR%20MIT-black?style=flat-square" alt="License" height="20" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-black?style=flat-square" alt="Security Audit" height="20" /></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Dependencies-30%20crates-black?style=flat-square" alt="Dependencies" height="20" /></a>
   <a href="https://github.com/sponsors/oktin-labs"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-black?style=flat-square" alt="Sponsor" height="20" /></a>
@@ -26,66 +25,93 @@ Use whatever client or UI you like (OpenCode, Claude Code, or your own app) on t
 
 ---
 
-## Why Oktin
+## Why People Choose Oktin
 
-- **Small & simple:** Only 30 dependencies and a **1.5 MB** binary (`1.2 MB` CPU-only). No UI or chat state inside the engine.
-- **No conversion step:** Loads Hugging Face `SafeTensors` directly, with an optional `.oktin` cache for faster restarts (`--verify-cache` to check integrity).
-- **Saves memory automatically:** Supports 2-bit to 8-bit weights and compressed KV cache (`k8v4`, `q8`, `turbo`) that adapts to your available RAM/VRAM.
-- **Safe by default:** Listens on a private local Unix socket (`0600`) with no open network ports. Run logs (`runs.jsonl`) never save your prompts or replies.
-- **Free & open source:** Dual-licensed under **`MIT OR Apache-2.0`**. Use it, change it, or build anything on top of it — even commercially.
+- **Tiny & clutter-free:** Only `30` crates total (**1.50 MiB** CUDA+NVRTC / **1.13 MiB** CPU-only). Nothing extra runs in the background.
+- **No file conversion:** Download a Hugging Face `SafeTensors` model and run it right away — no GGUF conversion needed. Optional `.oktin` cache makes restarts faster (`--verify-cache` checks file integrity).
+- **Gentle on your laptop:** Automatically saves memory (`2-bit` to `8-bit` weights + compressed KV cache) and lowers its own priority when your computer gets busy or warm so your browser, music, and IDE stay smooth.
+- **Private by default:** Talks over a private local socket (`0700` folder / `0600` file) with no open internet ports. Nothing you type is saved, logged, or sent anywhere.
+- **Free for any use:** Dual-licensed under **`Apache-2.0 OR MIT`** — free for personal, school, or commercial projects.
 
-*The engine runtime is pure Rust. GPU kernels use native GPU languages (`CUDA`, `HIP`, `Metal`, `Vulkan`).*
+*The engine runtime is pure Rust. GPU kernels are written directly in native GPU languages (`CUDA`, `HIP`, `Metal`, `Vulkan`).*
 
 ---
 
-## Quick Start
+## How Oktin Compares (Pure LLM Inference Engines)
 
-### Install
+*Compared strictly against other 100% pure LLM inference engines (no chat apps, no general ML training frameworks).*
+
+| Property | Oktin | `llama.cpp` | `vLLM` / `SGLang` | `TensorRT-LLM` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Main job** | Pure headless LLM engine | Pure LLM engine | Pure LLM serving engine | Pure NVIDIA LLM engine |
+| **Binary / install size** | **1.50 MiB** CUDA / **1.13 MiB** CPU-only | Multi-MiB C++ binary (+ backend libs) | GB-scale serving stack | GB-scale NVIDIA engine stack |
+| **Dependencies** | **30** crates; zero Python, Docker, or `cuBLAS` | C/C++ toolchain; CUDA/`cuBLAS` optional | Python + CUDA serving dependencies | NVIDIA TensorRT / CUDA / NCCL |
+| **Model format** | Direct HF `SafeTensors` (zero conversion) | Requires `GGUF` conversion | Direct HF `SafeTensors` | Requires TRT engine compilation |
+| **Privacy by default** | `ZdrMode::Strict`, `0600` private socket, zero telemetry | Local CLI/server; privacy flags vary | HTTP server; logging/telemetry configurable | Serving runtime; host-managed privacy |
+| **Laptop friendliness** | Elastic Governor (`auto` / `shared` / `dedicated`, PSI + thermal backoff, `BlockingSync` default) | Manual threads / GPU layers | Server-oriented; assumes dedicated GPU | Server-oriented; assumes dedicated GPU |
+| **Ways to embed** | `oktin-engine` Rust SDK + 8-symbol `oktin-ffi` C-ABI + `oktin-edge` HTTP sidecar | C API (`libllama`) + HTTP server | Python/HTTP serving API | C++/Python TRT runtime |
+
+---
+
+## Quick Start (3 Simple Steps)
+
+No technical setup required — copy and paste these 3 commands:
 
 ```bash
-# Linux (x86_64 / ARM64) & macOS
+# 1. Install Oktin
 curl -fsSL https://raw.githubusercontent.com/oktin-labs/oktin/main/install.sh | bash
+
+# 2. Check your computer and get a recommended command
+oktin doctor
+
+# 3. Run an AI model (downloads SafeTensors automatically on first run)
+oktin run Qwen/Qwen2.5-3B-Instruct "Explain Rust ownership in two sentences."
 ```
 
+**On Windows (PowerShell):**
+
 ```powershell
-# Windows (x86_64 & ARM64 PowerShell)
 irm https://raw.githubusercontent.com/oktin-labs/oktin/main/install.ps1 | iex
 ```
 
-Or build locally with `./install.sh` (`--cpu` or `--cuda` to override auto-detection).
+To build from source instead, run `./install.sh --from-source` (add `--cpu` or `--cuda` to pick a backend manually).
 
-### CLI
+---
+
+## Everyday CLI Commands
 
 ```bash
-oktin doctor --reprobe                 # hardware profile + CPU bandwidth probe
-oktin parity --all-backends            # 18-op canonical Parity Oracle check
-oktin zdr --check --json               # audit Zero Data Retention posture
+oktin doctor --reprobe --json          # check hardware + CPU speed (JSON output)
+oktin parity --all-backends            # verify math accuracy across backends (18 ops)
+oktin zdr --check --json               # confirm zero data is being saved to disk
 oktin bench --model qwen2.5-coder-1.5b --device gpu --runs 3 --json
-oktin pull Qwen/Qwen2.5-3B-Instruct    # pull SafeTensors from Hugging Face
+oktin pull Qwen/Qwen2.5-3B-Instruct    # download a SafeTensors model
 oktin run Qwen/Qwen2.5-3B-Instruct "Explain Rust ownership."
-echo "Explain Rust ownership." | oktin # pipe stdin directly
-oktin runs --limit 20                  # stateless run telemetry (opt-in)
-oktin help serve                       # per-command --help
+echo "Explain Rust ownership." | oktin # pipe text directly from another command
+oktin runs --limit 20                  # view opt-in timing receipts (no prompts stored)
+oktin help serve                       # see options for any command
 ```
 
 Other commands: `serve`/`up`, `list`/`ls`, `ps`, `show`, `stop`/`unload`, `rm [--cache]`, `trim`, `mode <auto|shared|dedicated>`, `tune`, `eval-kl`, `calibrate`, `launch`, `status`, `health`, `monitor`/`top`, `metrics`, `cache`, `schema`.
 
-**Zero Data Retention (ZDR) by default:** Oktin defaults to `--zdr-mode strict` (zero `.kv` disk spill, zero `runs.jsonl` writes, zero cross-request prefix reuse, volatile host buffer zeroization). Set `OKTIN_OFFLINE=1` to block all outbound pulls.
+**Private by default (Zero Data Retention):** Oktin starts in `--zdr-mode strict` (no `.kv` disk files, no `runs.jsonl` log, no shared cache between requests, memory wiped after use). Set `OKTIN_OFFLINE=1` to block all downloads.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ZDR_POLICY.md`](docs/ZDR_POLICY.md), [`docs/EMBEDDER_GUIDE.md`](docs/EMBEDDER_GUIDE.md), and [`examples/wrappers/`](examples/wrappers/).
+Learn more: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/ZDR_POLICY.md`](docs/ZDR_POLICY.md) · [`docs/REPRODUCIBILITY.md`](docs/REPRODUCIBILITY.md) · [`docs/EMBEDDER_GUIDE.md`](docs/EMBEDDER_GUIDE.md) · [`docs/HF_LOCAL_APPS.md`](docs/HF_LOCAL_APPS.md) · [`examples/wrappers/`](examples/wrappers/)
 
-### HTTP Gateway (`oktin-edge`)
+### Run a Local OpenAI / Anthropic-Compatible API (`oktin-edge`)
 
 ```bash
 oktin serve --model qwen2.5-3b-instruct --device auto --quant q4
 oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 ```
 
-Routes: `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/mode`, `POST /v1/trim`, `GET /health`, `GET /metrics` (localhost-only).
+Endpoints: `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/mode`, `POST /v1/trim`, `GET /health`, `GET /metrics` (localhost-only).
 
 ---
 
-## Embed in Rust & C-ABI
+## Use Oktin Inside Your Own App
+
+### Rust SDK (`oktin-engine`)
 
 ```rust
 use oktin_engine::{DevicePolicy, EngineGovernorMode, GenerateParams, KvMode, OktinEngine};
@@ -99,60 +125,87 @@ let engine = OktinEngine::builder()
     .kv_quant(KvMode::K8V4)
     .build()?;
 
-let receipt = engine.generate_text("Explain Rust ownership.", &GenerateParams::default(), Arc::new(AtomicBool::new(false)), |event| {
-    // TokenEvent::Delta | Done | Cancelled | Error
-})?;
+let receipt = engine.generate_text(
+    "Explain Rust ownership.",
+    &GenerateParams::default(),
+    Arc::new(AtomicBool::new(false)),
+    |event| {
+        // TokenEvent::Delta | Done | Cancelled | Error
+    },
+)?;
 ```
 
-C-ABI (`cdylib` + `staticlib` + [`include/oktin.h`](crates/oktin-ffi/include/oktin.h)):
+### C Library (`oktin-ffi`)
+
+Build the shared & static library (`include/oktin.h`):
 
 ```bash
-cargo build --release -p oktin-ffi
+cargo build --release --locked -p oktin-ffi
 ```
 
-Symbols: `oktin_abi_version`, `oktin_engine_load`, `oktin_engine_generate`, `oktin_engine_generate_text`, `oktin_engine_cancel`, `oktin_engine_trim`, `oktin_engine_stats_json`, `oktin_engine_free`.
+Exported functions: `oktin_abi_version`, `oktin_engine_load`, `oktin_engine_generate`, `oktin_engine_generate_text`, `oktin_engine_cancel`, `oktin_engine_trim`, `oktin_engine_stats_json`, `oktin_engine_free`.
 
 ---
 
-## Architecture
+## How Oktin Is Organized (4-Tier Architecture)
 
-Enforced as a strict monotonic DAG by [`crates/oktin-engine/tests/workspace_dag.rs`](crates/oktin-engine/tests/workspace_dag.rs):
+Every layer only depends on layers below it (enforced automatically by [`crates/oktin-engine/tests/workspace_dag.rs`](crates/oktin-engine/tests/workspace_dag.rs)):
 
-| Layer | Crates | Role |
+| Tier | Crates | Plain-English Role |
 | :--- | :--- | :--- |
-| **0 — Foundations** | `oktin-protocol`, `oktin-hw`, `oktin-quant`, `oktin-kv` | DTOs (`KvMode`, `TrimLevel`, `RunReceipt`), capability graph + micro-probe + fallback ladders, quant math, paged Radix KV |
-| **1 — Data & Contract** | `oktin-loader`, `oktin-tokenizer`, `oktin-backend` | Lazy-open `.oktin` v2 / SafeTensors `mmap`, pure BPE tokenizer, 18-op `ComputeBackend` trait & Parity Oracle |
-| **2 — Backends** | `oktin-core` (CPU), `oktin-cuda`, `oktin-rocm`, `oktin-metal`, `oktin-vulkan` | SIMD CPU engine, modular CUDA (+ `nvrtc` probe), ROCm/HIP, Metal, FP64-free Vulkan 1.3 |
-| **3 — Orchestration** | `oktin-scheduler`, `oktin-engine` | RAII `BatchScheduler`, stage-specific Hybrid DP + multi-GPU slicer, Rust SDK |
-| **4 — Surfaces** | `oktin-ipc`, `oktin-daemon`, `oktin-ffi`, `sidecars/oktin-edge` | `0600` UDS / loopback IPC, `oktin` CLI/daemon (`cli/` modules), C-ABI, OpenAI/Anthropic gateway |
+| **Tier 0 — Foundations** | `oktin-protocol`, `oktin-hw`, `oktin-kv`, `oktin-loader`, `oktin-quant`, `oktin-scheduler`, `oktin-ipc` | Shared data types, safe logging, hardware & thermal detection, memory compression, fast model loading, private local socket |
+| **Tier 1 — Contract** | `oktin-backend`, `oktin-tokenizer` | One shared 18-op rulebook & accuracy checker for all GPUs/CPUs, plus text-to-token conversion |
+| **Tier 2 — Backends** | `oktin-core` (CPU), `oktin-cuda`, `oktin-rocm`, `oktin-metal`, `oktin-vulkan` | The actual math engines that run models on your CPU or GPU |
+| **Tier 3 — Apps & APIs** | `oktin-engine`, `oktin-ffi`, `oktin-daemon`, `sidecars/oktin-edge` | The CLI, daemon, Rust library, C library, and local HTTP gateway you interact with |
 
-### Backend Validation Status
+### Backend Status
 
 | Backend | Crate | Status |
 | :--- | :--- | :--- |
 | **CPU (SIMD + scalar)** | `oktin-core` | Implemented, tested, **hardware-validated** (`x86_64` AVX-512/AVX2) |
-| **NVIDIA CUDA** | `oktin-cuda` | Implemented, tested, **hardware-validated** (`RTX 3050`, `Q4_G64`, `k8v4`) |
-| **Vulkan 1.3** | `oktin-vulkan` | Implemented, compiled (`--features vulkan`), all 18 FP64-free SPIR-V shaders validated (`glslangValidator`), live Vulkan 1.3 parity tested (`RTX 3050`) |
-| **AMD ROCm / HIP** | `oktin-rocm` | Implemented, compiled, Parity Oracle tested; awaiting physical AMD GPU run |
-| **Apple Metal** | `oktin-metal` | Implemented, CI-compiled (`macos-latest`), Parity Oracle tested; awaiting Apple Silicon run |
+| **NVIDIA CUDA** | `oktin-cuda` | Implemented, tested, **hardware-validated** (`RTX 3050 Laptop GPU`, `Q4_G64`, `k8v4`) |
+| **Vulkan 1.3** | `oktin-vulkan` | Implemented, compiled (`--features vulkan`), 18/18 FP64-free SPIR-V shaders validated (`glslangValidator`), live Vulkan 1.3 parity tested |
+| **AMD ROCm / HIP** | `oktin-rocm` | Implemented, compiled, Parity Oracle tested; awaiting physical AMD GPU receipt |
+| **Apple Metal** | `oktin-metal` | Implemented, CI-compiled (`macos-latest`), Parity Oracle tested; awaiting Apple Silicon receipt |
+
+*Honesty note: non-NVIDIA backends remain CI-checked, awaiting hardware receipts.* Help verify your hardware by running [`scripts/verify_hardware.sh`](scripts/verify_hardware.sh) and submitting a [Benchmark Receipt](.github/ISSUE_TEMPLATE/benchmark_receipt.yml).
 
 ---
 
-## Verification
+## Real-World Speed (`v0.1.3`, `RTX 3050 Laptop GPU` 4 GiB, Q4, 3-run median)
+
+*In plain English: on a modest 4 GiB laptop GPU, `v0.1.3` starts replying nearly **3× faster** on long prompts while keeping the CPU **13 °C–27 °C cooler**.*
+
+| Model | Prompt | First Word Time (`p50` TTFT, Before → After) | Speedup | Writing Speed (Median) | CPU / GPU Temp |
+| :--- | :--- | ---: | :---: | ---: | :---: |
+| `qwen2.5-coder-1.5b` | Short | `37.35 ms` → **`35.53 ms`** | **1.05×** | **167.28 tok/s** | **`67.0 °C / 67.3 °C`** |
+| `qwen2.5-coder-1.5b` | Long (~256 tok) | `601.45 ms` → **`204.67 ms`** | **2.94× (-66.0%)** | **129.36 tok/s** | **`75.0 °C / 71.6 °C`** |
+| `qwen2.5-3b-instruct` | Short | `78.79 ms` → **`70.56 ms`** | **1.12×** | **90.86 tok/s** | **`73.0 °C / 73.9 °C`** |
+| `qwen2.5-3b-instruct` | Long (~256 tok) | `1,267.38 ms` → **`459.33 ms`** | **2.76× (-63.8%)** | **72.63 tok/s** | **`82.0 °C / 82.4 °C`** |
+
+- **Cooler laptops by default (`cudaDeviceScheduleBlockingSync`):** Stops CUDA from burning a CPU core while waiting for the GPU (`-13 °C to -27 °C` CPU temp). Power users on dedicated servers can opt into spin-wait with `OKTIN_CUDA_SPIN=1`.
+- **Faster prompt reading (Mini-LLM-BLAS, zero `cuBLAS`):** INT8 `__dp4a` double-buffered SMEM Q4_G64 prefill (`M >= 32`) is **1.86×–4.80× faster** (up to **9.25 TF/s** on 4 GiB laptop GPU; parity `1.79e-7..2.98e-7`), and BF16 tiled prefill (`M > 64`) is **1.45×–1.73× faster**.
+- **Release file sizes:** `oktin` CPU-only **1,183,696 B** (`1.13 MiB`, bit-for-bit reproducible), `oktin` CUDA+NVRTC **1,578,688 B** (`1.50 MiB`, `<= 1.8 MiB` gate), `oktin-edge` **476,024 B** (`465 KiB`), `liboktin_ffi.so` **791,200 B** (`773 KiB`), `30` crates total.
+
+---
+
+## Verification (For Developers & Auditors)
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 cargo deny --all-features check
 cargo audit --deny warnings
 oktin parity --all-backends
+oktin doctor --reprobe --json | python3 -m json.tool
+./scripts/verify_hardware.sh            # sanitized JSON + Markdown receipt (add --model <name> --runs 3)
 ```
 
 ---
 
 ## License
 
-Dual-licensed under **[MIT](LICENSE-MIT)** or **[Apache-2.0](LICENSE-APACHE)**. Free to use, modify, embed, and build anything on top of Oktin for personal, academic, or commercial purposes with zero copyleft obligations.
+Dual-licensed under **[Apache-2.0](LICENSE-APACHE)** OR **[MIT](LICENSE-MIT)**. Free to use, modify, embed, and build anything on top of Oktin for personal, academic, or commercial purposes.
 
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md)
+[`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md)
