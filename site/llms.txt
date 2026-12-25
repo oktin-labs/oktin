@@ -1,0 +1,20 @@
+# Oktin
+
+> Pure, headless LLM inference engine written in Rust. Load Hugging Face SafeTensors directly and generate text with a 1.2 MB CPU binary (1.5 MB with NVIDIA CUDA + NVRTC), 30 crates, zero cargo-audit vulnerabilities, Zero Data Retention strict mode by default, and MIT OR Apache-2.0 licensing.
+
+Oktin is built by Oktin Labs as minimal, embeddable AI inference infrastructure with no chat UI, no agent bloat, no Python, and no Docker required.
+
+## Core Resources
+
+- [Official Website](https://oktin-labs.github.io/oktin/): Complete overview, install guide, backend status, SDK/FFI examples, architecture, and FAQ.
+- [Full Plain-Text Reference](https://oktin-labs.github.io/oktin/llms-full.txt): Complete factual documentation formatted for LLM and search indexing.
+- [GitHub Repository](https://github.com/oktin-labs/oktin): Source code, issue tracker, and releases.
+- [Oktin Labs Organization](https://github.com/oktin-labs): Organization profile and community links.
+- [Community Discussions](https://github.com/oktin-labs/oktin/discussions): Q&A, hardware reports, ideas, and community feedback.
+
+## Integration Surfaces
+
+- [Embedder & Wrapper Guide](https://github.com/oktin-labs/oktin/blob/main/docs/EMBEDDER_GUIDE.md): CLI, Rust SDK (`oktin-engine`), C-ABI (`oktin-ffi` / `oktin.h`), and HTTP/SSE gateway (`oktin-edge`).
+- [Architecture Overview](https://github.com/oktin-labs/oktin/blob/main/docs/ARCHITECTURE.md): Strict 4-tier monotonic dependency DAG enforced by automated workspace tests.
+- [Zero Data Retention Policy](https://github.com/oktin-labs/oktin/blob/main/docs/ZDR_POLICY.md): `strict` (default), `ephemeral`, and opt-in `standard` modes.
+- [Security Policy](https://github.com/oktin-labs/oktin/blob/main/SECURITY.md): Parser hardening, local-only IPC, gateway guards, and vulnerability reporting.

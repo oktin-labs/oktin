@@ -1,0 +1,119 @@
+# Oktin — Full Reference
+
+Canonical site: https://oktin-labs.github.io/oktin/
+Source repository: https://github.com/oktin-labs/oktin
+Organization: Oktin Labs (https://github.com/oktin-labs)
+License: Dual-licensed under MIT OR Apache-2.0 (personal, academic, and commercial use permitted)
+
+## What Oktin Is
+
+Oktin is a pure, headless LLM inference engine written in Rust. Its scope is intentionally narrow: load a model and generate text. It contains no chat UI, no agent loops, no Python runtime, and no Docker dependency.
+
+## Verified Footprint & Supply Chain
+
+- Release binary (`oktin`, CPU-only): 1.2 MB
+- Release binary (`oktin`, with NVIDIA CUDA + NVRTC): 1.5 MB
+- C-ABI shared library (`liboktin_ffi.so`): 777 KB
+- Optional HTTP/SSE gateway (`oktin-edge`): 451 KB
+- Workspace dependencies: 30 crates total
+- Security audit (`cargo audit --deny warnings`): 0 known vulnerabilities
+- Build settings: Rust Edition 2024, `lto = "fat"`, `panic = "abort"`
+
+## Model Loading & Quantization
+
+- Reads Hugging Face `SafeTensors` files directly via memory mapping, with sharded path-traversal blocking and a 100 MiB header cap.
+- Zero pickle execution.
+- Optional `.oktin` cache file for faster restarts, with opt-in integrity checking (`--verify-cache` / `OKTIN_VERIFY_CACHE=1`).
+- Supports 2-bit to 8-bit weight quantization ladder and compressed KV caching (`bf16`, `q8`, `k8v4`, `turbo`) that adapts to available RAM/VRAM.
+
+## Honest Backend Validation Status
+
+Oktin separates implemented/compiled from hardware-validated:
+
+- CPU (x86_64 AVX-512, AVX2, scalar; ARM64 NEON): Implemented, tested, hardware-validated on x86_64.
+- NVIDIA CUDA (with in-memory NVRTC probe): Implemented, tested, hardware-validated.
+- Vulkan 1.3 (18 FP64-free SPIR-V shaders): Implemented, shader-validated with glslangValidator, live parity tested.
+- AMD ROCm / HIP: Implemented, compiled, Parity Oracle tested; awaiting physical AMD GPU runs.
+- Apple Metal: Implemented, CI-compiled on macOS Apple Silicon, Parity Oracle tested; awaiting physical Apple Silicon runs.
+
+## Installation
+
+Linux (x86_64 / ARM64) and macOS:
+```bash
+curl -fsSL https://raw.githubusercontent.com/oktin-labs/oktin/main/install.sh | bash
+```
+
+Windows (x86_64 / ARM64 PowerShell):
+```powershell
+irm https://raw.githubusercontent.com/oktin-labs/oktin/main/install.ps1 | iex
+```
+
+Build from source:
+```bash
+git clone https://github.com/oktin-labs/oktin.git
+cd oktin
+./install.sh
+```
+Pass `--cpu` or `--cuda` to `./install.sh` to override auto-detection.
+
+## Self-Verification Commands
+
+Instead of relying on cherry-picked benchmark charts, run these built-in checks on your own hardware:
+
+```bash
+oktin doctor --reprobe       # Inspect hardware profile, SIMD ISA, and memory bandwidth
+oktin parity --all-backends  # Run the 18-op Canonical Parity Oracle across compiled backends
+oktin zdr --check --json     # Confirm Zero Data Retention posture
+```
+
+## Four Integration Surfaces
+
+1. Headless CLI (`oktin`):
+   - Scriptable `--json` output and per-command `--help`.
+   - Commands include `pull`, `run`, `serve`/`up`, `list`/`ls`, `ps`, `show`, `stop`/`unload`, `rm`, `trim`, `mode`, `tune`, `eval-kl`, `calibrate`, `bench`, `doctor`, `parity`, `zdr`, `health`, `monitor`/`top`, `metrics`, `cache`, `schema`.
+   - Supports piping stdin directly: `echo "Explain Rust ownership." | oktin`.
+
+2. Rust SDK (`oktin-engine`):
+   - In-process `OktinEngine::builder()` with `DevicePolicy`, `EngineGovernorMode`, `KvMode`, `ZdrMode`/`ZdrPolicy`.
+   - Convenience UTF-8 method `engine.generate_text(prompt, &params, cancel_token, on_event)` which encodes the prompt, streams `TokenEvent::Delta`/`Done`/`Cancelled`/`Error`, and zeroizes prompt token IDs on return.
+
+3. C-ABI (`oktin-ffi` + `crates/oktin-ffi/include/oktin.h`):
+   - Builds as `cdylib` and `staticlib` for Python (`ctypes`), Go (`cgo`), Node/Bun, Swift, Zig, and C#.
+   - Exports 8 panic-safe (`catch_unwind`) symbols:
+     - `oktin_abi_version`
+     - `oktin_engine_load`
+     - `oktin_engine_generate`
+     - `oktin_engine_generate_text`
+     - `oktin_engine_cancel`
+     - `oktin_engine_trim`
+     - `oktin_engine_stats_json`
+     - `oktin_engine_free`
+
+4. Optional Loopback HTTP/SSE Gateway (`oktin-edge`):
+   - Compatible routes: `POST /v1/chat/completions` (OpenAI), `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic), `POST /v1/mode`, `POST /v1/trim`, `GET /v1/models`, `GET /v1/metering`, `GET /health`, `GET /metrics` (localhost-only).
+   - Hardening: 16 MiB body cap (`HTTP 413`), header count/size cap (`HTTP 431`), Bearer auth (`--no-auth-loopback` for localhost only), rate limiting, SSE cancel watchers, `502`/SSE error propagation, and per-request sampling isolation.
+
+## Strict 4-Tier Architecture DAG
+
+Enforced automatically by `crates/oktin-engine/tests/workspace_dag.rs`:
+
+- Tier 0 (Leaf Foundations): `oktin-protocol`, `oktin-hw`, `oktin-kv`, `oktin-loader`, `oktin-quant`, `oktin-scheduler`, `oktin-ipc`
+- Tier 1 (Backend Contract): `oktin-backend` (18-op `ComputeBackend` trait & Parity Oracle), `oktin-tokenizer` (pure BPE)
+- Tier 2 (Compute Backends): `oktin-core` (CPU), `oktin-cuda`, `oktin-rocm`, `oktin-metal`, `oktin-vulkan`
+- Tier 3 (Facade & Surfaces): `oktin-engine`, `oktin-ffi`, `oktin-daemon`, `sidecars/oktin-edge`
+
+## Zero Data Retention (ZDR) Modes
+
+- `strict` (default): No `.kv` disk spill, no `runs.jsonl` telemetry, no cross-request prefix cache reuse, volatile host buffer zeroization.
+- `ephemeral`: Everything in `strict` plus active device zeroization and `mlock` hint.
+- `standard` (explicit opt-in): Allows opt-in `--allow-kv-spill`, `--allow-runs-log` (stateless timings/counters only, zero prompt/reply text), and `--allow-prefix-cache`.
+- Set `OKTIN_OFFLINE=1` to block all outbound network pulls.
+- IPC uses a private `0600` Unix Domain Socket on Unix (no open TCP ports by default) and constant-time token auth on Windows loopback.
+
+## Community & Support
+
+- Discussions (Q&A, ideas, hardware reports): https://github.com/oktin-labs/oktin/discussions
+- Issues: https://github.com/oktin-labs/oktin/issues
+- Releases: https://github.com/oktin-labs/oktin/releases
+- Security advisories: https://github.com/oktin-labs/oktin/security/advisories
+- Sponsors: https://github.com/sponsors/oktin-labs

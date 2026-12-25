@@ -44,7 +44,7 @@
 
 documentation:
   - changed-files:
-      - any-glob-to-any-file: ["*.md", "docs/**", "assets/**"]
+      - any-glob-to-any-file: ["*.md", "docs/**", "assets/**", "site/**"]
 
 ci:
   - changed-files:
