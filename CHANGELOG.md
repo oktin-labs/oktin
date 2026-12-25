@@ -2,7 +2,7 @@
 
 ## [0.1.2] - 2026-12-25
 
-- Pure headless LLM inference engine: removed `oktin-tui`, `oktin-ctx`, `chat` subcommand, and interactive fallback (`117 -> 30` crates, **2.0 MB** binary).
+- Pure headless LLM inference engine: removed `oktin-tui`, `oktin-ctx`, `chat` subcommand, and interactive fallback (`117 -> 30` crates, **1.5 MB** CUDA / **1.2 MB** CPU-only binary).
 - Strict 4-layer DAG enforced by `crates/oktin-engine/tests/workspace_dag.rs` (including blocking `backend -> oktin-core`): added `oktin-protocol` (unified `KvMode`, `ZdrMode`, `ZdrPolicy`, `ErrorCode`, `SpeculativeStats`, `TrimLevel`, `RungMap`, `RunReceipt`, volatile zeroizers), `oktin-backend` (18-op `CanonicalOp` + Parity Oracle + `HybridCpuOverflow` trait + `SamplingConfig`/`sample_logits`), `oktin-quant`, `oktin-scheduler` (`hybrid_dp.rs`), `oktin-tokenizer`, `oktin-engine`, and `oktin-ffi` (`include/oktin.h`); decoupled `oktin-edge` from `oktin-daemon` and `oktin-cuda` from `oktin-core`.
 - 18/18 cross-vendor shader/kernel parity: Vulkan 1.3 (18 FP64-free SPIR-V shaders validated by `glslangValidator`), AMD ROCm/HIP (18 ops + explicit `hipStream_t` + online softmax), Apple Silicon Metal MSL (18 ops + `hasUnifiedMemory` guard), and CUDA flagship kernels (`libnvrtc.so` in-memory `dlsym` JIT, `oktin_turbo_fwht_rotate_f32`, `oktin_cuda_l2_pin_window`/`reset`, `oktin_q4_unpack_magic_bf16`, `oktin_cuda_sm_version`/`supports_tma_wgmma`, `MultiSeqKvPool`).
 - ZDR-by-default (`ZdrMode::Strict`): `cold_dir = None`, `runs.jsonl` gated behind `--zdr-mode standard --allow-runs-log`, `allow_prefix_cache` enforced inside `TransformerEngine`, `OKTIN_OFFLINE=1` network guard, no `/tmp` fallback, and `crates/oktin-engine/tests/zdr_canary.rs`.
