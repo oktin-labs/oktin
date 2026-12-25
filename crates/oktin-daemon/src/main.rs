@@ -46,14 +46,11 @@ fn cmd_up(args: &[String]) {
         .map(|s| DeviceMode::parse(&s))
         .unwrap_or(DeviceMode::Cpu);
     let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
-    let mut quant_policy = match oktin_core::cpu_engine::CpuQuantPolicy::parse(&quant_mode) {
-        Some(p) => p,
-        None => {
-            eprintln!(
-                "Error: Unsupported --quant value '{quant_mode}'. Valid options: bf16, auto, q8, q6, q5, q4, q4_i64, q3, q2."
-            );
-            process::exit(1);
-        }
+    let Some(mut quant_policy) = oktin_core::cpu_engine::CpuQuantPolicy::parse(&quant_mode) else {
+        eprintln!(
+            "Error: Unsupported --quant value '{quant_mode}'. Valid options: bf16, auto, q8, q6, q5, q4, q4_i64, q3, q2."
+        );
+        process::exit(1);
     };
     let use_q4 = !matches!(quant_policy, oktin_core::cpu_engine::CpuQuantPolicy::Bf16);
     #[cfg(feature = "cuda")]
@@ -197,7 +194,7 @@ fn cmd_up(args: &[String]) {
         );
     }
 
-    let mut raw_state = DaemonState::with_loader(profile, model, tokenizer, model_name.clone());
+    let mut raw_state = DaemonState::with_loader(profile, model, tokenizer, model_name);
     raw_state.set_zdr_policy(zdr);
     let state = Arc::new(raw_state);
     state.set_governor_mode(governor_mode);
@@ -276,7 +273,7 @@ fn cmd_up(args: &[String]) {
     {
         if explicit_kv_quant.is_none()
             && gpu_layer_override.is_none()
-            && let Some(cal) = oktin_daemon::calibrate::load_calibration(&model_name)
+            && let Some(cal) = oktin_daemon::calibrate::load_calibration(&state.model_name)
         {
             if let Some(q) = oktin_protocol::KvMode::parse(&cal.kv_quant) {
                 kv_quant = q;
@@ -353,7 +350,7 @@ fn cmd_up(args: &[String]) {
             gpu_limit.unwrap_or(total_layers)
         );
         let cache_tag = if use_q4 && use_q4_cache {
-            Some(model_name.as_str())
+            Some(state.model_name.as_str())
         } else {
             None
         };
@@ -992,7 +989,7 @@ fn main() {
         "cache" => cmd_cache(&args[1..]),
         "schema" => cmd_schema(),
         "version" | "--version" | "-v" => {
-            println!("oktin version is {}", env!("CARGO_PKG_VERSION"))
+            println!("oktin version is {}", env!("CARGO_PKG_VERSION"));
         }
         other => {
             eprintln!("Unknown command '{other}'\n");

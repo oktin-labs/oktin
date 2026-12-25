@@ -927,14 +927,14 @@ impl CpuLayer {
                                 k.par_chunks_mut(rpt_kv)
                                     .enumerate()
                                     .for_each(|(ci, chunk)| {
-                                        self.k_w.dot_chunk_1(ci * rpt_kv, x, chunk)
+                                        self.k_w.dot_chunk_1(ci * rpt_kv, x, chunk);
                                     });
                             },
                             || {
                                 v.par_chunks_mut(rpt_kv)
                                     .enumerate()
                                     .for_each(|(ci, chunk)| {
-                                        self.v_w.dot_chunk_1(ci * rpt_kv, x, chunk)
+                                        self.v_w.dot_chunk_1(ci * rpt_kv, x, chunk);
                                     });
                             },
                         );

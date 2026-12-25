@@ -84,6 +84,71 @@ pub unsafe extern "C" fn oktin_engine_load(
     }
 }
 
+struct ActiveCancelGuard<'a> {
+    slot: &'a Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl Drop for ActiveCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+unsafe fn run_ffi_generate<F>(
+    handle: *mut OktinEngineHandle,
+    max_tokens: usize,
+    temperature: f32,
+    callback: OktinTokenCb,
+    user_data: *mut c_void,
+    run: F,
+) -> i32
+where
+    F: FnOnce(
+        &OktinEngine,
+        &GenerateParams,
+        Arc<AtomicBool>,
+        &mut dyn FnMut(TokenEvent),
+    ) -> Result<oktin_protocol::RunReceipt, oktin_protocol::EngineError>,
+{
+    unsafe {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let h = &*handle;
+            let call_cancel = Arc::new(AtomicBool::new(false));
+            if let Ok(mut guard) = h.active_cancel.lock() {
+                *guard = Some(Arc::clone(&call_cancel));
+            }
+            let _cancel_guard = ActiveCancelGuard {
+                slot: &h.active_cancel,
+            };
+            let params = GenerateParams {
+                max_tokens,
+                temperature,
+                ..GenerateParams::default()
+            };
+            let mut on_event = |ev: TokenEvent| {
+                if let TokenEvent::Delta { token_id, text } = ev
+                    && let Some(cb) = callback
+                {
+                    let clean = text.replace('\0', "");
+                    let c_text = CString::new(clean).unwrap_or_default();
+                    let keep = cb(token_id, c_text.as_ptr(), user_data);
+                    if keep == 0 {
+                        call_cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            run(&h.engine, &params, Arc::clone(&call_cancel), &mut on_event)
+        }));
+
+        match res {
+            Ok(Ok(receipt)) => receipt.output_tokens.min(i32::MAX as usize) as i32,
+            _ => -1,
+        }
+    }
+}
+
 /// Runs synchronous generation with streaming C callback.
 /// Returns generated token count (`>= 0`), or `-1` on error.
 ///
@@ -104,43 +169,15 @@ pub unsafe extern "C" fn oktin_engine_generate(
         if handle.is_null() || prompt_tokens.is_null() || n_tokens == 0 {
             return -1;
         }
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let h = &*handle;
-            let call_cancel = Arc::new(AtomicBool::new(false));
-            if let Ok(mut guard) = h.active_cancel.lock() {
-                *guard = Some(Arc::clone(&call_cancel));
-            }
-            let tokens = std::slice::from_raw_parts(prompt_tokens, n_tokens);
-            let params = GenerateParams {
-                max_tokens,
-                temperature,
-                ..GenerateParams::default()
-            };
-
-            let gen_res = h
-                .engine
-                .generate(tokens, &params, Arc::clone(&call_cancel), |ev| {
-                    if let TokenEvent::Delta { token_id, text } = ev
-                        && let Some(cb) = callback
-                    {
-                        let clean = text.replace('\0', "");
-                        let c_text = CString::new(clean).unwrap_or_default();
-                        let keep = cb(token_id, c_text.as_ptr(), user_data);
-                        if keep == 0 {
-                            call_cancel.store(true, Ordering::SeqCst);
-                        }
-                    }
-                });
-            if let Ok(mut guard) = h.active_cancel.lock() {
-                *guard = None;
-            }
-            gen_res
-        }));
-
-        match res {
-            Ok(Ok(receipt)) => receipt.output_tokens.min(i32::MAX as usize) as i32,
-            _ => -1,
-        }
+        let tokens = std::slice::from_raw_parts(prompt_tokens, n_tokens);
+        run_ffi_generate(
+            handle,
+            max_tokens,
+            temperature,
+            callback,
+            user_data,
+            |engine, params, cancel, on_event| engine.generate(tokens, params, cancel, on_event),
+        )
     }
 }
 
@@ -169,42 +206,16 @@ pub unsafe extern "C" fn oktin_engine_generate_text(
         if prompt_str.is_empty() {
             return -1;
         }
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let h = &*handle;
-            let call_cancel = Arc::new(AtomicBool::new(false));
-            if let Ok(mut guard) = h.active_cancel.lock() {
-                *guard = Some(Arc::clone(&call_cancel));
-            }
-            let params = GenerateParams {
-                max_tokens,
-                temperature,
-                ..GenerateParams::default()
-            };
-
-            let gen_res =
-                h.engine
-                    .generate_text(prompt_str, &params, Arc::clone(&call_cancel), |ev| {
-                        if let TokenEvent::Delta { token_id, text } = ev
-                            && let Some(cb) = callback
-                        {
-                            let clean = text.replace('\0', "");
-                            let c_text = CString::new(clean).unwrap_or_default();
-                            let keep = cb(token_id, c_text.as_ptr(), user_data);
-                            if keep == 0 {
-                                call_cancel.store(true, Ordering::SeqCst);
-                            }
-                        }
-                    });
-            if let Ok(mut guard) = h.active_cancel.lock() {
-                *guard = None;
-            }
-            gen_res
-        }));
-
-        match res {
-            Ok(Ok(receipt)) => receipt.output_tokens.min(i32::MAX as usize) as i32,
-            _ => -1,
-        }
+        run_ffi_generate(
+            handle,
+            max_tokens,
+            temperature,
+            callback,
+            user_data,
+            |engine, params, cancel, on_event| {
+                engine.generate_text(prompt_str, params, cancel, on_event)
+            },
+        )
     }
 }
 

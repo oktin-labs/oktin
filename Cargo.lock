@@ -134,15 +134,11 @@ name = "oktin-engine"
 version = "0.1.2"
 dependencies = [
  "oktin-core",
- "oktin-cuda",
  "oktin-hw",
  "oktin-loader",
- "oktin-metal",
  "oktin-protocol",
- "oktin-rocm",
  "oktin-scheduler",
  "oktin-tokenizer",
- "oktin-vulkan",
 ]
 
 [[package]]

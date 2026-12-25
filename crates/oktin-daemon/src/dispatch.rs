@@ -410,7 +410,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                     (cached_tokens as f64 / token_ids.len() as f64) * 100.0
                                 };
                                 append_daemon_run_receipt(
-                                    &state.zdr,
+                                    state.zdr,
                                     RunReceipt {
                                         ts_unix_ms: std::time::SystemTime::now()
                                             .duration_since(std::time::UNIX_EPOCH)
@@ -591,7 +591,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                             (cached_tokens as f64 / token_ids.len() as f64) * 100.0
                         };
                         append_daemon_run_receipt(
-                            &state.zdr,
+                            state.zdr,
                             RunReceipt {
                                 ts_unix_ms: std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -637,16 +637,13 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     return;
                 }
 
-                let mut engine_guard = match state.engine.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        let _ = write_ndjson_line(
-                            writer,
-                            &format_error(&req.id, "engine_lock_error", "failed to acquire engine"),
-                        );
-                        state.unregister_request(&req.id);
-                        return;
-                    }
+                let Ok(mut engine_guard) = state.engine.lock() else {
+                    let _ = write_ndjson_line(
+                        writer,
+                        &format_error(&req.id, "engine_lock_error", "failed to acquire engine"),
+                    );
+                    state.unregister_request(&req.id);
+                    return;
                 };
                 let mut ttft_ms: u64 = 0;
                 let mut first = true;

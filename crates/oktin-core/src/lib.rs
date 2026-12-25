@@ -923,7 +923,6 @@ impl TransformerEngine {
 
     /// Incremental step for autoregressive generation: processes `step_tokens` starting at `start_pos`,
     /// appending K/V into `layer_kv[layer_idx]` so decode steps only compute 1 token instead of the whole sequence.
-    #[allow(clippy::too_many_arguments)]
     fn forward_step_with_cache(
         &mut self,
         loader: &dyn ModelFormatLoader,

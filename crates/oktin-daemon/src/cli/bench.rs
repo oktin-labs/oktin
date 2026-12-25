@@ -125,14 +125,11 @@ pub fn cmd_bench(
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
-    let model = match parse_flag_value(args, "--model") {
-        Some(m) => m,
-        None => {
-            eprintln!(
-                "Error: --model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--runs N] [--soak N] [--prompt \"...\"] [--json]"
-            );
-            std::process::exit(1);
-        }
+    let Some(model) = parse_flag_value(args, "--model") else {
+        eprintln!(
+            "Error: --model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--runs N] [--soak N] [--prompt \"...\"] [--json]"
+        );
+        std::process::exit(1);
     };
     let device = parse_flag_value(args, "--device").unwrap_or_else(|| "auto".to_string());
     let quant = parse_flag_value(args, "--quant").unwrap_or_else(|| "q4".to_string());
@@ -193,24 +190,7 @@ pub fn cmd_bench(
 
     if as_json {
         println!(
-            "{{\"schema\":\"oktin.bench.v1\",\"model\":\"{}\",\"device\":\"{}\",\"quant\":\"{}\",\"runs\":{},\"avg_ttft_ms\":{:.2},\"p50_ttft_ms\":{:.2},\"p99_ttft_ms\":{:.2},\"avg_decode_ms\":{:.2},\"avg_total_ms\":{:.2},\"avg_tokens\":{:.1},\"avg_decode_tps\":{:.2},\"median_decode_tps\":{:.2},\"power_w\":{:.2},\"tok_per_s_per_w\":{:.2},\"mj_per_mtok\":{:.0},\"gpu_temp_c\":{:.1},\"cpu_temp_c\":{:.1}}}",
-            model,
-            device,
-            quant,
-            runs,
-            avg_ttft_ms,
-            p50_ttft,
-            p99_ttft,
-            avg_decode_ms,
-            avg_total_ms,
-            avg_tokens,
-            avg_decode_tps,
-            median_tps,
-            power_w,
-            tps_per_w,
-            mj_per_mtok,
-            gpu_temp_c,
-            cpu_temp_c
+            "{{\"schema\":\"oktin.bench.v1\",\"model\":\"{model}\",\"device\":\"{device}\",\"quant\":\"{quant}\",\"runs\":{runs},\"avg_ttft_ms\":{avg_ttft_ms:.2},\"p50_ttft_ms\":{p50_ttft:.2},\"p99_ttft_ms\":{p99_ttft:.2},\"avg_decode_ms\":{avg_decode_ms:.2},\"avg_total_ms\":{avg_total_ms:.2},\"avg_tokens\":{avg_tokens:.1},\"avg_decode_tps\":{avg_decode_tps:.2},\"median_decode_tps\":{median_tps:.2},\"power_w\":{power_w:.2},\"tok_per_s_per_w\":{tps_per_w:.2},\"mj_per_mtok\":{mj_per_mtok:.0},\"gpu_temp_c\":{gpu_temp_c:.1},\"cpu_temp_c\":{cpu_temp_c:.1}}}"
         );
         return;
     }

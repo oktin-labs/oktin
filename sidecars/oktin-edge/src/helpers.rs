@@ -197,7 +197,7 @@ pub(crate) fn wants_json_response_format(json: &str) -> bool {
                                 let rf_obj = &obj_start[..=idx];
                                 return matches!(
                                     extract_json_string(rf_obj, "type").as_deref(),
-                                    Some("json_object") | Some("json_schema")
+                                    Some("json_object" | "json_schema")
                                 );
                             }
                         }

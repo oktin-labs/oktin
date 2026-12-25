@@ -117,7 +117,7 @@ pub(crate) fn cmd_doctor() {
         println!("[i] ROCm Preflight     : Not detected (install rocminfo for AMD probe)");
     }
     let cuda_arg = if gpu.available {
-        Some((gpu.name.clone(), gpu.compute_cap.clone()))
+        Some((gpu.name, gpu.compute_cap))
     } else {
         None
     };
@@ -166,14 +166,11 @@ pub(crate) fn parse_zdr_policy(args: &[String]) -> oktin_protocol::ZdrPolicy {
     let mode_str = parse_flag_value(args, "--zdr-mode")
         .or_else(|| std::env::var("OKTIN_ZDR_MODE").ok())
         .unwrap_or_else(|| "strict".to_string());
-    let mode = match oktin_protocol::ZdrMode::parse(&mode_str) {
-        Some(m) => m,
-        None => {
-            eprintln!(
-                "Error: Unsupported --zdr-mode '{mode_str}'. Valid options: strict, ephemeral, standard."
-            );
-            process::exit(1);
-        }
+    let Some(mode) = oktin_protocol::ZdrMode::parse(&mode_str) else {
+        eprintln!(
+            "Error: Unsupported --zdr-mode '{mode_str}'. Valid options: strict, ephemeral, standard."
+        );
+        process::exit(1);
     };
     let allow_kv_spill = args.iter().any(|a| a == "--allow-kv-spill");
     let no_telemetry = args.iter().any(|a| a == "--no-telemetry");

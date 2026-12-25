@@ -400,7 +400,7 @@ impl KvCacheManager {
 
             let maybe_tier = self.blocks.get(&hash).map(|b| b.tier);
             match maybe_tier {
-                Some(CacheTier::HotVram) | Some(CacheTier::WarmRam) => {
+                Some(CacheTier::HotVram | CacheTier::WarmRam) => {
                     if let Some(block) = self.blocks.get_mut(&hash) {
                         block.last_access_seq = seq;
                         block.access_count += 1;

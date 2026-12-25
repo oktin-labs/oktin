@@ -212,7 +212,7 @@ impl BpeTokenizer {
                 } else {
                     // byte-fallback
                     for b in p.bytes() {
-                        let hex = format!("<0x{:02X}>", b);
+                        let hex = format!("<0x{b:02X}>");
                         if let Some(&id) = self.vocab_to_id.get(&hex) {
                             tokens.push(id);
                         }

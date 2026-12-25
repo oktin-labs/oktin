@@ -137,18 +137,7 @@ pub fn cmd_runs(args: &[String]) {
     let limit: usize = parse_flag_value(args, "--limit")
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
-    let path = if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        PathBuf::from(xdg).join("oktin").join("runs.jsonl")
-    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("oktin")
-            .join("runs.jsonl")
-    } else {
+    let Some(path) = oktin_protocol::default_runs_jsonl_path() else {
         eprintln!("No XDG_STATE_HOME or HOME set; cannot locate runs.jsonl.");
         return;
     };

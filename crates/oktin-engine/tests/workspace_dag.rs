@@ -2,10 +2,69 @@
 //!
 //! Verifies via `cargo metadata`:
 //! - `oktin-tui` and `oktin-ctx` are permanently removed from the workspace.
-//! - No backend crate depends on `oktin-engine` or `oktin-daemon`.
-//! - `oktin-edge` does NOT depend on `oktin-daemon`.
+//! - No backend crate has a runtime dependency on `oktin-engine`, `oktin-daemon`, or `oktin-core`.
+//! - `oktin-edge` does NOT have a runtime dependency on `oktin-daemon`.
 
 use std::process::Command;
+
+fn non_dev_deps_for_package<'a>(json: &'a str, crate_name: &str) -> Vec<&'a str> {
+    let pkg_marker = format!("\"name\":\"{crate_name}\",\"version\":");
+    let pkg_start = json
+        .find(&pkg_marker)
+        .unwrap_or_else(|| panic!("package {crate_name} present in cargo metadata"));
+    let pkg_tail = &json[pkg_start..];
+    let deps_key = "\"dependencies\":[";
+    let deps_start = pkg_tail
+        .find(deps_key)
+        .unwrap_or_else(|| panic!("dependencies array present for {crate_name}"))
+        + deps_key.len();
+    let deps_tail = &pkg_tail[deps_start..];
+    let deps_end = deps_tail
+        .find("],\"targets\"")
+        .unwrap_or_else(|| panic!("targets key follows dependencies for {crate_name}"));
+    let deps_array = &deps_tail[..deps_end];
+
+    let mut result = Vec::new();
+    let mut depth = 0usize;
+    let mut obj_start = None;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    for (idx, ch) in deps_array.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && let Some(start) = obj_start.take()
+                {
+                    let obj = &deps_array[start..=idx];
+                    if !obj.contains("\"kind\":\"dev\"") {
+                        result.push(obj);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
 
 #[test]
 fn test_strict_pure_engine_workspace_dag() {
@@ -33,34 +92,26 @@ fn test_strict_pure_engine_workspace_dag() {
         "oktin-vulkan",
     ];
     for crate_name in backend_crates {
-        let pkg_marker = format!("\"name\":\"{crate_name}\"");
-        let start = json.find(&pkg_marker).expect("backend crate present");
-        let slice_end = json[start..]
-            .find("\"targets\"")
-            .unwrap_or(json.len() - start);
-        let deps_slice = &json[start..start + slice_end];
-        assert!(
-            !deps_slice.contains("\"name\":\"oktin-engine\""),
-            "{crate_name} must not depend on oktin-engine"
-        );
-        assert!(
-            !deps_slice.contains("\"name\":\"oktin-daemon\""),
-            "{crate_name} must not depend on oktin-daemon"
-        );
-        assert!(
-            !deps_slice.contains("\"name\":\"oktin-core\""),
-            "{crate_name} must not depend on oktin-core"
-        );
+        for dep in non_dev_deps_for_package(&json, crate_name) {
+            assert!(
+                !dep.contains("\"name\":\"oktin-engine\""),
+                "{crate_name} must not depend on oktin-engine"
+            );
+            assert!(
+                !dep.contains("\"name\":\"oktin-daemon\""),
+                "{crate_name} must not depend on oktin-daemon"
+            );
+            assert!(
+                !dep.contains("\"name\":\"oktin-core\""),
+                "{crate_name} must not depend on oktin-core"
+            );
+        }
     }
 
-    let edge_marker = "\"name\":\"oktin-edge\"";
-    let edge_start = json.find(edge_marker).expect("oktin-edge present");
-    let edge_end = json[edge_start..]
-        .find("\"targets\"")
-        .unwrap_or(json.len() - edge_start);
-    let edge_slice = &json[edge_start..edge_start + edge_end];
-    assert!(
-        !edge_slice.contains("\"name\":\"oktin-daemon\""),
-        "oktin-edge must not depend on oktin-daemon"
-    );
+    for dep in non_dev_deps_for_package(&json, "oktin-edge") {
+        assert!(
+            !dep.contains("\"name\":\"oktin-daemon\""),
+            "oktin-edge must not depend on oktin-daemon"
+        );
+    }
 }

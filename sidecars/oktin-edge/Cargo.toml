@@ -13,7 +13,5 @@ path = "src/main.rs"
 [dependencies]
 oktin-ipc = { path = "../../crates/oktin-ipc" }
 
-[dev-dependencies]
-
 [lints]
 workspace = true

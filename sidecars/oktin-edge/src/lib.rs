@@ -188,12 +188,9 @@ impl EdgeServer {
 
     pub fn serve(&self) -> Result<(), io::Error> {
         for incoming in self.listener.incoming() {
-            let stream = match incoming {
-                Ok(s) => s,
-                Err(_) => {
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
+            let Ok(stream) = incoming else {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
             };
             let gw = Arc::clone(&self.gateway);
             std::thread::spawn(move || {
@@ -349,7 +346,7 @@ fn handle_http_connection(
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
     let is_empty_auth = match auth_header.as_deref().map(str::trim) {
-        None | Some("") | Some("Bearer") => true,
+        None | Some("" | "Bearer") => true,
         Some(v) => v
             .strip_prefix("Bearer ")
             .map(|t| t.trim().is_empty())

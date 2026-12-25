@@ -39,7 +39,7 @@ pub(crate) fn cmd_list() {
         } else {
             format!("{size_mb} MB")
         };
-        println!("{:<28} {:<12} {:<12} {:<14}", name, fmt, size_str, compat);
+        println!("{name:<28} {fmt:<12} {size_str:<12} {compat:<14}");
     }
 }
 
@@ -111,12 +111,9 @@ pub(crate) fn cmd_ps(args: &[String]) {
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
-    let mut client = match IpcClient::connect_at(&socket_path) {
-        Ok(c) => c,
-        Err(_) => {
-            println!("No active Oktin daemon found (baseline idle 0 MB RSS).");
-            return;
-        }
+    let Ok(mut client) = IpcClient::connect_at(&socket_path) else {
+        println!("No active Oktin daemon found (baseline idle 0 MB RSS).");
+        return;
     };
 
     let _ = client.send_request(&Request {

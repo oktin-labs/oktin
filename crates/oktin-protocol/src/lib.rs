@@ -428,6 +428,89 @@ pub fn escape_json(s: &str) -> String {
     out
 }
 
+/// Returns the default stateless run telemetry path (`$XDG_STATE_HOME/oktin/runs.jsonl` or `~/.local/state/oktin/runs.jsonl`).
+/// Returns `None` if no user-private state directory is available (never falls back to shared `/tmp`).
+pub fn default_runs_jsonl_path() -> Option<std::path::PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(
+            std::path::PathBuf::from(xdg)
+                .join("oktin")
+                .join("runs.jsonl"),
+        );
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| {
+            std::path::PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("oktin")
+                .join("runs.jsonl")
+        })
+}
+
+/// Appends a pure stateless [`RunReceipt`] line to `runs.jsonl` (zero prompt/chat text stored).
+pub fn append_run_receipt(path: &std::path::Path, receipt: &RunReceipt) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    writeln!(f, "{}", receipt.to_json_line())
+}
+
+#[cfg(test)]
+mod tests_runs_jsonl {
+    use super::*;
+
+    #[test]
+    fn test_default_runs_jsonl_and_append_receipt() {
+        let p = default_runs_jsonl_path();
+        if let Some(path) = p {
+            assert!(path.ends_with("oktin/runs.jsonl"));
+        }
+        let dir = std::env::temp_dir().join(format!("oktin_proto_runs_{}", std::process::id()));
+        let path = dir.join("runs.jsonl");
+        let receipt = RunReceipt {
+            ts_unix_ms: 1700000000000,
+            model: "qwen2.5-3b".to_string(),
+            quant: "Q4_G64".to_string(),
+            kv_mode: "k8v4".to_string(),
+            backend: "cpu".to_string(),
+            prompt_tokens: 16,
+            cached_tokens: 0,
+            output_tokens: 8,
+            load_ms: 10.0,
+            ttft_ms: 5.0,
+            decode_ms: 100.0,
+            decode_tps: 80.0,
+            kv_hit_pct: 0.0,
+            rss_mb: 128,
+            vram_mb: 0,
+            stop_reason: "eos".to_string(),
+        };
+        append_run_receipt(&path, &receipt).expect("append receipt");
+        let contents = std::fs::read_to_string(&path).expect("read runs.jsonl");
+        assert!(contents.contains("\"model\":\"qwen2.5-3b\""));
+        assert!(!contents.contains("prompt_text"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

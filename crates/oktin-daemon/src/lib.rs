@@ -337,52 +337,14 @@ pub(crate) fn tokenize_words(text: &str) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) fn append_daemon_run_receipt(zdr: &ZdrPolicy, receipt: RunReceipt) {
+pub(crate) fn append_daemon_run_receipt(zdr: ZdrPolicy, receipt: RunReceipt) {
     if !zdr.allow_runs_log {
         return;
     }
-    let path = if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.trim().is_empty() {
-            Some(
-                std::path::PathBuf::from(xdg)
-                    .join("oktin")
-                    .join("runs.jsonl"),
-            )
-        } else {
-            None
-        }
-    } else {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|home| {
-                std::path::PathBuf::from(home)
-                    .join(".local")
-                    .join("state")
-                    .join("oktin")
-                    .join("runs.jsonl")
-            })
-    };
-    let Some(path) = path else {
+    let Some(path) = oktin_protocol::default_runs_jsonl_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok(mut file) = opts.open(path) {
-        let _ = writeln!(file, "{}", receipt.to_json_line());
-    }
+    let _ = oktin_protocol::append_run_receipt(&path, &receipt);
 }
 
 pub(crate) fn emit_delta_checked(

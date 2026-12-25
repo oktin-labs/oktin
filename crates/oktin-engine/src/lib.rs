@@ -10,15 +10,15 @@ use oktin_loader::{ModelFormatLoader, open_model_auto};
 use oktin_protocol::{EngineError, RunReceipt, TokenEvent};
 use oktin_scheduler::{BatchScheduler, BatchTicket};
 use oktin_tokenizer::BpeTokenizer;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use oktin_hw::governor::GovernorMode as EngineGovernorMode;
-pub use oktin_protocol::{DEFAULT_MAX_TOKENS, KvMode, ZdrMode, ZdrPolicy};
+pub use oktin_protocol::{
+    DEFAULT_MAX_TOKENS, KvMode, ZdrMode, ZdrPolicy, append_run_receipt, default_runs_jsonl_path,
+};
 
 /// Target execution device policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -410,46 +410,6 @@ impl OktinEngine {
     }
 }
 
-/// Returns the default stateless run telemetry path (`$XDG_STATE_HOME/oktin/runs.jsonl` or `~/.local/state/oktin/runs.jsonl`).
-/// Returns `None` if no user-private state directory is available (never falls back to shared `/tmp`).
-pub fn default_runs_jsonl_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("oktin").join("runs.jsonl"));
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("oktin")
-                .join("runs.jsonl")
-        })
-}
-
-/// Appends a pure stateless [`RunReceipt`] line to `runs.jsonl` (zero prompt/chat text stored).
-pub fn append_run_receipt(path: &Path, receipt: &RunReceipt) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    writeln!(f, "{}", receipt.to_json_line())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,10 +437,10 @@ mod tests {
             stop_reason: "eos".to_string(),
         };
         append_run_receipt(&path, &receipt).expect("append receipt");
-        let contents = fs::read_to_string(&path).expect("read runs.jsonl");
+        let contents = std::fs::read_to_string(&path).expect("read runs.jsonl");
         assert!(contents.contains("\"model\":\"qwen2.5-3b\""));
         assert!(contents.contains("\"decode_tps\":91.41"));
         assert!(!contents.contains("prompt_text"));
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
