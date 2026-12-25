@@ -1,6 +1,7 @@
 //! Cross-platform power, energy (RAPL / NVML), and thermal telemetry helpers.
 //! Pure standard library — zero extra crate dependencies.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::process::Command;
 

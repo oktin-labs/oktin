@@ -2,7 +2,9 @@
 //! and adaptive (`auto`) execution across laptops, desktops, servers, and ARM64 SBCs.
 
 use std::fmt;
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 /// Live-switchable resource governance profile.
@@ -377,7 +379,7 @@ pub fn apply_os_qos(mode: GovernorMode) {
             state_mask: u32,
         }
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn GetCurrentProcess() -> *mut core::ffi::c_void;
             fn SetProcessInformation(
                 hprocess: *mut core::ffi::c_void,

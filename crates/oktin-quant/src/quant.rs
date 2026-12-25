@@ -145,7 +145,7 @@ unsafe fn dot_q4_g64_row_dotprod(packed_row: &[u8], scales_row: &[f32], x: &[f32
         let x_base = g * Q4_GROUP_SIZE;
         let mut max_abs = 0.0f32;
         for i in 0..Q4_GROUP_SIZE {
-            let a = (*x.get_unchecked(x_base + i)).abs();
+            let a = unsafe { *x.get_unchecked(x_base + i) }.abs();
             if a > max_abs {
                 max_abs = a;
             }
@@ -156,21 +156,25 @@ unsafe fn dot_q4_g64_row_dotprod(packed_row: &[u8], scales_row: &[f32], x: &[f32
         let scale_x = max_abs * (1.0 / 127.0);
         let inv_x = 127.0 / max_abs;
         for pair in 0..32 {
-            let byte = *packed_row.get_unchecked(p_base + pair);
+            let byte = unsafe { *packed_row.get_unchecked(p_base + pair) };
             w_i8[pair * 2] = (byte & 0x0F) as i8 - 8;
             w_i8[pair * 2 + 1] = ((byte >> 4) & 0x0F) as i8 - 8;
-            x_i8[pair * 2] = (*x.get_unchecked(x_base + pair * 2) * inv_x)
+            x_i8[pair * 2] = (unsafe { *x.get_unchecked(x_base + pair * 2) } * inv_x)
                 .round()
                 .clamp(-127.0, 127.0) as i8;
-            x_i8[pair * 2 + 1] = (*x.get_unchecked(x_base + pair * 2 + 1) * inv_x)
+            x_i8[pair * 2 + 1] = (unsafe { *x.get_unchecked(x_base + pair * 2 + 1) } * inv_x)
                 .round()
                 .clamp(-127.0, 127.0) as i8;
         }
         let mut acc = vdupq_n_s32(0);
         for chunk in 0..4 {
             let off = chunk * 16;
-            let wv = vld1q_s8(w_i8.as_ptr().add(off));
-            let xv = vld1q_s8(x_i8.as_ptr().add(off));
+            let (wv, xv) = unsafe {
+                (
+                    vld1q_s8(w_i8.as_ptr().add(off)),
+                    vld1q_s8(x_i8.as_ptr().add(off)),
+                )
+            };
             acc = vdotq_s32(acc, wv, xv);
         }
         total += (vaddvq_s32(acc) as f32) * (scale_w * scale_x);
@@ -190,14 +194,22 @@ unsafe fn dot_q4_g64_row_neon(packed_row: &[u8], scales_row: &[f32], x: &[f32]) 
         let x_base = g * Q4_GROUP_SIZE;
         let mut acc = vdupq_n_f32(0.0);
         for chunk in 0..16 {
-            let b0 = *packed_row.get_unchecked(p_base + chunk * 2);
-            let b1 = *packed_row.get_unchecked(p_base + chunk * 2 + 1);
+            let (b0, b1) = unsafe {
+                (
+                    *packed_row.get_unchecked(p_base + chunk * 2),
+                    *packed_row.get_unchecked(p_base + chunk * 2 + 1),
+                )
+            };
             w_buf[0] = ((b0 & 0x0F) as i32 - 8) as f32;
             w_buf[1] = (((b0 >> 4) & 0x0F) as i32 - 8) as f32;
             w_buf[2] = ((b1 & 0x0F) as i32 - 8) as f32;
             w_buf[3] = (((b1 >> 4) & 0x0F) as i32 - 8) as f32;
-            let wv = vld1q_f32(w_buf.as_ptr());
-            let xv = vld1q_f32(x.as_ptr().add(x_base + chunk * 4));
+            let (wv, xv) = unsafe {
+                (
+                    vld1q_f32(w_buf.as_ptr()),
+                    vld1q_f32(x.as_ptr().add(x_base + chunk * 4)),
+                )
+            };
             acc = vfmaq_f32(acc, wv, xv);
         }
         total += vaddvq_f32(acc) * scale;

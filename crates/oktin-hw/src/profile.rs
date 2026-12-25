@@ -6,6 +6,7 @@
 use crate::HardwareProfile;
 use crate::backend::{MetalPreflight, RocmPreflight, VulkanPreflight, is_unified_memory_host};
 use crate::governor::{CoreTopology, GovernorMode, detect_core_topology};
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::Path;
 
