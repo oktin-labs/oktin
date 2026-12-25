@@ -403,6 +403,10 @@ pub fn q4_unpack_magic_bf16(
     if rc != 0 {
         return Err(CudaError::KernelError(rc));
     }
+    let rc = unsafe { oktin_cuda_synchronize() };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
     let mut out_bytes = vec![0u8; out_elems * 2];
     let rc = unsafe {
         oktin_cuda_memcpy_d2h(
@@ -436,6 +440,10 @@ pub fn turbo_fwht_rotate_f32(
     let rc = unsafe {
         ffi::oktin_turbo_fwht_rotate_f32(d_v.as_f32_ptr(), num_heads as i32, head_dim as i32, seed)
     };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    let rc = unsafe { oktin_cuda_synchronize() };
     if rc != 0 {
         return Err(CudaError::KernelError(rc));
     }

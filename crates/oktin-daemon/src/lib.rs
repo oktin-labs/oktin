@@ -179,6 +179,14 @@ impl DaemonState {
                             );
                         }
                     }
+                    if let Ok(mut cq) = state.cpu_q4_engine.try_lock()
+                        && let Some(ref mut ce) = *cq
+                    {
+                        ce.clear_kv();
+                    }
+                    if let Ok(mut eng) = state.engine.try_lock() {
+                        eng.clear_session_kv();
+                    }
                 }
             }
         });
@@ -402,8 +410,10 @@ pub(crate) fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> s
     let mut guard = writer
         .lock()
         .map_err(|_| std::io::Error::other("writer mutex poisoned"))?;
-    guard.write_all(line.as_bytes())?;
-    guard.write_all(b"\n")?;
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    guard.write_all(&buf)?;
     guard.flush()?;
     Ok(())
 }

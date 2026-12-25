@@ -37,9 +37,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             let mut reclaimed_bytes = 0usize;
             if let Ok(mut engine_guard) = state.engine.lock() {
-                let saved = engine_guard.kv_cache_mut().persist_hot_blocks();
-                if saved > 0 {
-                    eprintln!("[kv] persisted {saved} prefix block(s) to disk before trim");
+                if state.zdr.allow_kv_spill {
+                    let saved = engine_guard.kv_cache_mut().persist_hot_blocks();
+                    if saved > 0 {
+                        eprintln!("[kv] persisted {saved} prefix block(s) to disk before trim");
+                    }
                 }
                 engine_guard.clear_session_kv();
             }
@@ -215,37 +217,22 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
 
             let cancel_flag = state.register_request(&req.id);
             let started = Instant::now();
-            // Acquire a scheduler slot (RAII release on exit/cancel/panic).
-            if let Err(reason) = state.batch_scheduler.enqueue(BatchTicket {
+            // Acquire a scheduler slot (blocks on Condvar until admitted; RAII release on exit/cancel/panic).
+            let _slot_guard = match state.batch_scheduler.acquire_slot(BatchTicket {
                 request_id: req.id.clone(),
                 tenant_id: "local".to_string(),
                 prompt_tokens: prompt.len().div_ceil(4),
                 max_new_tokens: 512,
             }) {
-                state.unregister_request(&req.id);
-                let _ = write_ndjson_line(writer, &format_error(&req.id, "busy", reason));
-                return;
-            }
-            let _slot_guards = {
-                #[cfg(feature = "cuda")]
-                {
-                    if let Ok(cg) = state.cuda_engine.lock() {
-                        if let Some(ref ce) = *cg {
-                            ce.admit_batch_slots(&state.batch_scheduler)
-                        } else {
-                            state.batch_scheduler.admit_next_batch()
-                        }
-                    } else {
-                        state.batch_scheduler.admit_next_batch()
-                    }
-                }
-                #[cfg(not(feature = "cuda"))]
-                {
-                    state.batch_scheduler.admit_next_batch()
+                Ok(g) => g,
+                Err(reason) => {
+                    state.unregister_request(&req.id);
+                    let _ = write_ndjson_line(writer, &format_error(&req.id, "busy", reason));
+                    return;
                 }
             };
 
-            let mut token_ids = if let Some(tok) = &state.tokenizer {
+            let token_ids = if let Some(tok) = &state.tokenizer {
                 let rs = state.arch_desc.chat_role_start;
                 if (!rs.is_empty() && prompt.contains(rs)) || prompt.contains("<|im_start|>") {
                     // Already formatted as multi-turn chat prompt; do not double-wrap.
@@ -261,6 +248,25 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             } else {
                 tokenize_words(prompt)
             };
+
+            let _token_ids_guard = {
+                struct ZeroizeU32Guard(Vec<u32>, bool);
+                impl std::ops::Deref for ZeroizeU32Guard {
+                    type Target = [u32];
+                    fn deref(&self) -> &[u32] {
+                        &self.0
+                    }
+                }
+                impl Drop for ZeroizeU32Guard {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            oktin_protocol::zeroize_u32(&mut self.0);
+                        }
+                    }
+                }
+                ZeroizeU32Guard(token_ids, state.zdr.mode != ZdrMode::Standard)
+            };
+            let token_ids: &[u32] = &_token_ids_guard;
 
             if let Some(loader) = &state.model {
                 // Consume json_mode once per InferStream across both CPU and CUDA paths
@@ -282,6 +288,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     if let Ok(mut cg) = state.cuda_engine.lock()
                         && let Some(ref mut ce) = *cg
                     {
+                        if !state.zdr.allow_prefix_cache {
+                            ce.clear_kv();
+                        }
                         if avail_ram_mb < 512 {
                             let freed = ce.trim_memory();
                             eprintln!(
@@ -302,13 +311,19 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         } else {
                             None
                         };
+                        if !state.zdr.allow_prefix_cache
+                            && let Some(ref mut draft) =
+                                draft_guard.as_mut().and_then(|g| g.as_mut())
+                        {
+                            draft.clear_kv();
+                        }
                         let gpu_res = if let Some(draft) =
                             draft_guard.as_mut().and_then(|g| g.as_mut())
                         {
                             let draft_k = state.speculative_k.load(Ordering::SeqCst);
                             ce.generate_speculative_stream(
                                     draft,
-                                    &token_ids,
+                                    token_ids,
                                     max_new,
                                     eos_id,
                                     draft_k,
@@ -349,7 +364,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 })
                         } else {
                             ce.generate_stream_with_cancel(
-                                &token_ids,
+                                token_ids,
                                 max_new,
                                 eos_id,
                                 &mut || cancel_flag.load(Ordering::SeqCst),
@@ -452,7 +467,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 {
                     let mut output_tokens: usize = 0;
                     let mut cancelled = false;
-                    match be.prefill(&token_ids) {
+                    match be.prefill(token_ids) {
                         Ok(mut logits) => {
                             let ttft_ms = started.elapsed().as_millis() as u64;
                             let max_new = 512usize;
@@ -535,6 +550,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 if let Ok(mut cq) = state.cpu_q4_engine.lock()
                     && let Some(ref mut ce) = *cq
                 {
+                    if !state.zdr.allow_prefix_cache {
+                        ce.clear_kv();
+                    }
                     ce.set_governor_hints(
                         state.live_prefill_chunk.load(Ordering::Relaxed),
                         state.live_yield_ms.load(Ordering::Relaxed),
@@ -544,7 +562,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     let mut cancelled = false;
                     let max_new = ce.sampling.max_tokens.clamp(1, 2048);
                     let (cached_tokens, _new_prefill, output_tokens) =
-                        ce.generate_stream(&token_ids, max_new, eos_id, |tok_id| {
+                        ce.generate_stream(token_ids, max_new, eos_id, |tok_id| {
                             if cancel_flag.load(Ordering::SeqCst) {
                                 cancelled = true;
                                 return false;
@@ -600,8 +618,8 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 stop_reason: "completed".to_string(),
                             },
                         );
-                        if state.zdr.mode != ZdrMode::Standard {
-                            oktin_protocol::zeroize_u32(&mut token_ids);
+                        if !state.zdr.allow_prefix_cache {
+                            ce.clear_kv();
                         }
                         let _ = write_ndjson_line(
                             writer,
@@ -642,7 +660,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     loader.as_ref(),
                     None,
                     &state.model_name,
-                    &token_ids,
+                    token_ids,
                     512,
                     eos_id,
                     layer_streaming,

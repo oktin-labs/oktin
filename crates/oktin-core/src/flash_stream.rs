@@ -22,8 +22,12 @@ pub fn plan_neuron_bundle_read(
 ) -> (NeuronBundlePlan, Option<String>) {
     let alignment = page_size.max(sector_size).max(512);
     let min_cluster = storage.recommended_read_chunk_bytes();
-    let aligned_read_len = align_up(payload_bytes.max(min_cluster), alignment);
     let bundle_offset = (offset / alignment) * alignment;
+    let prefix_pad = offset.saturating_sub(bundle_offset);
+    let aligned_read_len = align_up(
+        prefix_pad.saturating_add(payload_bytes).max(min_cluster),
+        alignment,
+    );
 
     if let Some(err) = simulated_direct_err {
         return (

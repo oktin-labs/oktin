@@ -207,16 +207,18 @@ __global__ void kernel_rope_apply_hip(
     int h = (int)blockIdx.x;
     int i = (int)threadIdx.x;
     int half = head_dim >> 1;
-    if (h >= num_heads || i >= half) return;
-    float freq = 1.0f / powf(theta, (2.0f * (float)i) / (float)head_dim);
-    float angle = (float)pos * freq;
-    float s = sinf(angle);
-    float c = cosf(angle);
+    if (h >= num_heads) return;
     float* head = vec + (size_t)h * head_dim;
-    float x0 = head[i];
-    float x1 = head[i + half];
-    head[i] = x0 * c - x1 * s;
-    head[i + half] = x1 * c + x0 * s;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        float freq = 1.0f / powf(theta, (2.0f * (float)i) / (float)head_dim);
+        float angle = (float)pos * freq;
+        float s = sinf(angle);
+        float c = cosf(angle);
+        float x0 = head[i];
+        float x1 = head[i + half];
+        head[i] = x0 * c - x1 * s;
+        head[i + half] = x1 * c + x0 * s;
+    }
 }
 
 extern "C" int oktin_hip_rope_apply(
@@ -410,6 +412,9 @@ extern "C" int oktin_hip_stream_create(void** out_stream) {
 
 extern "C" int oktin_hip_stream_destroy(void* stream) {
     if (!stream) return 0;
+    if (g_active_hip_stream == (hipStream_t)stream) {
+        g_active_hip_stream = 0;
+    }
     return (int)hipStreamDestroy((hipStream_t)stream);
 }
 
@@ -693,7 +698,7 @@ __global__ void kernel_rep_penalty_hip(float* __restrict__ logits, const uint32_
     int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= window_len) return;
     uint32_t tok = recent[i];
-    if ((int)tok >= vocab_size) return;
+    if (tok >= (uint32_t)vocab_size) return;
     for (int j = 0; j < i; ++j) if (recent[j] == tok) return;
     float v = logits[tok];
     logits[tok] = (v > 0.0f) ? (v / penalty) : (v * penalty);

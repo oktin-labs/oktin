@@ -20,5 +20,14 @@ if (ready.status !== 0) {
 }
 
 console.log("Oktin daemon ready.");
+
+const run = spawnSync("oktin", ["run", model, "Explain Rust ownership in one sentence."], {
+  stdio: "inherit",
+});
+if (run.status !== 0) {
+  daemon.kill("SIGTERM");
+  process.exit(run.status ?? 1);
+}
+
 process.on("SIGINT", () => daemon.kill("SIGTERM"));
 process.on("SIGTERM", () => daemon.kill("SIGTERM"));

@@ -6,7 +6,7 @@
 pub mod hybrid_dp;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchTicket {
@@ -18,16 +18,16 @@ pub struct BatchTicket {
 
 /// RAII guard that automatically releases an active scheduler slot on `Drop`.
 pub struct ActiveSlotGuard {
-    inner: Arc<Mutex<SchedulerState>>,
+    inner: Arc<(Mutex<SchedulerState>, Condvar)>,
     pub ticket: BatchTicket,
 }
 
 impl Drop for ActiveSlotGuard {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.inner.lock() {
-            st.active_slots = st.active_slots.saturating_sub(1);
-            st.total_completed += 1;
-        }
+        let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_slots = st.active_slots.saturating_sub(1);
+        st.total_completed += 1;
+        self.inner.1.notify_all();
     }
 }
 
@@ -53,23 +53,26 @@ pub struct SchedulerStats {
 
 #[derive(Clone)]
 pub struct BatchScheduler {
-    inner: Arc<Mutex<SchedulerState>>,
+    inner: Arc<(Mutex<SchedulerState>, Condvar)>,
 }
 
 impl BatchScheduler {
     pub fn new(max_batch_size: usize, max_queue_depth: usize) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(SchedulerState {
-                max_batch_size: max_batch_size.max(1),
-                max_queue_depth: max_queue_depth.max(1),
-                ..Default::default()
-            })),
+            inner: Arc::new((
+                Mutex::new(SchedulerState {
+                    max_batch_size: max_batch_size.max(1),
+                    max_queue_depth: max_queue_depth.max(1),
+                    ..Default::default()
+                }),
+                Condvar::new(),
+            )),
         }
     }
 
     /// Enqueues a request, returning `Err` if queue depth is saturated (backpressure).
     pub fn enqueue(&self, ticket: BatchTicket) -> Result<(), &'static str> {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         if st.queue.len() >= st.max_queue_depth {
             st.total_rejected += 1;
             return Err("scheduler queue full (429 backpressure)");
@@ -78,9 +81,39 @@ impl BatchScheduler {
         Ok(())
     }
 
+    /// Enqueues `ticket` and blocks until a slot is admitted for it (eliminates queue leaks).
+    pub fn acquire_slot(&self, ticket: BatchTicket) -> Result<ActiveSlotGuard, &'static str> {
+        let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        if st.queue.len() >= st.max_queue_depth {
+            st.total_rejected += 1;
+            return Err("scheduler queue full (429 backpressure)");
+        }
+        st.queue.push_back(ticket);
+        let my_id = st
+            .queue
+            .back()
+            .map(|t| t.request_id.clone())
+            .unwrap_or_default();
+        loop {
+            let is_head = st.queue.front().is_some_and(|t| t.request_id == my_id);
+            if is_head
+                && st.active_slots < st.max_batch_size
+                && let Some(t) = st.queue.pop_front()
+            {
+                st.active_slots += 1;
+                st.total_admitted += 1;
+                return Ok(ActiveSlotGuard {
+                    inner: Arc::clone(&self.inner),
+                    ticket: t,
+                });
+            }
+            st = self.inner.1.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// Admits up to `max_batch_size - active_slots` queued requests, returning RAII guards.
     pub fn admit_next_batch(&self) -> Vec<ActiveSlotGuard> {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut guards = Vec::new();
         while st.active_slots < st.max_batch_size {
             let Some(ticket) = st.queue.pop_front() else {
@@ -97,7 +130,7 @@ impl BatchScheduler {
     }
 
     pub fn stats(&self) -> SchedulerStats {
-        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         SchedulerStats {
             active_slots: st.active_slots,
             queued: st.queue.len(),

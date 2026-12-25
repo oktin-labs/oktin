@@ -15,6 +15,7 @@ impl ResidentCudaEngine {
         if !self.use_cuda_graph {
             return Ok(());
         }
+        self.ensure_kv_allocated()?;
         if self.cpu_layer_count() == 0 {
             if self.cuda_graph_exec.is_null() {
                 self.capture_decode_graph(true)?;
@@ -50,6 +51,7 @@ impl ResidentCudaEngine {
             if self.decode_stream.is_null() {
                 chk(oktin_cuda_stream_create(&mut self.decode_stream))?;
             }
+            oktin_cuda_set_active_stream(self.decode_stream);
             chk(oktin_cuda_graph_begin_capture(self.decode_stream))?;
 
             match self.embed_w {
@@ -731,6 +733,7 @@ impl ResidentCudaEngine {
             if self.decode_stream.is_null() {
                 chk(oktin_cuda_stream_create(&mut self.decode_stream))?;
             }
+            oktin_cuda_set_active_stream(self.decode_stream);
             chk(oktin_cuda_graph_begin_capture(self.decode_stream))?;
             chk(oktin_residual_add_rmsnorm(
                 self.d_hidden.as_f32_ptr(),
@@ -893,6 +896,15 @@ impl ResidentCudaEngine {
                     &self.sampling,
                     &mut self.rng_state,
                 );
+            } else if !self.pinned_tok_out.is_null() {
+                chk(oktin_cuda_memcpy_d2h_async(
+                    self.pinned_tok_out as *mut c_void,
+                    self.d_tok_out.as_ptr(),
+                    4,
+                    self.decode_stream,
+                ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                next_tok = *self.pinned_tok_out;
             } else {
                 chk(oktin_cuda_memcpy_d2h_async(
                     &mut next_tok as *mut u32 as *mut c_void,
@@ -1088,6 +1100,15 @@ impl ResidentCudaEngine {
                     &self.sampling,
                     &mut self.rng_state,
                 );
+            } else if !self.pinned_tok_out.is_null() {
+                chk(oktin_cuda_memcpy_d2h_async(
+                    self.pinned_tok_out as *mut c_void,
+                    self.d_tok_out.as_ptr(),
+                    4,
+                    self.decode_stream,
+                ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                next_tok = *self.pinned_tok_out;
             } else {
                 chk(oktin_cuda_memcpy_d2h_async(
                     &mut next_tok as *mut u32 as *mut c_void,

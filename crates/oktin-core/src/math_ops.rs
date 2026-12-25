@@ -90,10 +90,23 @@ pub fn softmax(logits: &[f32]) -> Vec<f32> {
     if logits.is_empty() {
         return Vec::new();
     }
-    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let exps: Vec<f32> = logits.iter().map(|&v| (v - max_val).exp()).collect();
+    let max_val = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_val.is_finite() {
+        return vec![1.0 / (logits.len() as f32); logits.len()];
+    }
+    let exps: Vec<f32> = logits
+        .iter()
+        .map(|&v| {
+            let e = (v - max_val).exp();
+            if e.is_finite() { e } else { 0.0 }
+        })
+        .collect();
     let sum: f32 = exps.iter().sum();
-    if sum <= 0.0 {
+    if !sum.is_finite() || sum <= 0.0 {
         return vec![1.0 / (logits.len() as f32); logits.len()];
     }
     exps.into_iter().map(|e| e / sum).collect()
@@ -265,51 +278,64 @@ pub(crate) fn matvec_entry(
         .weights_slice(&entry.name)
         .map_err(|e| EngineError::ModelSliceError(e.to_string()))?;
 
-    let pool = PersistentPool::global();
-    let num_threads = if rows >= 64 && pool.workers > 1 {
-        pool.workers.min(rows / 16)
-    } else {
-        1
-    };
+    let chunk_size = rows
+        .div_ceil(crate::cpu_engine::cpu_threads().max(1))
+        .max(1);
+    use rayon::prelude::*;
 
     match entry.dtype {
         TensorDtype::F32 => {
             let mut out = vec![0.0f32; rows];
-            pool.parallel_chunks(&mut out, num_threads, |r_offset, chunk| {
-                for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
-                    let r = r_offset + sub_idx;
-                    let start = r * cols * 4;
-                    let row_bytes = &raw[start..start + cols * 4];
-                    *out_val = dot_f32_row(row_bytes, vec);
-                }
+            crate::cpu_engine::run_in_cpu_pool(|| {
+                out.par_chunks_mut(chunk_size)
+                    .enumerate()
+                    .for_each(|(ci, chunk)| {
+                        let r_offset = ci * chunk_size;
+                        for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
+                            let r = r_offset + sub_idx;
+                            let start = r * cols * 4;
+                            let row_bytes = &raw[start..start + cols * 4];
+                            *out_val = dot_f32_row(row_bytes, vec);
+                        }
+                    });
             });
             Ok(out)
         }
         TensorDtype::F16 => {
             let mut out = vec![0.0f32; rows];
-            pool.parallel_chunks(&mut out, num_threads, |r_offset, chunk| {
-                for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
-                    let r = r_offset + sub_idx;
-                    let start = r * cols * 2;
-                    let row_bytes = &raw[start..start + cols * 2];
-                    let mut sum = 0.0f32;
-                    for (c, &v) in row_bytes.as_chunks::<2>().0.iter().zip(vec.iter()) {
-                        sum += f16_to_f32(u16::from_le_bytes([c[0], c[1]])) * v;
-                    }
-                    *out_val = sum;
-                }
+            crate::cpu_engine::run_in_cpu_pool(|| {
+                out.par_chunks_mut(chunk_size)
+                    .enumerate()
+                    .for_each(|(ci, chunk)| {
+                        let r_offset = ci * chunk_size;
+                        for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
+                            let r = r_offset + sub_idx;
+                            let start = r * cols * 2;
+                            let row_bytes = &raw[start..start + cols * 2];
+                            let mut sum = 0.0f32;
+                            for (c, &v) in row_bytes.as_chunks::<2>().0.iter().zip(vec.iter()) {
+                                sum += f16_to_f32(u16::from_le_bytes([c[0], c[1]])) * v;
+                            }
+                            *out_val = sum;
+                        }
+                    });
             });
             Ok(out)
         }
         TensorDtype::BF16 => {
             let mut out = vec![0.0f32; rows];
-            pool.parallel_chunks(&mut out, num_threads, |r_offset, chunk| {
-                for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
-                    let r = r_offset + sub_idx;
-                    let start = r * cols * 2;
-                    let row_bytes = &raw[start..start + cols * 2];
-                    *out_val = dot_bf16_row(row_bytes, vec);
-                }
+            crate::cpu_engine::run_in_cpu_pool(|| {
+                out.par_chunks_mut(chunk_size)
+                    .enumerate()
+                    .for_each(|(ci, chunk)| {
+                        let r_offset = ci * chunk_size;
+                        for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
+                            let r = r_offset + sub_idx;
+                            let start = r * cols * 2;
+                            let row_bytes = &raw[start..start + cols * 2];
+                            *out_val = dot_bf16_row(row_bytes, vec);
+                        }
+                    });
             });
             Ok(out)
         }

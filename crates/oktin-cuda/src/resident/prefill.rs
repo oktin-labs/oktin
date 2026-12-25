@@ -148,7 +148,11 @@ impl ResidentCudaEngine {
                         cfg.hidden as i32,
                         cfg.rms_eps,
                     ))?;
-                    if can_dp4a_hidden {
+                    if can_dp4a_hidden
+                        && (layer.q_w.q4_ptrs().is_some()
+                            || layer.k_w.q4_ptrs().is_some()
+                            || layer.v_w.q4_ptrs().is_some())
+                    {
                         chk(oktin_quantize_q8_g64_batch(
                             b_normed.as_f32_ptr(),
                             b_x_pairs.as_ptr(),
@@ -336,7 +340,7 @@ impl ResidentCudaEngine {
                             ))?;
                         }
                     }
-                    if can_dp4a_q {
+                    if can_dp4a_q && layer.o_w.q4_ptrs().is_some() {
                         chk(oktin_quantize_q8_g64_batch(
                             b_attn.as_f32_ptr(),
                             b_x_pairs.as_ptr(),
@@ -365,7 +369,9 @@ impl ResidentCudaEngine {
                         cfg.hidden as i32,
                         cfg.rms_eps,
                     ))?;
-                    if can_dp4a_hidden {
+                    if can_dp4a_hidden
+                        && (layer.gate_w.q4_ptrs().is_some() || layer.up_w.q4_ptrs().is_some())
+                    {
                         chk(oktin_quantize_q8_g64_batch(
                             b_normed.as_f32_ptr(),
                             b_x_pairs.as_ptr(),
@@ -401,7 +407,7 @@ impl ResidentCudaEngine {
                         b_gate.as_f32_ptr(),
                         (m * cfg.inter_dim) as i32,
                     ))?;
-                    if can_dp4a_inter {
+                    if can_dp4a_inter && layer.down_w.q4_ptrs().is_some() {
                         chk(oktin_quantize_q8_g64_batch(
                             b_gate.as_f32_ptr(),
                             b_x_pairs.as_ptr(),
@@ -428,6 +434,35 @@ impl ResidentCudaEngine {
                         b_proj.as_f32_ptr(),
                         (m * cfg.hidden) as i32,
                     ))?;
+                }
+            }
+
+            // Hybrid CPU overflow layers: process all `m` tokens in ONE batched pass.
+            if let Some(overflow) = &mut self.cpu_overflow {
+                let batch_elems = m * cfg.hidden;
+                if self.host_hidden_scratch.len() < batch_elems {
+                    self.host_hidden_scratch.resize(batch_elems, 0.0);
+                }
+                unsafe {
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        self.host_hidden_scratch.as_mut_ptr() as *mut c_void,
+                        b_hidden.as_ptr(),
+                        batch_elems * 4,
+                        self.decode_stream,
+                    ))?;
+                    chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                }
+                overflow.forward_layers(&mut self.host_hidden_scratch[..batch_elems], cur_pos);
+                if offset + m == total {
+                    let last_off = (m - 1) * cfg.hidden;
+                    unsafe {
+                        chk(oktin_cuda_memcpy_h2d_async(
+                            b_hidden.as_f32_ptr().add(last_off) as *mut c_void,
+                            self.host_hidden_scratch[last_off..].as_ptr() as *const c_void,
+                            cfg.hidden * 4,
+                            self.decode_stream,
+                        ))?;
+                    }
                 }
             }
 

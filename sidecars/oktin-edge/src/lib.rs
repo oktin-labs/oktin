@@ -187,8 +187,14 @@ impl EdgeServer {
     }
 
     pub fn serve(&self) -> Result<(), io::Error> {
-        for stream in self.listener.incoming() {
-            let stream = stream?;
+        for incoming in self.listener.incoming() {
+            let stream = match incoming {
+                Ok(s) => s,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
             let gw = Arc::clone(&self.gateway);
             std::thread::spawn(move || {
                 let _ = handle_http_connection(stream, gw);
@@ -198,13 +204,31 @@ impl EdgeServer {
     }
 }
 
+const MAX_HEADER_COUNT: usize = 128;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+
 fn handle_http_connection(
     mut stream: TcpStream,
     gw: Arc<CommercialGateway>,
 ) -> Result<(), io::Error> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let req_bytes = (&mut reader)
+        .take(MAX_HEADER_LINE_BYTES as u64 + 1)
+        .read_line(&mut req_line)?;
+    if req_bytes == 0 {
+        return Ok(());
+    }
+    if req_bytes > MAX_HEADER_LINE_BYTES {
+        write_http_response(
+            &mut stream,
+            431,
+            "Request Header Fields Too Large",
+            "text/plain",
+            b"request line too large",
+        )?;
         return Ok(());
     }
 
@@ -226,24 +250,56 @@ fn handle_http_connection(
     let mut content_length: usize = 0;
 
     let mut header_line = String::new();
+    let mut header_count: usize = 0;
     loop {
         header_line.clear();
-        if reader.read_line(&mut header_line)? == 0 {
+        let n = (&mut reader)
+            .take(MAX_HEADER_LINE_BYTES as u64 + 1)
+            .read_line(&mut header_line)?;
+        if n == 0 {
             break;
+        }
+        if n > MAX_HEADER_LINE_BYTES {
+            write_http_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"header line too large",
+            )?;
+            return Ok(());
         }
         let trimmed = header_line.trim();
         if trimmed.is_empty() {
             break;
         }
-        if let Some(val) = trimmed.strip_prefix("Authorization:") {
-            auth_header = Some(val.trim().to_string());
-        } else if let Some(val) = trimmed.strip_prefix("authorization:") {
-            auth_header = Some(val.trim().to_string());
-        } else if let Some(val) = trimmed.strip_prefix("Content-Length:") {
-            content_length = val.trim().parse().unwrap_or(0);
-        } else if let Some(val) = trimmed.strip_prefix("content-length:") {
-            content_length = val.trim().parse().unwrap_or(0);
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            write_http_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"too many headers",
+            )?;
+            return Ok(());
         }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(val.trim().to_string());
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    // CORS preflight (OPTIONS)
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes())?;
+        stream.flush()?;
+        return Ok(());
     }
 
     // Health check (/health, /healthz, /ping)
@@ -572,6 +628,17 @@ fn handle_http_connection(
                         let _ = stream.flush();
                         break;
                     }
+                    Some("error") => {
+                        let msg = extract_json_string(&line, "message")
+                            .unwrap_or_else(|| "daemon inference error".to_string());
+                        let err_ev = format!(
+                            "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}\n\n",
+                            oktin_ipc::escape_json(&msg)
+                        );
+                        let _ = stream.write_all(err_ev.as_bytes());
+                        let _ = stream.flush();
+                        break;
+                    }
                     _ => break,
                 }
             }
@@ -583,6 +650,7 @@ fn handle_http_connection(
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
+            let mut ipc_err: Option<String> = None;
             while let Ok(Some(line)) = ipc.read_line() {
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
@@ -596,8 +664,29 @@ fn handle_http_connection(
                         output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
                         break;
                     }
+                    Some("error") => {
+                        ipc_err = Some(
+                            extract_json_string(&line, "message")
+                                .unwrap_or_else(|| "daemon inference error".to_string()),
+                        );
+                        break;
+                    }
                     _ => break,
                 }
+            }
+            if let Some(msg) = ipc_err {
+                let err_json = format!(
+                    "{{\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}",
+                    oktin_ipc::escape_json(&msg)
+                );
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    err_json.as_bytes(),
+                )?;
+                return Ok(());
             }
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             let resp_json = format!(
@@ -865,6 +954,17 @@ fn handle_http_connection(
                         let _ = stream.flush();
                         break;
                     }
+                    Some("error") => {
+                        let msg = extract_json_string(&line, "message")
+                            .unwrap_or_else(|| "daemon inference error".to_string());
+                        let err_chunk = format!(
+                            "data: {{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}\n\ndata: [DONE]\n\n",
+                            oktin_ipc::escape_json(&msg)
+                        );
+                        let _ = stream.write_all(err_chunk.as_bytes());
+                        let _ = stream.flush();
+                        break;
+                    }
                     _ => break,
                 }
             }
@@ -878,6 +978,7 @@ fn handle_http_connection(
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
+            let mut ipc_err: Option<String> = None;
 
             while let Ok(Some(line)) = ipc.read_line() {
                 match extract_json_string(&line, "event").as_deref() {
@@ -892,8 +993,30 @@ fn handle_http_connection(
                         output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
                         break;
                     }
+                    Some("error") => {
+                        ipc_err = Some(
+                            extract_json_string(&line, "message")
+                                .unwrap_or_else(|| "daemon inference error".to_string()),
+                        );
+                        break;
+                    }
                     _ => break,
                 }
+            }
+
+            if let Some(msg) = ipc_err {
+                let err_json = format!(
+                    "{{\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}",
+                    oktin_ipc::escape_json(&msg)
+                );
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    err_json.as_bytes(),
+                )?;
+                return Ok(());
             }
 
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);

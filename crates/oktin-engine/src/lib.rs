@@ -156,6 +156,7 @@ impl OktinEngineBuilder {
             .unwrap_or("unknown")
             .to_string();
 
+        let init_mem_bytes = cpu_engine.memory_bytes();
         Ok(OktinEngine {
             model_name,
             device: self.device,
@@ -169,6 +170,7 @@ impl OktinEngineBuilder {
             tokenizer,
             loader,
             cpu_engine: Mutex::new(cpu_engine),
+            memory_bytes: std::sync::atomic::AtomicUsize::new(init_mem_bytes),
         })
     }
 }
@@ -187,6 +189,7 @@ pub struct OktinEngine {
     tokenizer: BpeTokenizer,
     loader: Box<dyn ModelFormatLoader>,
     cpu_engine: Mutex<CpuResidentEngine>,
+    memory_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl OktinEngine {
@@ -219,28 +222,29 @@ impl OktinEngine {
     }
 
     /// Trims internal KV cache / scratch memory and returns bytes freed.
+    /// Uses `try_lock()` so calling from inside a `generate()` token callback never deadlocks.
     pub fn trim(&self) -> usize {
-        if let Ok(mut eng) = self.cpu_engine.lock() {
+        if let Ok(mut eng) = self.cpu_engine.try_lock() {
             let before = eng.memory_bytes();
             eng.clear_kv();
+            for l in &mut eng.layers {
+                l.clear_and_shrink();
+            }
             let after = eng.memory_bytes();
+            self.memory_bytes.store(after, Ordering::Relaxed);
             before.saturating_sub(after)
         } else {
             0
         }
     }
 
-    /// Returns a JSON snapshot of current engine statistics.
+    /// Returns a lock-free JSON snapshot of current engine statistics.
     pub fn stats_json(&self) -> String {
-        let mem_bytes = self
-            .cpu_engine
-            .lock()
-            .map(|e| e.memory_bytes())
-            .unwrap_or(0);
+        let mem_bytes = self.memory_bytes.load(Ordering::Relaxed);
         let sched = self.scheduler.stats();
         format!(
             "{{\"model\":\"{}\",\"backend\":\"cpu\",\"kv_mode\":\"{}\",\"memory_bytes\":{},\"active_slots\":{},\"total_completed\":{}}}",
-            self.model_name,
+            oktin_protocol::escape_json(&self.model_name),
             self.kv_quant.as_str(),
             mem_bytes,
             sched.active_slots,
@@ -263,15 +267,21 @@ impl OktinEngine {
             return Err(EngineError::new("empty_prompt", "prompt_tokens is empty"));
         }
 
-        self.scheduler
-            .enqueue(BatchTicket {
-                request_id: "sdk".to_string(),
+        let _slot = self
+            .scheduler
+            .acquire_slot(BatchTicket {
+                request_id: format!(
+                    "sdk-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ),
                 tenant_id: "sdk".to_string(),
                 prompt_tokens: prompt_tokens.len(),
                 max_new_tokens: params.max_tokens,
             })
             .map_err(|e| EngineError::new("busy", e))?;
-        let _slots = self.scheduler.admit_next_batch();
 
         let eos = params
             .eos_token_id
@@ -282,6 +292,9 @@ impl OktinEngine {
             .cpu_engine
             .lock()
             .map_err(|_| EngineError::new("lock", "engine mutex poisoned"))?;
+        if !self.zdr.allow_prefix_cache {
+            eng.clear_kv();
+        }
         eng.set_sampling(SamplingConfig {
             temperature: if params.deterministic {
                 0.0
@@ -312,6 +325,11 @@ impl OktinEngine {
                 });
                 true
             });
+        if !self.zdr.allow_prefix_cache {
+            eng.clear_kv();
+        }
+        self.memory_bytes
+            .store(eng.memory_bytes(), Ordering::Relaxed);
 
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         let ttft = ttft_ms.unwrap_or(total_ms);
@@ -362,6 +380,33 @@ impl OktinEngine {
         }
 
         Ok(receipt)
+    }
+
+    /// Convenience wrapper that encodes a UTF-8 text prompt with the loaded tokenizer
+    /// and delegates to [`Self::generate`], zeroizing prompt token IDs on return.
+    pub fn generate_text<F>(
+        &self,
+        prompt: &str,
+        params: &GenerateParams,
+        cancel_token: Arc<AtomicBool>,
+        on_event: F,
+    ) -> Result<RunReceipt, EngineError>
+    where
+        F: FnMut(TokenEvent),
+    {
+        if prompt.is_empty() {
+            return Err(EngineError::new("empty_prompt", "prompt is empty"));
+        }
+        let mut tokens = self.tokenizer.encode(prompt);
+        if tokens.is_empty() {
+            return Err(EngineError::new(
+                "empty_prompt",
+                "prompt tokenized to 0 tokens",
+            ));
+        }
+        let res = self.generate(&tokens, params, cancel_token, on_event);
+        oktin_protocol::zeroize_u32(&mut tokens);
+        res
     }
 }
 

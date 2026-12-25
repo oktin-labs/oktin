@@ -147,7 +147,6 @@ unsafe extern "C" {
         n_recent: i32,
         penalty: f32,
     ) -> i32;
-    pub(super) fn oktin_argmax_sample(d_logits: *const f32, n: i32, d_out_idx: *mut u32) -> i32;
     pub(super) fn oktin_cuda_host_alloc(host_ptr: *mut *mut c_void, bytes: usize) -> i32;
     pub(super) fn oktin_cuda_host_free(host_ptr: *mut c_void) -> i32;
     pub(super) fn oktin_quantize_q8_g64(

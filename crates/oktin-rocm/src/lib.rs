@@ -462,9 +462,20 @@ impl oktin_backend::ComputeBackend for RocmTransformerModel {
             .chain(self.v_caches.iter())
             .map(|v| (v.len() * 4) as u64)
             .sum();
+        let weights_bytes: u64 = self
+            .layers
+            .iter()
+            .flat_map(|l| {
+                [
+                    &l.q_w, &l.k_w, &l.v_w, &l.o_w, &l.gate_w, &l.up_w, &l.down_w,
+                ]
+            })
+            .chain(std::iter::once(&self.lm_head))
+            .map(|w| (w.d_packed.bytes() + w.d_scales.bytes()) as u64)
+            .sum();
         oktin_backend::BackendStats {
             active_kv_bytes,
-            weights_bytes: 0,
+            weights_bytes,
             gpu_layers: self.layers.len(),
             cpu_layers: 0,
         }

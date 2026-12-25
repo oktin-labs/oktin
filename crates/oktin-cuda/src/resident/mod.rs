@@ -215,20 +215,6 @@ impl ResidentCudaEngine {
             std::ptr::null_mut()
         };
 
-        #[cfg(feature = "nvrtc")]
-        {
-            let arch = crate::CudaDeviceInfo::detect().compute_cap;
-            let cache_dir = crate::nvrtc::default_ptx_cache_dir();
-            let ptx_path = crate::nvrtc::ptx_cache_path(
-                &cache_dir,
-                &arch,
-                include_bytes!("../../kernels/oktin_kernels.cu"),
-            );
-            if crate::nvrtc::load_cached_ptx(&ptx_path).is_none() {
-                let stamp = format!("// oktin-nvrtc-ptx-cache arch={arch}\n");
-                let _ = crate::nvrtc::save_cached_ptx(&ptx_path, stamp.as_bytes());
-            }
-        }
         Ok(Self {
             d_hidden: DeviceBuf::alloc(cfg.hidden * 4)?,
             d_normed: DeviceBuf::alloc(cfg.hidden * 4)?,

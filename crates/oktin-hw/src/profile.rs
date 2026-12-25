@@ -181,7 +181,7 @@ pub struct CpuIsaFlags {
 impl CpuIsaFlags {
     pub fn from_features(features: &[&str]) -> Self {
         Self {
-            avx512_vnni: features.contains(&"avx512f"),
+            avx512_vnni: features.contains(&"avx512vnni"),
             avx2_fma: features.contains(&"avx2") && features.contains(&"fma"),
             sse42: features.contains(&"sse4.2"),
             neon: features.contains(&"neon"),
@@ -251,9 +251,22 @@ pub fn detect_page_size() -> usize {
         }
         #[cfg(target_os = "linux")]
         const SC_PAGESIZE: i32 = 30;
+        #[cfg(target_os = "android")]
+        const SC_PAGESIZE: i32 = 39;
         #[cfg(target_os = "macos")]
         const SC_PAGESIZE: i32 = 29;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "freebsd")]
+        const SC_PAGESIZE: i32 = 47;
+        #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+        const SC_PAGESIZE: i32 = 28;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
         const SC_PAGESIZE: i32 = 30;
         // SAFETY: Standard POSIX sysconf(_SC_PAGESIZE) query.
         let ps = unsafe { sysconf(SC_PAGESIZE) };

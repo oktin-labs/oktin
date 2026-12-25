@@ -15,16 +15,15 @@ def main() -> int:
     lib.oktin_abi_version.restype = ctypes.c_uint32
     lib.oktin_engine_load.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
     lib.oktin_engine_load.restype = ctypes.c_void_p
-    lib.oktin_engine_generate.argtypes = [
+    lib.oktin_engine_generate_text.argtypes = [
         ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_uint32),
-        ctypes.c_size_t,
+        ctypes.c_char_p,
         ctypes.c_size_t,
         ctypes.c_float,
         TOKEN_CB,
         ctypes.c_void_p,
     ]
-    lib.oktin_engine_generate.restype = ctypes.c_int
+    lib.oktin_engine_generate_text.restype = ctypes.c_int
     lib.oktin_engine_free.argtypes = [ctypes.c_void_p]
 
     print(f"Oktin ABI version: {lib.oktin_abi_version()}")
@@ -40,8 +39,14 @@ def main() -> int:
             sys.stdout.flush()
         return 1
 
-    prompt = (ctypes.c_uint32 * 3)(1, 2, 3)
-    rc = lib.oktin_engine_generate(handle, prompt, 3, 32, 0.0, on_token, None)
+    rc = lib.oktin_engine_generate_text(
+        handle,
+        b"Explain Rust ownership in one sentence.",
+        64,
+        0.0,
+        on_token,
+        None,
+    )
     print(f"\nGenerated tokens: {rc}")
     lib.oktin_engine_free(handle)
     return 0 if rc >= 0 else 1

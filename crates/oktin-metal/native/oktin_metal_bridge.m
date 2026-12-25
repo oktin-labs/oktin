@@ -12,13 +12,16 @@ static id<MTLComputePipelineState> g_q4_gemv = nil;
 static id<MTLComputePipelineState> g_rmsnorm = nil;
 
 static int ensure_metal_ready(const char* msl_source) {
-    @autoreleasepool {
-        if (g_device == nil) {
-            g_device = MTLCreateSystemDefaultDevice();
-            if (g_device == nil) return -1;
+    static dispatch_once_t once_dev;
+    dispatch_once(&once_dev, ^{
+        g_device = MTLCreateSystemDefaultDevice();
+        if (g_device != nil) {
             g_queue = [g_device newCommandQueue];
-            if (g_queue == nil) return -2;
         }
+    });
+    @autoreleasepool {
+        if (g_device == nil) return -1;
+        if (g_queue == nil) return -2;
         if (g_library == nil && msl_source != NULL) {
             NSError* err = nil;
             NSString* src = [NSString stringWithUTF8String:msl_source];
@@ -85,6 +88,7 @@ int oktin_metal_q4_g64_gemv(
         if (g_device == nil || g_q4_gemv == nil || out_dim == 0 || in_dim == 0) return -1;
         size_t w_bytes = (size_t)out_dim * (in_dim >> 1);
         size_t s_bytes = (size_t)out_dim * (in_dim >> 6) * sizeof(float);
+        if (s_bytes == 0) return -1;
         size_t x_bytes = (size_t)in_dim * sizeof(float);
         size_t y_bytes = (size_t)out_dim * sizeof(float);
 
@@ -107,8 +111,14 @@ int oktin_metal_q4_g64_gemv(
         [enc dispatchThreadgroups:MTLSizeMake(out_dim, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [enc endEncoding];
+        if (opts == MTLResourceStorageModeManaged) {
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            [blit synchronizeResource:buf_y];
+            [blit endEncoding];
+        }
         [cmd commit];
         [cmd waitUntilCompleted];
+        if ([cmd status] == MTLCommandBufferStatusError) return -3;
         memcpy(out_y, [buf_y contents], y_bytes);
         return 0;
     }
@@ -141,8 +151,14 @@ int oktin_metal_rmsnorm_f32(
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc endEncoding];
+        if (opts == MTLResourceStorageModeManaged) {
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            [blit synchronizeResource:buf_y];
+            [blit endEncoding];
+        }
         [cmd commit];
         [cmd waitUntilCompleted];
+        if ([cmd status] == MTLCommandBufferStatusError) return -3;
         memcpy(out_y, [buf_y contents], bytes);
         return 0;
     }

@@ -15,4 +15,6 @@ runs.jsonl
 .env*
 .DS_Store
 .oktin/
+__pycache__/
+*.pyc
 oktin_truth_receipt.json

@@ -15,122 +15,8 @@ use oktin_hw::governor::read_psi_memory;
 use oktin_kv::{KvBlockRole, KvCacheManager, KvQuantization};
 use oktin_loader::{AdviceHint, MappedModel, ModelFormatLoader, TensorDtype, TensorEntry};
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
-use std::thread;
 
-type PoolJob = Box<dyn FnOnce() + Send>;
 type LayerKvPair = (Vec<Vec<f32>>, Vec<Vec<f32>>);
-
-struct PersistentPool {
-    tx: Mutex<mpsc::Sender<PoolJob>>,
-    workers: usize,
-}
-
-impl PersistentPool {
-    fn global() -> &'static PersistentPool {
-        static POOL: OnceLock<PersistentPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let workers = thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(8);
-            let (tx, rx) = mpsc::channel::<PoolJob>();
-            let rx = Arc::new(Mutex::new(rx));
-            for _ in 0..workers {
-                let rx_clone = Arc::clone(&rx);
-                thread::spawn(move || {
-                    loop {
-                        let job = {
-                            let guard = match rx_clone.lock() {
-                                Ok(g) => g,
-                                Err(_) => break,
-                            };
-                            guard.recv()
-                        };
-                        match job {
-                            Ok(task) => task(),
-                            Err(_) => break,
-                        }
-                    }
-                });
-            }
-            PersistentPool {
-                tx: Mutex::new(tx),
-                workers,
-            }
-        })
-    }
-
-    fn parallel_chunks<T, F>(&self, out: &mut [T], num_threads: usize, f: F)
-    where
-        T: Send,
-        F: Fn(usize, &mut [T]) + Sync + Send,
-    {
-        let n = out.len();
-        if n == 0 || num_threads <= 1 {
-            f(0, out);
-            return;
-        }
-        let chunk_size = n.div_ceil(num_threads);
-        let actual_chunks = n.div_ceil(chunk_size);
-        let remaining = Arc::new((Mutex::new(actual_chunks), Condvar::new()));
-
-        let f_ptr = &f as *const F as usize;
-        for (chunk_idx, chunk) in out.chunks_mut(chunk_size).enumerate() {
-            let r_offset = chunk_idx * chunk_size;
-            let chunk_ptr = chunk.as_mut_ptr() as usize;
-            let chunk_len = chunk.len();
-            let rem_clone = Arc::clone(&remaining);
-
-            let job: PoolJob = Box::new(move || {
-                struct Countdown(Arc<(Mutex<usize>, Condvar)>);
-                impl Drop for Countdown {
-                    fn drop(&mut self) {
-                        let (lock, cvar) = &*self.0;
-                        if let Ok(mut guard) = lock.lock() {
-                            *guard = guard.saturating_sub(1);
-                            if *guard == 0 {
-                                cvar.notify_all();
-                            }
-                        }
-                    }
-                }
-                let _done = Countdown(rem_clone);
-                // SAFETY: Each chunk is disjoint and `out` + `f` outlive the barrier wait below.
-                let slice =
-                    unsafe { std::slice::from_raw_parts_mut(chunk_ptr as *mut T, chunk_len) };
-                let func = unsafe { &*(f_ptr as *const F) };
-                func(r_offset, slice);
-            });
-
-            // SAFETY: We transmute `'a` lifetime away only because we block on `remaining` before returning.
-            let static_job: PoolJob = unsafe { std::mem::transmute(job) };
-            let sent = self
-                .tx
-                .lock()
-                .map(|tx| tx.send(static_job).is_ok())
-                .unwrap_or(false);
-            if !sent {
-                let (lock, cvar) = &*remaining;
-                if let Ok(mut guard) = lock.lock() {
-                    *guard = guard.saturating_sub(1);
-                    if *guard == 0 {
-                        cvar.notify_all();
-                    }
-                }
-            }
-        }
-
-        let remaining_pair = Arc::clone(&remaining);
-        let (lock, cvar) = (&remaining_pair.0, &remaining_pair.1);
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *guard > 0 {
-            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(guard);
-        drop(remaining_pair);
-    }
-}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
@@ -163,6 +49,175 @@ unsafe fn dot_bf16_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
             i += 1;
         }
         sum
+    }
+}
+
+/// 4-row unrolled BF16 dot product sharing each activation load across 4 weight rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_bf16_4rows_avx2(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    vec: &[f32],
+    out4: &mut [f32; 4],
+) {
+    unsafe {
+        use std::arch::x86_64::*;
+        let stride = in_dim * 2;
+        let base = data.as_ptr();
+        let p0 = base.add(r0 * stride);
+        let p1 = base.add((r0 + 1) * stride);
+        let p2 = base.add((r0 + 2) * stride);
+        let p3 = base.add((r0 + 3) * stride);
+        let vp = vec.as_ptr();
+        let n = vec.len().min(in_dim);
+        let mut i = 0usize;
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        while i + 8 <= n {
+            let v_ps = _mm256_loadu_ps(vp.add(i));
+            let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(p0.add(i * 2) as *const __m128i)),
+                16,
+            ));
+            let w1 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(p1.add(i * 2) as *const __m128i)),
+                16,
+            ));
+            let w2 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(p2.add(i * 2) as *const __m128i)),
+                16,
+            ));
+            let w3 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(p3.add(i * 2) as *const __m128i)),
+                16,
+            ));
+            a0 = _mm256_fmadd_ps(w0, v_ps, a0);
+            a1 = _mm256_fmadd_ps(w1, v_ps, a1);
+            a2 = _mm256_fmadd_ps(w2, v_ps, a2);
+            a3 = _mm256_fmadd_ps(w3, v_ps, a3);
+            i += 8;
+        }
+        let hsum = |acc: __m256| {
+            let mut b = [0.0f32; 8];
+            _mm256_storeu_ps(b.as_mut_ptr(), acc);
+            b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + b[7]
+        };
+        let mut s = [hsum(a0), hsum(a1), hsum(a2), hsum(a3)];
+        let ptrs = [p0, p1, p2, p3];
+        while i < n {
+            let xv = *vp.add(i);
+            for k in 0..4 {
+                let p = ptrs[k];
+                s[k] += bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)])) * xv;
+            }
+            i += 1;
+        }
+        *out4 = s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_bf16_4rows_avx512(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    vec: &[f32],
+    out4: &mut [f32; 4],
+) {
+    unsafe {
+        use std::arch::x86_64::*;
+        let stride = in_dim * 2;
+        let base = data.as_ptr();
+        let p0 = base.add(r0 * stride);
+        let p1 = base.add((r0 + 1) * stride);
+        let p2 = base.add((r0 + 2) * stride);
+        let p3 = base.add((r0 + 3) * stride);
+        let vp = vec.as_ptr();
+        let n = vec.len().min(in_dim);
+        let mut i = 0usize;
+        let mut a0 = _mm512_setzero_ps();
+        let mut a1 = _mm512_setzero_ps();
+        let mut a2 = _mm512_setzero_ps();
+        let mut a3 = _mm512_setzero_ps();
+        while i + 16 <= n {
+            let v_ps = _mm512_loadu_ps(vp.add(i));
+            let w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(p0.add(i * 2) as *const __m256i)),
+                16,
+            ));
+            let w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(p1.add(i * 2) as *const __m256i)),
+                16,
+            ));
+            let w2 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(p2.add(i * 2) as *const __m256i)),
+                16,
+            ));
+            let w3 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(p3.add(i * 2) as *const __m256i)),
+                16,
+            ));
+            a0 = _mm512_fmadd_ps(w0, v_ps, a0);
+            a1 = _mm512_fmadd_ps(w1, v_ps, a1);
+            a2 = _mm512_fmadd_ps(w2, v_ps, a2);
+            a3 = _mm512_fmadd_ps(w3, v_ps, a3);
+            i += 16;
+        }
+        let mut s = [
+            _mm512_reduce_add_ps(a0),
+            _mm512_reduce_add_ps(a1),
+            _mm512_reduce_add_ps(a2),
+            _mm512_reduce_add_ps(a3),
+        ];
+        let ptrs = [p0, p1, p2, p3];
+        while i < n {
+            let xv = *vp.add(i);
+            for k in 0..4 {
+                let p = ptrs[k];
+                s[k] += bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)])) * xv;
+            }
+            i += 1;
+        }
+        *out4 = s;
+    }
+}
+
+pub(crate) fn dot_bf16_4rows(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    vec: &[f32],
+    out4: &mut [f32; 4],
+) {
+    let needed = (r0.saturating_add(4))
+        .saturating_mul(in_dim)
+        .saturating_mul(2);
+    assert!(
+        data.len() >= needed,
+        "dot_bf16_4rows out of bounds: data.len()={} < {needed}",
+        data.len()
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            unsafe { dot_bf16_4rows_avx512(data, r0, in_dim, vec, out4) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            unsafe { dot_bf16_4rows_avx2(data, r0, in_dim, vec, out4) };
+            return;
+        }
+    }
+    let stride = in_dim * 2;
+    for (k, dst) in out4.iter_mut().enumerate() {
+        let off = (r0 + k) * stride;
+        *dst = dot_bf16_row(&data[off..off + stride], vec);
     }
 }
 

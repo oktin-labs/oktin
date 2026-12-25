@@ -579,13 +579,23 @@ fn ensure_daemon_running(
     if env::var("OKTIN_VERIFY_CACHE").ok().as_deref() == Some("1") {
         cmd.arg("--verify-cache");
     }
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to auto-spawn oktin daemon: {e}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let timeout_secs: u64 = env::var("OKTIN_DAEMON_START_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     while Instant::now() < deadline {
         if let Ok(client) = IpcClient::connect_at(socket_path) {
             return Ok(client);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "oktin daemon exited early with status {status} while loading '{model_arg}'"
+            ));
         }
         thread::sleep(Duration::from_millis(10));
     }

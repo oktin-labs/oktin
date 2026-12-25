@@ -183,13 +183,18 @@ impl VulkanPreflight {
             .cloned()
             .unwrap_or_default();
 
-        let meets_1_3 = api_version
+        let ver_token = api_version
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(inside, _)| inside)
+            .unwrap_or(&api_version);
+        let parts: Vec<u32> = ver_token
+            .trim()
             .split('.')
             .take(2)
             .filter_map(|p| p.parse::<u32>().ok())
-            .collect::<Vec<_>>()
-            .as_slice()
-            >= &[1, 3];
+            .collect();
+        let meets_1_3 = parts.len() >= 2 && (parts[0], parts[1]) >= (1, 3);
         let available = !device_name.is_empty() && !api_version.is_empty();
         Self {
             available,
@@ -200,22 +205,27 @@ impl VulkanPreflight {
         }
     }
 
-    /// Probes the local host for Vulkan 1.3 via `vulkaninfo --summary`.
+    /// Probes the local host for Vulkan 1.3 via `vulkaninfo --summary` (cached via `OnceLock`).
     pub fn detect() -> Self {
-        if let Ok(out) = std::process::Command::new("vulkaninfo")
-            .arg("--summary")
-            .output()
-            && out.status.success()
-        {
-            return Self::parse_vulkaninfo(&String::from_utf8_lossy(&out.stdout));
-        }
-        Self {
-            available: false,
-            api_version: String::new(),
-            device_name: String::new(),
-            meets_vulkan_1_3: false,
-            fp64_free_ready: false,
-        }
+        static CACHE: std::sync::OnceLock<VulkanPreflight> = std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                if let Ok(out) = std::process::Command::new("vulkaninfo")
+                    .arg("--summary")
+                    .output()
+                    && out.status.success()
+                {
+                    return Self::parse_vulkaninfo(&String::from_utf8_lossy(&out.stdout));
+                }
+                Self {
+                    available: false,
+                    api_version: String::new(),
+                    device_name: String::new(),
+                    meets_vulkan_1_3: false,
+                    fp64_free_ready: false,
+                }
+            })
+            .clone()
     }
 }
 

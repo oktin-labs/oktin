@@ -10,6 +10,7 @@ pub struct CpuResidentEngine {
     rope: Rope,
     cached_tokens: Vec<u32>,
     logits_scratch: Vec<f32>,
+    decode_scratch: CpuDecodeScratch,
     pub repetition_penalty: f32,
     pub repetition_window: usize,
     pub sampling: SamplingConfig,
@@ -60,13 +61,13 @@ impl CpuResidentEngine {
             .iter()
             .map(|e| loader.weights_slice(&e.name).map(|b| b.len()).unwrap_or(0))
             .sum();
-        let profile = oktin_hw::profile::OktinDeviceProfile::detect(
-            oktin_hw::governor::GovernorMode::Auto,
-            None,
-        );
-        let hot_ram_budget =
-            (profile.mem_budget.hot_ram_budget_mb as usize).saturating_mul(1024 * 1024);
+        let hw = oktin_hw::HardwareProfile::detect();
+        let hot_ram_budget = (hw.budget.hot_ram_budget_mb as usize).saturating_mul(1024 * 1024);
         let cold_stream_plan = if hot_ram_budget > 0 && total_model_bytes > hot_ram_budget {
+            let profile = oktin_hw::profile::OktinDeviceProfile::detect(
+                oktin_hw::governor::GovernorMode::Auto,
+                None,
+            );
             let (plan, warn) = crate::flash_stream::plan_neuron_bundle_read(
                 profile.storage_class,
                 profile.page_size,
@@ -136,6 +137,7 @@ impl CpuResidentEngine {
             rope,
             cached_tokens: Vec::new(),
             logits_scratch: Vec::new(),
+            decode_scratch: CpuDecodeScratch::default(),
             repetition_penalty: DEFAULT_REPETITION_PENALTY,
             repetition_window: DEFAULT_REPETITION_WINDOW,
             sampling: SamplingConfig::default(),
@@ -219,63 +221,65 @@ impl CpuResidentEngine {
 
     /// Feeds `tokens` at `start_pos..` and returns raw logits for the final token.
     pub fn forward_logits(&mut self, tokens: &[u32], start_pos: usize) -> Vec<f32> {
+        if tokens.is_empty() {
+            return vec![0.0f32; self.cfg.vocab];
+        }
         let h = self.cfg.hidden;
         let mut hidden = Vec::with_capacity(tokens.len() * h);
         for &tok in tokens {
             hidden.extend(self.embed.row_f32(tok as usize % self.cfg.vocab));
         }
-        forward_layers(
+        forward_layers_with_scratch(
             &mut self.layers,
             &mut hidden,
             start_pos,
             &self.cfg,
             &self.rope,
+            &mut self.decode_scratch,
         );
         let last = &hidden[(tokens.len() - 1) * h..];
-        let normed = [PreparedInput::new(rmsnorm(
-            last,
-            &self.final_norm,
-            self.cfg.rms_eps,
-        ))];
+        let lm_w = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let normed = [PreparedInput::new_for(
+            rmsnorm(last, &self.final_norm, self.cfg.rms_eps),
+            lm_w.needs_q4_prep(),
+        )];
         let mut logits = vec![0.0f32; self.cfg.vocab];
-        self.lm_head
-            .as_ref()
-            .unwrap_or(&self.embed)
-            .matmul(&normed, &mut logits);
+        lm_w.matmul(&normed, &mut logits);
         logits
     }
 
     /// Feeds `tokens` at positions `start_pos..` and optionally computes next token logits.
     fn forward_tokens(&mut self, tokens: &[u32], start_pos: usize, compute_logits: bool) -> u32 {
+        if tokens.is_empty() {
+            return 0;
+        }
         let h = self.cfg.hidden;
         let mut hidden = Vec::with_capacity(tokens.len() * h);
         for &tok in tokens {
             hidden.extend(self.embed.row_f32(tok as usize % self.cfg.vocab));
         }
-        forward_layers(
+        forward_layers_with_scratch(
             &mut self.layers,
             &mut hidden,
             start_pos,
             &self.cfg,
             &self.rope,
+            &mut self.decode_scratch,
         );
         if !compute_logits {
             return 0;
         }
 
         let last = &hidden[(tokens.len() - 1) * h..];
-        let normed = [PreparedInput::new(rmsnorm(
-            last,
-            &self.final_norm,
-            self.cfg.rms_eps,
-        ))];
+        let lm_w = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let normed = [PreparedInput::new_for(
+            rmsnorm(last, &self.final_norm, self.cfg.rms_eps),
+            lm_w.needs_q4_prep(),
+        )];
         if self.logits_scratch.len() != self.cfg.vocab {
             self.logits_scratch.resize(self.cfg.vocab, 0.0);
         }
-        self.lm_head
-            .as_ref()
-            .unwrap_or(&self.embed)
-            .matmul(&normed, &mut self.logits_scratch);
+        lm_w.matmul(&normed, &mut self.logits_scratch);
         if self.repetition_penalty > 1.0 {
             let win = self.repetition_window;
             let start = self.cached_tokens.len().saturating_sub(win);
@@ -357,11 +361,11 @@ impl CpuResidentEngine {
                 break;
             }
             generated += 1;
-            self.cached_tokens.push(next);
             if !on_token(next) {
                 break;
             }
-            if step + 1 < max_new_tokens {
+            if step + 1 < max_new_tokens && cur + 1 < max_seq {
+                self.cached_tokens.push(next);
                 next = self.forward_tokens(&[next], cur, true);
             }
         }
@@ -404,18 +408,21 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
             ));
         }
         let kv_dim = self.cfg.kv_dim;
-        Ok(self.layers.len() * seq_len * kv_dim * 4)
+        Ok(self.layers.len() * seq_len * kv_dim * 8)
     }
 
     fn trim(&mut self) -> usize {
         let before = self.memory_bytes();
-        self.clear_kv();
+        self.cached_tokens.clear();
+        for l in &mut self.layers {
+            l.clear_and_shrink();
+        }
         before.saturating_sub(self.memory_bytes())
     }
 
     fn stats(&self) -> oktin_backend::BackendStats {
         oktin_backend::BackendStats {
-            active_kv_bytes: (self.layers.len() * self.cached_tokens.len() * self.cfg.kv_dim * 4)
+            active_kv_bytes: (self.layers.len() * self.cached_tokens.len() * self.cfg.kv_dim * 8)
                 as u64,
             weights_bytes: self.memory_bytes() as u64,
             gpu_layers: 0,

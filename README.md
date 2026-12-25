@@ -9,7 +9,7 @@
 No chat UI. No agent bloat. No Python. No Docker. No wrappers.
 
 Oktin does one job well: load a model and generate text. It reads Hugging Face `SafeTensors` models directly (or `.oktin` cache files) and runs on your laptop, desktop, or server as:
-- a **2.0 MB** command-line binary (`oktin`),
+- a **1.5 MB** command-line binary (`oktin`, `1.2 MB` CPU-only),
 - a **Rust library** (`oktin-engine`),
 - a **C library** (`oktin-ffi`) for Python, Go, Node, Swift, or C#, or
 - a local **OpenAI/Anthropic-compatible API** (`oktin-edge`).
@@ -27,7 +27,7 @@ Use whatever client or UI you like (OpenCode, Claude Code, or your own app) on t
 
 ## Why Oktin
 
-- **Small & simple:** Only 30 dependencies and a **2.0 MB** binary. No UI or chat state inside the engine.
+- **Small & simple:** Only 30 dependencies and a **1.5 MB** binary (`1.2 MB` CPU-only). No UI or chat state inside the engine.
 - **No conversion step:** Loads Hugging Face `SafeTensors` directly, with an optional `.oktin` cache for faster restarts (`--verify-cache` to check integrity).
 - **Saves memory automatically:** Supports 2-bit to 8-bit weights and compressed KV cache (`k8v4`, `q8`, `turbo`) that adapts to your available RAM/VRAM.
 - **Safe by default:** Listens on a private local Unix socket (`0600`) with no open network ports. Run logs (`runs.jsonl`) never save your prompts or replies.
@@ -95,10 +95,10 @@ let engine = OktinEngine::builder()
     .model_path("~/.local/share/oktin/models/qwen2.5-3b-instruct")
     .device(DevicePolicy::Auto)
     .governor(EngineGovernorMode::Auto)
-    .kv_quant(KvMode::Auto)
+    .kv_quant(KvMode::K8V4)
     .build()?;
 
-let receipt = engine.generate(&prompt_tokens, &GenerateParams::default(), Arc::new(AtomicBool::new(false)), |event| {
+let receipt = engine.generate_text("Explain Rust ownership.", &GenerateParams::default(), Arc::new(AtomicBool::new(false)), |event| {
     // TokenEvent::Delta | Done | Cancelled | Error
 })?;
 ```
@@ -109,7 +109,7 @@ C-ABI (`cdylib` + `staticlib` + [`include/oktin.h`](crates/oktin-ffi/include/okt
 cargo build --release -p oktin-ffi
 ```
 
-Symbols: `oktin_abi_version`, `oktin_engine_load`, `oktin_engine_generate`, `oktin_engine_cancel`, `oktin_engine_trim`, `oktin_engine_stats_json`, `oktin_engine_free`.
+Symbols: `oktin_abi_version`, `oktin_engine_load`, `oktin_engine_generate`, `oktin_engine_generate_text`, `oktin_engine_cancel`, `oktin_engine_trim`, `oktin_engine_stats_json`, `oktin_engine_free`.
 
 ---
 

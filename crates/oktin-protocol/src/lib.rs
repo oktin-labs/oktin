@@ -413,7 +413,7 @@ pub fn clean_debug_tags(raw: &str) -> String {
     out
 }
 
-fn escape_json(s: &str) -> String {
+pub fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

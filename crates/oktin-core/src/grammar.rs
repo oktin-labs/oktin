@@ -109,12 +109,31 @@ impl JsonConstraint {
     }
 
     /// Masks disallowed token IDs in `logits` to `-inf` using each token's decoded byte piece.
+    /// Pre-filters on the first byte via a 256-entry table and reuses a single scratch state
+    /// to avoid cloning the constraint stack for every token in the vocabulary.
     /// Returns the number of tokens left unmasked.
     pub fn mask_logits(&self, logits: &mut [f32], token_pieces: &[&str]) -> usize {
+        let mut scratch = self.clone();
+        let mut first_byte_ok = [false; 256];
+        for b in 0u8..=255u8 {
+            scratch.clone_from(self);
+            first_byte_ok[b as usize] = scratch.step_byte(b);
+        }
+
         let mut allowed = 0usize;
         let limit = logits.len().min(token_pieces.len());
         for (i, &piece) in token_pieces.iter().take(limit).enumerate() {
-            if !piece.is_empty() && self.clone().advance_str(piece) {
+            let bytes = piece.as_bytes();
+            if bytes.is_empty() || !first_byte_ok[bytes[0] as usize] {
+                logits[i] = f32::NEG_INFINITY;
+                continue;
+            }
+            if bytes.len() == 1 {
+                allowed += 1;
+                continue;
+            }
+            scratch.clone_from(self);
+            if bytes.iter().all(|&b| scratch.step_byte(b)) {
                 allowed += 1;
             } else {
                 logits[i] = f32::NEG_INFINITY;
@@ -496,5 +515,32 @@ mod tests {
         let mut zero_ok = JsonConstraint::any_value();
         assert!(zero_ok.advance_str("0.5"));
         assert!(zero_ok.is_complete());
+    }
+
+    #[test]
+    fn test_mask_logits_matches_bruteforce_oracle() {
+        let mut g = JsonConstraint::object();
+        assert!(g.advance_str(r#"{"x":"#));
+        let pieces = [
+            "", " ", "{", "[", "}", "t", "f", "n", "1", "0", "-", "\"", "true", "trux", "false",
+            "null", "123", "007", "0.5", "hello", ", ", "1e+2", "1e++",
+        ];
+        let mut fast = vec![1.0f32; pieces.len()];
+        let kept_fast = g.mask_logits(&mut fast, &pieces);
+
+        let mut kept_ref = 0usize;
+        for (i, &p) in pieces.iter().enumerate() {
+            let ok = !p.is_empty() && g.clone().advance_str(p);
+            if ok {
+                kept_ref += 1;
+                assert!(fast[i].is_finite(), "expected valid token: {p:?}");
+            } else {
+                assert!(
+                    fast[i].is_infinite() && fast[i].is_sign_negative(),
+                    "expected masked token: {p:?}"
+                );
+            }
+        }
+        assert_eq!(kept_fast, kept_ref);
     }
 }

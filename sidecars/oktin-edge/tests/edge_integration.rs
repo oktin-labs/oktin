@@ -199,5 +199,24 @@ fn test_edge_sidecar_http_openai_bridge_and_metering() {
         assert!(resp.contains("chat.completion"));
     }
 
+    // 7. Test case-insensitive headers (AUTHORIZATION / CONTENT-LENGTH) and 431 oversized header guard
+    {
+        let mut stream = TcpStream::connect(edge_addr).expect("connect");
+        let req = "GET /v1/metering HTTP/1.1\r\nHost: localhost\r\nAUTHORIZATION: Bearer sk-test-edge-key\r\n\r\n";
+        stream.write_all(req.as_bytes()).expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    }
+    {
+        let mut stream = TcpStream::connect(edge_addr).expect("connect");
+        let huge = "X-Pad: ".to_string() + &"a".repeat(20 * 1024);
+        let req = format!("GET /health HTTP/1.1\r\nHost: localhost\r\n{huge}\r\n\r\n");
+        stream.write_all(req.as_bytes()).expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read");
+        assert!(resp.starts_with("HTTP/1.1 431"));
+    }
+
     let _ = std::fs::remove_file(&sock);
 }

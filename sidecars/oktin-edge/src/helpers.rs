@@ -1,22 +1,28 @@
 use super::*;
 
 pub(crate) fn build_sampling_config(body_str: &str, check_json_mode: bool) -> Vec<String> {
-    let mut samp_parts: Vec<String> = Vec::new();
-    for key in [
-        "temperature",
-        "top_p",
-        "top_k",
-        "repeat_penalty",
-        "seed",
-        "max_tokens",
-    ] {
+    let mut samp_parts: Vec<String> = Vec::with_capacity(7);
+    let defaults = [
+        ("temperature", "0.0"),
+        ("top_p", "1.0"),
+        ("top_k", "0"),
+        ("repeat_penalty", "1.12"),
+        ("seed", "0"),
+        ("max_tokens", "512"),
+    ];
+    for (key, default_val) in defaults {
         if let Some(v) = parse_num_field(body_str, key) {
             samp_parts.push(format!("{key}={v}"));
+        } else {
+            samp_parts.push(format!("{key}={default_val}"));
         }
     }
-    if check_json_mode && wants_json_response_format(body_str) {
-        samp_parts.push("json_mode=1".to_string());
-    }
+    let json_flag = if check_json_mode && wants_json_response_format(body_str) {
+        "1"
+    } else {
+        "0"
+    };
+    samp_parts.push(format!("json_mode={json_flag}"));
     samp_parts
 }
 
@@ -208,7 +214,7 @@ pub(crate) fn wants_json_response_format(json: &str) -> bool {
 pub(crate) fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
     let pattern = format!("\"{key}\":");
     let pos = json.find(&pattern)?;
-    let rest = &json[pos + pattern.len()..];
+    let rest = json[pos + pattern.len()..].trim_start();
     let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     num_str.parse().ok()
 }

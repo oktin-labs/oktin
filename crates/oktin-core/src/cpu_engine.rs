@@ -33,43 +33,85 @@ pub struct PreparedInput {
 }
 
 impl PreparedInput {
+    /// Lightweight wrapper for BF16/Ladder weights: skips even/odd split & Q8 quantization.
+    #[inline]
+    pub fn new_plain(x: Vec<f32>) -> Self {
+        Self {
+            x,
+            even: Vec::new(),
+            odd: Vec::new(),
+            q8_eo: Vec::new(),
+            q8_scales: Vec::new(),
+            q8_bias: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn new_for(x: Vec<f32>, need_q4_prep: bool) -> Self {
+        if need_q4_prep {
+            Self::new(x)
+        } else {
+            Self::new_plain(x)
+        }
+    }
+
     pub fn new(x: Vec<f32>) -> Self {
-        let half = x.len() / 2;
-        let mut even = Vec::with_capacity(half);
-        let mut odd = Vec::with_capacity(half);
-        for pair in x.as_chunks::<2>().0 {
-            even.push(pair[0]);
-            odd.push(pair[1]);
-        }
-        let n_groups = x.len() / Q4_GROUP_SIZE;
-        let mut q8_eo = vec![0i8; n_groups * Q4_GROUP_SIZE];
-        let mut q8_scales = vec![0.0f32; n_groups];
-        let mut q8_bias = vec![0.0f32; n_groups];
-        for g in 0..n_groups {
-            let base = g * Q4_GROUP_SIZE;
-            let mut max_abs = 0.0f32;
-            for &v in &x[base..base + Q4_GROUP_SIZE] {
-                let a = v.abs();
-                if a > max_abs {
-                    max_abs = a;
+        #[cfg(target_arch = "x86_64")]
+        let use_vnni = has_avx512_vnni();
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_vnni = false;
+        #[cfg(target_arch = "x86_64")]
+        let use_eo = !use_vnni && (has_avx512f() || has_avx2_fma());
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_eo = false;
+
+        let (even, odd) = if use_eo {
+            let half = x.len() / 2;
+            let mut even = Vec::with_capacity(half);
+            let mut odd = Vec::with_capacity(half);
+            for pair in x.as_chunks::<2>().0 {
+                even.push(pair[0]);
+                odd.push(pair[1]);
+            }
+            (even, odd)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let (q8_eo, q8_scales, q8_bias) = if use_vnni {
+            let n_groups = x.len() / Q4_GROUP_SIZE;
+            let mut q8_eo = vec![0i8; n_groups * Q4_GROUP_SIZE];
+            let mut q8_scales = vec![0.0f32; n_groups];
+            let mut q8_bias = vec![0.0f32; n_groups];
+            for g in 0..n_groups {
+                let base = g * Q4_GROUP_SIZE;
+                let mut max_abs = 0.0f32;
+                for &v in &x[base..base + Q4_GROUP_SIZE] {
+                    let a = v.abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
                 }
+                let scale = max_abs * (1.0 / 127.0);
+                let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+                let mut sum_q = 0i32;
+                let dst = &mut q8_eo[base..base + Q4_GROUP_SIZE];
+                for k in 0..32 {
+                    let qe = (x[base + 2 * k] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                    let qo = (x[base + 2 * k + 1] * inv_scale)
+                        .round()
+                        .clamp(-127.0, 127.0) as i8;
+                    dst[k] = qe;
+                    dst[32 + k] = qo;
+                    sum_q += (qe as i32) + (qo as i32);
+                }
+                q8_scales[g] = scale;
+                q8_bias[g] = -8.0 * (sum_q as f32) * scale;
             }
-            let scale = max_abs * (1.0 / 127.0);
-            let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
-            let mut sum_q = 0i32;
-            let dst = &mut q8_eo[base..base + Q4_GROUP_SIZE];
-            for k in 0..32 {
-                let qe = (x[base + 2 * k] * inv_scale).round().clamp(-127.0, 127.0) as i8;
-                let qo = (x[base + 2 * k + 1] * inv_scale)
-                    .round()
-                    .clamp(-127.0, 127.0) as i8;
-                dst[k] = qe;
-                dst[32 + k] = qo;
-                sum_q += (qe as i32) + (qo as i32);
-            }
-            q8_scales[g] = scale;
-            q8_bias[g] = -8.0 * (sum_q as f32) * scale;
-        }
+            (q8_eo, q8_scales, q8_bias)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         Self {
             x,
             even,
@@ -356,6 +398,11 @@ impl HostWeight {
         }
     }
 
+    #[inline]
+    pub fn needs_q4_prep(&self) -> bool {
+        matches!(self, Self::Q4(_))
+    }
+
     pub fn out_dim(&self) -> usize {
         match self {
             Self::Bf16 { out_dim, .. } => *out_dim,
@@ -390,18 +437,22 @@ impl HostWeight {
                 let scales = &m.scales[r * gpr..(r + 1) * gpr];
                 #[cfg(target_arch = "x86_64")]
                 if x.x.len() >= m.in_dim {
-                    if has_avx512_vnni() {
-                        // SAFETY: AVX-512 VNNI availability checked at runtime; slice lengths match `in_dim`.
+                    if has_avx512_vnni()
+                        && x.q8_eo.len() >= m.in_dim
+                        && x.q8_scales.len() >= gpr
+                        && x.q8_bias.len() >= gpr
+                    {
+                        // SAFETY: AVX-512 VNNI availability and slice lengths verified.
                         return unsafe {
                             dot_q4_g64_vnni(packed, scales, &x.q8_eo, &x.q8_scales, &x.q8_bias)
                         };
                     }
-                    if has_avx512f() {
-                        // SAFETY: AVX-512F availability checked at runtime; slice lengths match `in_dim`.
+                    if has_avx512f() && x.even.len() >= ppr && x.odd.len() >= ppr {
+                        // SAFETY: AVX-512F availability and slice lengths verified.
                         return unsafe { dot_q4_g64_avx512(packed, scales, &x.even, &x.odd) };
                     }
-                    if has_avx2_fma() {
-                        // SAFETY: AVX2+FMA availability checked at runtime; slice lengths match `in_dim`.
+                    if has_avx2_fma() && x.even.len() >= ppr && x.odd.len() >= ppr {
+                        // SAFETY: AVX2+FMA availability and slice lengths verified.
                         return unsafe { dot_q4_g64_avx2(packed, scales, &x.even, &x.odd) };
                     }
                 }
@@ -419,13 +470,32 @@ impl HostWeight {
         #[cfg(target_arch = "x86_64")]
         if let Self::Q4(m) = self
             && has_avx512_vnni()
+            && x.q8_eo.len() >= m.in_dim
+            && x.q8_scales.len() >= m.in_dim / Q4_GROUP_SIZE
+            && x.q8_bias.len() >= m.in_dim / Q4_GROUP_SIZE
         {
+            let mut i = 0usize;
+            let n = chunk.len();
+            while i + 4 <= n && r0 + i + 3 < m.out_dim {
+                let mut tmp = [0.0f32; 4];
+                // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim` because `chunk` is within `out_dim`.
+                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp) };
+                chunk[i..i + 4].copy_from_slice(&tmp);
+                i += 4;
+            }
+            while i < n {
+                chunk[i] = self.dot_row(r0 + i, x);
+                i += 1;
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Bf16 { data, in_dim, .. } = self {
             let mut i = 0usize;
             let n = chunk.len();
             while i + 4 <= n {
                 let mut tmp = [0.0f32; 4];
-                // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim` because `chunk` is within `out_dim`.
-                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp) };
+                crate::dot_bf16_4rows(data, r0 + i, *in_dim, &x.x, &mut tmp);
                 chunk[i..i + 4].copy_from_slice(&tmp);
                 i += 4;
             }
@@ -502,10 +572,30 @@ impl HostWeight {
                 .enumerate()
                 .for_each(|(ci, chunk)| {
                     let r0 = ci * rows_per_task;
-                    for (i, row_out) in chunk.chunks_mut(t).enumerate() {
+                    let rows_in_chunk = chunk.len() / t;
+                    let mut i = 0usize;
+                    #[cfg(target_arch = "x86_64")]
+                    if let Self::Q4(m) = self
+                        && has_avx512_vnni()
+                    {
+                        while i + 4 <= rows_in_chunk {
+                            for (j, x) in xs.iter().enumerate() {
+                                let mut tmp4 = [0.0f32; 4];
+                                // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`.
+                                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp4) };
+                                for (k, &v) in tmp4.iter().enumerate() {
+                                    chunk[(i + k) * t + j] = v;
+                                }
+                            }
+                            i += 4;
+                        }
+                    }
+                    while i < rows_in_chunk {
+                        let row_out = &mut chunk[i * t..(i + 1) * t];
                         for (dst, x) in row_out.iter_mut().zip(xs.iter()) {
                             *dst = self.dot_row(r0 + i, x);
                         }
+                        i += 1;
                     }
                 });
         });
@@ -775,6 +865,13 @@ impl CpuLayer {
         self.v_cache.clear();
     }
 
+    pub fn clear_and_shrink(&mut self) {
+        self.k_cache.clear();
+        self.k_cache.shrink_to_fit();
+        self.v_cache.clear();
+        self.v_cache.shrink_to_fit();
+    }
+
     /// Runs this layer over `hidden = [t, cfg.hidden]` for positions `start_pos..start_pos + t`.
     pub fn forward(
         &mut self,
@@ -783,17 +880,35 @@ impl CpuLayer {
         cfg: &CpuModelConfig,
         rope: &Rope,
     ) {
+        let mut scratch = CpuDecodeScratch::default();
+        self.forward_with_scratch(hidden, start_pos, cfg, rope, &mut scratch);
+    }
+
+    /// Runs this layer reusing caller-provided scratch buffers (zero steady-state allocs).
+    pub fn forward_with_scratch(
+        &mut self,
+        hidden: &mut [f32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+        rope: &Rope,
+        scratch: &mut CpuDecodeScratch,
+    ) {
         let h = cfg.hidden;
         let t = hidden.len() / h;
         let (qd, kvd, hd) = (cfg.q_dim, cfg.kv_dim, cfg.head_dim);
 
+        let need_qkv_prep =
+            self.q_w.needs_q4_prep() || self.k_w.needs_q4_prep() || self.v_w.needs_q4_prep();
         let normed: Vec<PreparedInput> = hidden
             .chunks_exact(h)
-            .map(|x| PreparedInput::new(rmsnorm(x, &self.in_norm, cfg.rms_eps)))
+            .map(|x| PreparedInput::new_for(rmsnorm(x, &self.in_norm, cfg.rms_eps), need_qkv_prep))
             .collect();
-        let mut q = vec![0.0f32; t * qd];
-        let mut k = vec![0.0f32; t * kvd];
-        let mut v = vec![0.0f32; t * kvd];
+        let mut q = std::mem::take(&mut scratch.q);
+        q.resize(t * qd, 0.0);
+        let mut k = std::mem::take(&mut scratch.k);
+        k.resize(t * kvd, 0.0);
+        let mut v = std::mem::take(&mut scratch.v);
+        v.resize(t * kvd, 0.0);
         if t == 1 {
             let x = &normed[0];
             let threads = cpu_threads().max(1);
@@ -867,86 +982,114 @@ impl CpuLayer {
 
         self.truncate(start_pos, kvd);
         if self.k_cache.capacity() == 0 {
-            self.k_cache.reserve(cfg.max_seq * kvd);
-            self.v_cache.reserve(cfg.max_seq * kvd);
+            let init_seq = cfg.max_seq.min(256);
+            self.k_cache.reserve(init_seq * kvd);
+            self.v_cache.reserve(init_seq * kvd);
         }
         self.k_cache.extend_from_slice(&k);
         self.v_cache.extend_from_slice(&v);
 
         // Causal GQA attention, parallel over (token, head).
-        let kv_group = (cfg.num_heads / cfg.num_kv_heads.max(1)).max(1);
+        let n_kv = cfg.num_kv_heads.max(1);
+        let n_h = cfg.num_heads.max(1);
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut attn = vec![0.0f32; t * qd];
+        let mut attn = std::mem::take(&mut scratch.attn);
+        attn.resize(t * qd, 0.0);
+        attn.fill(0.0);
         let (kc, vc) = (&self.k_cache, &self.v_cache);
         let q_ref = &q;
         run_in_cpu_pool(|| {
             attn.par_chunks_mut(hd)
                 .enumerate()
                 .for_each(|(idx, out_h)| {
-                    let j = idx / cfg.num_heads;
-                    let head = idx % cfg.num_heads;
-                    let kv_h = head / kv_group;
+                    let j = idx / n_h;
+                    let head = idx % n_h;
+                    let kv_h = (head * n_kv) / n_h;
                     let seq = start_pos + j + 1;
                     let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
-                    let mut scores = Vec::with_capacity(seq);
+                    // Single-pass online softmax (FlashAttention-style): zero `scores` Vec alloc.
                     let mut max_s = f32::NEG_INFINITY;
+                    let mut sum_exp = 0.0f32;
                     for p in 0..seq {
                         let kh = &kc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
-                        let s = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
-                        max_s = max_s.max(s);
-                        scores.push(s);
-                    }
-                    let mut sum = 0.0f32;
-                    for s in &mut scores {
-                        *s = (*s - max_s).exp();
-                        sum += *s;
-                    }
-                    let inv = 1.0 / sum.max(1e-12);
-                    for (p, &w) in scores.iter().enumerate() {
                         let vh = &vc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
-                        let pw = w * inv;
-                        for (o, &vv) in out_h.iter_mut().zip(vh) {
-                            *o += pw * vv;
+                        let s = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        if !s.is_finite() {
+                            continue;
                         }
+                        if s > max_s {
+                            let corr = if max_s.is_finite() {
+                                (max_s - s).exp()
+                            } else {
+                                0.0
+                            };
+                            sum_exp = sum_exp * corr + 1.0;
+                            for (o, &vv) in out_h.iter_mut().zip(vh) {
+                                *o = *o * corr + vv;
+                            }
+                            max_s = s;
+                        } else {
+                            let w = (s - max_s).exp();
+                            sum_exp += w;
+                            for (o, &vv) in out_h.iter_mut().zip(vh) {
+                                *o += w * vv;
+                            }
+                        }
+                    }
+                    let inv = 1.0 / sum_exp.max(1e-12);
+                    for o in out_h.iter_mut() {
+                        *o *= inv;
                     }
                 });
         });
 
+        let need_o_prep = self.o_w.needs_q4_prep();
         let attn_in: Vec<PreparedInput> = attn
             .chunks_exact(qd)
-            .map(|a| PreparedInput::new(a.to_vec()))
+            .map(|a| PreparedInput::new_for(a.to_vec(), need_o_prep))
             .collect();
-        let mut proj = vec![0.0f32; t * h];
+        let mut proj = std::mem::take(&mut scratch.proj);
+        proj.resize(t * h, 0.0);
         self.o_w.matmul(&attn_in, &mut proj);
         for (x, p) in hidden.iter_mut().zip(&proj) {
             *x += p;
         }
 
+        let need_ffn_prep = self.gate_w.needs_q4_prep() || self.up_w.needs_q4_prep();
+        let need_down_prep = self.down_w.needs_q4_prep();
         let post: Vec<PreparedInput> = hidden
             .chunks_exact(h)
-            .map(|x| PreparedInput::new(rmsnorm(x, &self.post_norm, cfg.rms_eps)))
+            .map(|x| {
+                PreparedInput::new_for(rmsnorm(x, &self.post_norm, cfg.rms_eps), need_ffn_prep)
+            })
             .collect();
         let id = cfg.inter_dim;
         let act: Vec<PreparedInput> = if t == 1 {
             let x = &post[0];
             let threads = cpu_threads().max(1);
             let rpt = (id / (threads * 4)).max(MIN_ROWS_PER_TASK);
-            let mut fused = vec![0.0f32; id];
+            let mut fused = std::mem::take(&mut scratch.fused);
+            fused.resize(id, 0.0);
             run_in_cpu_pool(|| {
+                const TILE: usize = 256;
                 fused
                     .par_chunks_mut(rpt)
                     .enumerate()
                     .for_each(|(ci, chunk)| {
                         let r0 = ci * rpt;
-                        let mut gbuf = vec![0.0f32; chunk.len()];
-                        self.gate_w.dot_chunk_1(r0, x, &mut gbuf);
-                        self.up_w.dot_chunk_1(r0, x, chunk);
-                        for (u, &g) in chunk.iter_mut().zip(&gbuf) {
-                            *u *= g / (1.0 + (-g).exp());
+                        let mut gbuf = [0.0f32; TILE];
+                        for (ti, sub) in chunk.chunks_mut(TILE).enumerate() {
+                            let off = r0 + ti * TILE;
+                            let len = sub.len();
+                            self.gate_w.dot_chunk_1(off, x, &mut gbuf[..len]);
+                            self.up_w.dot_chunk_1(off, x, sub);
+                            for (u, &g) in sub.iter_mut().zip(&gbuf[..len]) {
+                                *u *= g / (1.0 + (-g).exp());
+                            }
                         }
                     });
             });
-            vec![PreparedInput::new(fused)]
+            vec![PreparedInput::new_for(fused, need_down_prep)]
         } else {
             let mut gate = vec![0.0f32; t * id];
             let mut up = vec![0.0f32; t * id];
@@ -955,19 +1098,30 @@ impl CpuLayer {
             gate.chunks_exact(id)
                 .zip(up.chunks_exact(id))
                 .map(|(g, u)| {
-                    PreparedInput::new(
+                    PreparedInput::new_for(
                         g.iter()
                             .zip(u)
                             .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
                             .collect(),
+                        need_down_prep,
                     )
                 })
                 .collect()
         };
         self.down_w.matmul(&act, &mut proj);
+        if t == 1
+            && let Some(first) = act.into_iter().next()
+        {
+            scratch.fused = first.x;
+        }
         for (x, p) in hidden.iter_mut().zip(&proj) {
             *x += p;
         }
+        scratch.q = q;
+        scratch.k = k;
+        scratch.v = v;
+        scratch.attn = attn;
+        scratch.proj = proj;
     }
 }
 
@@ -978,6 +1132,7 @@ pub struct CpuOverflowRunner {
     pub layers: Vec<CpuLayer>,
     pub cfg: CpuModelConfig,
     pub rope: Rope,
+    pub scratch: CpuDecodeScratch,
 }
 
 impl oktin_backend::HybridCpuOverflow for CpuOverflowRunner {
@@ -986,7 +1141,14 @@ impl oktin_backend::HybridCpuOverflow for CpuOverflowRunner {
     }
 
     fn forward_layers(&mut self, hidden: &mut [f32], pos: usize) {
-        forward_layers(&mut self.layers, hidden, pos, &self.cfg, &self.rope);
+        forward_layers_with_scratch(
+            &mut self.layers,
+            hidden,
+            pos,
+            &self.cfg,
+            &self.rope,
+            &mut self.scratch,
+        );
     }
 
     fn clear_kv(&mut self) {
@@ -1002,6 +1164,17 @@ impl oktin_backend::HybridCpuOverflow for CpuOverflowRunner {
     }
 }
 
+/// Reusable scratch buffers for CPU layer forward passes (eliminates per-layer heap allocs).
+#[derive(Default)]
+pub struct CpuDecodeScratch {
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    proj: Vec<f32>,
+    fused: Vec<f32>,
+}
+
 pub fn forward_layers(
     layers: &mut [CpuLayer],
     hidden: &mut [f32],
@@ -1009,8 +1182,20 @@ pub fn forward_layers(
     cfg: &CpuModelConfig,
     rope: &Rope,
 ) {
+    let mut scratch = CpuDecodeScratch::default();
+    forward_layers_with_scratch(layers, hidden, start_pos, cfg, rope, &mut scratch);
+}
+
+pub fn forward_layers_with_scratch(
+    layers: &mut [CpuLayer],
+    hidden: &mut [f32],
+    start_pos: usize,
+    cfg: &CpuModelConfig,
+    rope: &Rope,
+    scratch: &mut CpuDecodeScratch,
+) {
     for layer in layers {
-        layer.forward(hidden, start_pos, cfg, rope);
+        layer.forward_with_scratch(hidden, start_pos, cfg, rope, scratch);
     }
 }
 

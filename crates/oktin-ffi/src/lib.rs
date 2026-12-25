@@ -3,14 +3,14 @@
 use oktin_engine::{DevicePolicy, GenerateParams, KvMode, OktinEngine};
 use oktin_protocol::TokenEvent;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub const OKTIN_ABI_VERSION: u32 = 1;
 
 pub struct OktinEngineHandle {
     engine: OktinEngine,
-    cancel: Arc<AtomicBool>,
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 pub type OktinTokenCb =
@@ -66,18 +66,21 @@ pub unsafe extern "C" fn oktin_engine_load(
                 .unwrap_or(KvMode::K8V4)
         };
 
-        match OktinEngine::builder()
-            .model_path(path_str)
-            .device(dev_policy)
-            .kv_quant(kv)
-            .build()
-        {
-            Ok(engine) => Box::into_raw(Box::new(OktinEngineHandle {
-                engine,
-                cancel: Arc::new(AtomicBool::new(false)),
-            })),
-            Err(_) => std::ptr::null_mut(),
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || match OktinEngine::builder()
+                .model_path(path_str)
+                .device(dev_policy)
+                .kv_quant(kv)
+                .build()
+            {
+                Ok(engine) => Box::into_raw(Box::new(OktinEngineHandle {
+                    engine,
+                    active_cancel: Mutex::new(None),
+                })),
+                Err(_) => std::ptr::null_mut(),
+            },
+        ))
+        .unwrap_or(std::ptr::null_mut())
     }
 }
 
@@ -101,32 +104,106 @@ pub unsafe extern "C" fn oktin_engine_generate(
         if handle.is_null() || prompt_tokens.is_null() || n_tokens == 0 {
             return -1;
         }
-        let h = &*handle;
-        h.cancel.store(false, Ordering::SeqCst);
-        let tokens = std::slice::from_raw_parts(prompt_tokens, n_tokens);
-        let params = GenerateParams {
-            max_tokens,
-            temperature,
-            ..GenerateParams::default()
-        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let h = &*handle;
+            let call_cancel = Arc::new(AtomicBool::new(false));
+            if let Ok(mut guard) = h.active_cancel.lock() {
+                *guard = Some(Arc::clone(&call_cancel));
+            }
+            let tokens = std::slice::from_raw_parts(prompt_tokens, n_tokens);
+            let params = GenerateParams {
+                max_tokens,
+                temperature,
+                ..GenerateParams::default()
+            };
 
-        let res = h
-            .engine
-            .generate(tokens, &params, Arc::clone(&h.cancel), |ev| {
-                if let TokenEvent::Delta { token_id, text } = ev
-                    && let Some(cb) = callback
-                {
-                    let c_text = CString::new(text).unwrap_or_default();
-                    let keep = cb(token_id, c_text.as_ptr(), user_data);
-                    if keep == 0 {
-                        h.cancel.store(true, Ordering::SeqCst);
+            let gen_res = h
+                .engine
+                .generate(tokens, &params, Arc::clone(&call_cancel), |ev| {
+                    if let TokenEvent::Delta { token_id, text } = ev
+                        && let Some(cb) = callback
+                    {
+                        let clean = text.replace('\0', "");
+                        let c_text = CString::new(clean).unwrap_or_default();
+                        let keep = cb(token_id, c_text.as_ptr(), user_data);
+                        if keep == 0 {
+                            call_cancel.store(true, Ordering::SeqCst);
+                        }
                     }
-                }
-            });
+                });
+            if let Ok(mut guard) = h.active_cancel.lock() {
+                *guard = None;
+            }
+            gen_res
+        }));
 
         match res {
-            Ok(receipt) => receipt.output_tokens as i32,
-            Err(_) => -1,
+            Ok(Ok(receipt)) => receipt.output_tokens.min(i32::MAX as usize) as i32,
+            _ => -1,
+        }
+    }
+}
+
+/// Runs synchronous generation from a NUL-terminated UTF-8 text prompt using the model's tokenizer.
+/// Returns generated token count (`>= 0`), or `-1` on error.
+///
+/// # Safety
+/// `handle` must be a valid pointer returned by `oktin_engine_load`, and `prompt_utf8` must be
+/// a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_engine_generate_text(
+    handle: *mut OktinEngineHandle,
+    prompt_utf8: *const c_char,
+    max_tokens: usize,
+    temperature: f32,
+    callback: OktinTokenCb,
+    user_data: *mut c_void,
+) -> i32 {
+    unsafe {
+        if handle.is_null() || prompt_utf8.is_null() {
+            return -1;
+        }
+        let Ok(prompt_str) = CStr::from_ptr(prompt_utf8).to_str() else {
+            return -1;
+        };
+        if prompt_str.is_empty() {
+            return -1;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let h = &*handle;
+            let call_cancel = Arc::new(AtomicBool::new(false));
+            if let Ok(mut guard) = h.active_cancel.lock() {
+                *guard = Some(Arc::clone(&call_cancel));
+            }
+            let params = GenerateParams {
+                max_tokens,
+                temperature,
+                ..GenerateParams::default()
+            };
+
+            let gen_res =
+                h.engine
+                    .generate_text(prompt_str, &params, Arc::clone(&call_cancel), |ev| {
+                        if let TokenEvent::Delta { token_id, text } = ev
+                            && let Some(cb) = callback
+                        {
+                            let clean = text.replace('\0', "");
+                            let c_text = CString::new(clean).unwrap_or_default();
+                            let keep = cb(token_id, c_text.as_ptr(), user_data);
+                            if keep == 0 {
+                                call_cancel.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    });
+            if let Ok(mut guard) = h.active_cancel.lock() {
+                *guard = None;
+            }
+            gen_res
+        }));
+
+        match res {
+            Ok(Ok(receipt)) => receipt.output_tokens.min(i32::MAX as usize) as i32,
+            _ => -1,
         }
     }
 }
@@ -139,7 +216,13 @@ pub unsafe extern "C" fn oktin_engine_generate(
 pub unsafe extern "C" fn oktin_engine_cancel(handle: *mut OktinEngineHandle) {
     unsafe {
         if let Some(h) = handle.as_ref() {
-            h.cancel.store(true, Ordering::SeqCst);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(guard) = h.active_cancel.lock()
+                    && let Some(ref flag) = *guard
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }));
         }
     }
 }
@@ -151,11 +234,14 @@ pub unsafe extern "C" fn oktin_engine_cancel(handle: *mut OktinEngineHandle) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oktin_engine_trim(handle: *mut OktinEngineHandle) -> usize {
     unsafe {
-        if let Some(h) = handle.as_ref() {
-            h.engine.trim()
-        } else {
-            0
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(h) = handle.as_ref() {
+                h.engine.trim()
+            } else {
+                0
+            }
+        }))
+        .unwrap_or(0)
     }
 }
 
@@ -171,17 +257,20 @@ pub unsafe extern "C" fn oktin_engine_stats_json(
     out_cap: usize,
 ) -> usize {
     unsafe {
-        let Some(h) = handle.as_ref() else {
-            return 0;
-        };
-        let json = h.engine.stats_json();
-        let bytes = json.as_bytes();
-        if !out_buf.is_null() && out_cap > 0 {
-            let copy_len = bytes.len().min(out_cap - 1);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, copy_len);
-            *out_buf.add(copy_len) = 0;
-        }
-        bytes.len()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(h) = handle.as_ref() else {
+                return 0;
+            };
+            let json = h.engine.stats_json();
+            let bytes = json.as_bytes();
+            if !out_buf.is_null() && out_cap > 0 {
+                let copy_len = bytes.len().min(out_cap - 1);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, copy_len);
+                *out_buf.add(copy_len) = 0;
+            }
+            bytes.len()
+        }))
+        .unwrap_or(0)
     }
 }
 
@@ -192,9 +281,11 @@ pub unsafe extern "C" fn oktin_engine_stats_json(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oktin_engine_free(handle: *mut OktinEngineHandle) {
     unsafe {
-        if !handle.is_null() {
-            drop(Box::from_raw(handle));
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !handle.is_null() {
+                drop(Box::from_raw(handle));
+            }
+        }));
     }
 }
 
@@ -214,6 +305,17 @@ mod tests {
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     0,
+                    16,
+                    0.0,
+                    None,
+                    std::ptr::null_mut()
+                ),
+                -1
+            );
+            assert_eq!(
+                oktin_engine_generate_text(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
                     16,
                     0.0,
                     None,

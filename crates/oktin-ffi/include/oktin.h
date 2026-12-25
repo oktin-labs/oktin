@@ -30,6 +30,15 @@ int32_t oktin_engine_generate(
     void *user_data
 );
 
+int32_t oktin_engine_generate_text(
+    OktinEngineHandle *handle,
+    const char *prompt_utf8,
+    size_t max_tokens,
+    float temperature,
+    oktin_token_cb callback,
+    void *user_data
+);
+
 void oktin_engine_cancel(OktinEngineHandle *handle);
 
 size_t oktin_engine_trim(OktinEngineHandle *handle);

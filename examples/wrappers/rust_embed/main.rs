@@ -15,9 +15,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .zdr_mode(ZdrMode::Strict)
         .build()?;
 
-    let prompt_tokens = engine.tokenizer().encode("Hello from Rust!");
     let cancel = Arc::new(AtomicBool::new(false));
-    let _receipt = engine.generate(&prompt_tokens, &GenerateParams::default(), cancel, |ev| {
+    let _receipt = engine.generate_text("Hello from Rust!", &GenerateParams::default(), cancel, |ev| {
         if let TokenEvent::Delta { text, .. } = ev {
             print!("{text}");
         }

@@ -23,8 +23,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Failed to load model\n");
         return 1;
     }
-    uint32_t prompt[] = {1, 2, 3};
-    int rc = oktin_engine_generate(engine, prompt, 3, 32, 0.0f, on_token, NULL);
+    int rc = oktin_engine_generate_text(
+        engine,
+        "Explain Rust ownership in one sentence.",
+        64,
+        0.0f,
+        on_token,
+        NULL
+    );
     printf("\nGenerated tokens: %d\n", rc);
     oktin_engine_free(engine);
     return rc < 0 ? 1 : 0;

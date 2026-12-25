@@ -161,7 +161,7 @@ fn main() {
     };
 
     let mut cmd = Command::new(&nvcc);
-    cmd.args(["-O3", "--use_fast_math"]);
+    cmd.args(["-O3", "--use_fast_math", "-Xfatbin=-compress-all"]);
     if arch_list.len() == 1 {
         cmd.arg(format!("-arch={}", arch_list[0]));
     } else {

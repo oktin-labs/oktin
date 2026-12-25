@@ -349,6 +349,7 @@ pub fn load_resident_cuda_with_options(
             layers: cpu_layers,
             cfg: cpu_cfg,
             rope,
+            scratch: oktin_core::cpu_engine::CpuDecodeScratch::default(),
         }));
     }
     let _ = engine.warmup_graphs();

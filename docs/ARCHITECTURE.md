@@ -8,8 +8,8 @@ Oktin is a pure, headless LLM inference engine written in Rust with a strict 4-t
 | :--- | :--- | :--- |
 | **Tier 0 — Leaf Foundations** | `oktin-protocol`, `oktin-hw`, `oktin-kv`, `oktin-loader`, `oktin-quant`, `oktin-scheduler`, `oktin-ipc` | Canonical DTOs (`KvMode`, `ZdrMode`, `ZdrPolicy`, `SpeculativeStats`, `TrimLevel`, `ErrorCode`, `DEFAULT_MAX_TOKENS`), hardware probing + power/thermal (`power.rs`) + fallback ladders, KV cache, zero-copy `SafeTensors` (`safetensors.rs`) / `.oktin` loading, quant math, scheduling, IPC framing |
 | **Tier 1 — Backend Contract** | `oktin-backend`, `oktin-tokenizer` | 18-op `ComputeBackend` trait, `HybridCpuOverflow` trait, `SamplingConfig`/`sample_logits`, `CanonicalOp`, Parity Oracle, pure BPE tokenizer |
-| **Tier 2 — Compute Backends** | `oktin-core` (CPU), `oktin-cuda`, `oktin-rocm`, `oktin-metal`, `oktin-vulkan` | SIMD CPU engine (`math_ops.rs`, `cpu_engine/{cpu_pool,cpu_resident}.rs`), modular CUDA (+ `libnvrtc.so` JIT + `MultiSeqKvPool`, zero dep on `oktin-core`), ROCm/HIP (18 ops), Metal MSL (18 ops), FP64-free Vulkan 1.3 (18 SPIR-V shaders) |
-| **Tier 3 — Facade & Surfaces** | `oktin-engine`, `oktin-ffi`, `oktin-daemon`, `sidecars/oktin-edge` | Rust SDK, C-ABI (`oktin.h`), CLI/daemon (`dispatch.rs`, `cli/{bench,cache,doctor,help,launch,models,ops,parity,zdr}.rs`), decoupled OpenAI/Anthropic gateway (`helpers.rs`) |
+| **Tier 2 — Compute Backends** | `oktin-core` (CPU), `oktin-cuda`, `oktin-rocm`, `oktin-metal`, `oktin-vulkan` | SIMD CPU engine (`math_ops.rs`, `cpu_engine/{cpu_pool,cpu_resident}.rs`, `CpuDecodeScratch`), modular CUDA (+ `libnvrtc.so` JIT + `MultiSeqKvPool`, zero dep on `oktin-core`), ROCm/HIP (18 ops), Metal MSL (18 ops), FP64-free Vulkan 1.3 (18 SPIR-V shaders) |
+| **Tier 3 — Facade & Surfaces** | `oktin-engine`, `oktin-ffi`, `oktin-daemon`, `sidecars/oktin-edge` | Rust SDK (`generate`, `generate_text`), C-ABI (8 symbols in `oktin.h`), CLI/daemon (`dispatch.rs`, `cli/{bench,cache,doctor,help,launch,models,ops,parity,zdr}.rs`), decoupled OpenAI/Anthropic gateway (`helpers.rs`) |
 
 ## Where Do I Edit?
 

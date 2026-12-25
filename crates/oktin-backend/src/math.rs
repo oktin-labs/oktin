@@ -44,13 +44,12 @@ pub fn gqa_attention(
     if q.len() < num_heads * head_dim || k_cache.len() < needed_kv || v_cache.len() < needed_kv {
         return vec![0.0f32; num_heads * head_dim];
     }
-    let group_size = (num_heads / num_kv_heads).max(1);
     let scale = 1.0 / (head_dim as f32).sqrt();
     let mut out = vec![0.0f32; num_heads * head_dim];
     let mut scores = vec![0.0f32; seq_len];
 
     for h in 0..num_heads {
-        let kvh = h / group_size;
+        let kvh = (h * num_kv_heads) / num_heads;
         let q_head = &q[h * head_dim..(h + 1) * head_dim];
 
         let mut max_score = f32::NEG_INFINITY;
@@ -69,9 +68,12 @@ pub fn gqa_attention(
         }
 
         let mut sum_exp = 0.0f32;
-        for s in &mut scores {
-            *s = (*s - max_score).exp();
-            sum_exp += *s;
+        if max_score.is_finite() {
+            for s in &mut scores {
+                let e = (*s - max_score).exp();
+                *s = if e.is_finite() { e } else { 0.0 };
+                sum_exp += *s;
+            }
         }
         let inv_sum = if sum_exp > 0.0 && sum_exp.is_finite() {
             1.0 / sum_exp

@@ -137,17 +137,20 @@ pub fn cmd_runs(args: &[String]) {
     let limit: usize = parse_flag_value(args, "--limit")
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
-    let path = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+    let path = if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
         PathBuf::from(xdg).join("oktin").join("runs.jsonl")
     } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
     {
         PathBuf::from(home)
             .join(".local")
-            .join("share")
+            .join("state")
             .join("oktin")
             .join("runs.jsonl")
     } else {
-        std::env::temp_dir().join("oktin-runs.jsonl")
+        eprintln!("No XDG_STATE_HOME or HOME set; cannot locate runs.jsonl.");
+        return;
     };
     let Ok(txt) = std::fs::read_to_string(&path) else {
         println!("No run receipts recorded yet at {}", path.display());

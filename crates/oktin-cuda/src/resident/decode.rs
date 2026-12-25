@@ -20,6 +20,7 @@ impl ResidentCudaEngine {
         pos: usize,
         compute_logits: bool,
     ) -> Result<u32, CudaError> {
+        self.ensure_kv_allocated()?;
         if self.use_cuda_graph {
             if self.cpu_layer_count() == 0 {
                 return self.forward_token_graph(token_id, pos, compute_logits);
@@ -33,7 +34,6 @@ impl ResidentCudaEngine {
                 Err(CudaError::KernelError(rc))
             }
         };
-        self.ensure_kv_allocated()?;
         unsafe {
             oktin_cuda_set_active_stream(self.decode_stream);
         }
@@ -412,12 +412,13 @@ impl ResidentCudaEngine {
                     &mut self.rng_state,
                 ))
             } else {
-                chk(oktin_argmax_sample(
+                chk(oktin_argmax_fast(
                     self.d_logits.as_f32_ptr(),
                     cfg.vocab as i32,
+                    self.d_argmax_vals.as_f32_ptr(),
+                    self.d_argmax_idxs.as_ptr() as *mut u32,
                     self.d_tok_out.as_ptr() as *mut u32,
                 ))?;
-                chk(oktin_cuda_synchronize())?;
 
                 let mut next_tok: u32 = 0;
                 chk(oktin_cuda_memcpy_d2h(
@@ -494,7 +495,7 @@ impl ResidentCudaEngine {
         let new_prefill = effective_prompt.len().saturating_sub(common_len);
         let last_prompt_idx = effective_prompt.len().saturating_sub(1);
         let mut next_tok = 0u32;
-        if new_prefill >= 4 && self.cpu_layer_count() == 0 {
+        if new_prefill >= 4 {
             let Some(tok) = self.prefill_batch_gpu_cancellable(
                 &effective_prompt[common_len..],
                 common_len,

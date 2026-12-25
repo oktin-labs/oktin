@@ -524,7 +524,15 @@ fn read_memory_info() -> MemoryInfo {
     #[cfg(target_os = "linux")]
     {
         if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
-            return parse_proc_meminfo(&contents);
+            let mut info = parse_proc_meminfo(&contents);
+            if let Some(limit_bytes) = crate::profile::detect_cgroup_memory_limit_bytes() {
+                let limit_mb = limit_bytes / (1024 * 1024);
+                if limit_mb > 0 {
+                    info.total_mb = info.total_mb.min(limit_mb);
+                    info.available_mb = info.available_mb.min(info.total_mb);
+                }
+            }
+            return info;
         }
     }
 
@@ -672,6 +680,9 @@ fn detect_simd_features() -> Vec<&'static str> {
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
             features.push("avx512f");
+        }
+        if std::arch::is_x86_feature_detected!("avx512vnni") {
+            features.push("avx512vnni");
         }
         if std::arch::is_x86_feature_detected!("avx2") {
             features.push("avx2");

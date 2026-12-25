@@ -6,7 +6,7 @@ use std::path::Path;
 pub struct BpeTokenizer {
     vocab_to_id: HashMap<String, u32>,
     id_to_vocab: HashMap<u32, String>,
-    merges: HashMap<(String, String), u32>,
+    merges: HashMap<String, u32>,
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
@@ -44,8 +44,12 @@ impl BpeTokenizer {
             .and_then(|v| v.as_object())
             .ok_or_else(|| "missing 'model' in tokenizer.json".to_string())?;
 
-        let mut vocab_to_id = HashMap::new();
-        let mut id_to_vocab = HashMap::new();
+        let vocab_cap = model_obj
+            .get("vocab")
+            .and_then(|v| v.as_object())
+            .map_or(0, |v| v.len());
+        let mut vocab_to_id = HashMap::with_capacity(vocab_cap);
+        let mut id_to_vocab = HashMap::with_capacity(vocab_cap);
 
         if let Some(vocab_obj) = model_obj.get("vocab").and_then(|v| v.as_object()) {
             for (token, id_val) in vocab_obj {
@@ -57,18 +61,30 @@ impl BpeTokenizer {
             }
         }
 
-        let mut merges = HashMap::new();
+        let merges_cap = model_obj
+            .get("merges")
+            .and_then(|v| v.as_array())
+            .map_or(0, |a| a.len());
+        let mut merges = HashMap::with_capacity(merges_cap);
         if let Some(merges_arr) = model_obj.get("merges").and_then(|v| v.as_array()) {
             for (rank, merge_val) in merges_arr.iter().enumerate() {
                 if let Some(s) = merge_val.as_str() {
                     if let Some((a, b)) = s.split_once(' ') {
-                        merges.insert((a.to_string(), b.to_string()), rank as u32);
+                        let mut key = String::with_capacity(a.len() + 1 + b.len());
+                        key.push_str(a);
+                        key.push('\0');
+                        key.push_str(b);
+                        merges.insert(key, rank as u32);
                     }
                 } else if let Some(pair_arr) = merge_val.as_array()
                     && pair_arr.len() == 2
                     && let (Some(a), Some(b)) = (pair_arr[0].as_str(), pair_arr[1].as_str())
                 {
-                    merges.insert((a.to_string(), b.to_string()), rank as u32);
+                    let mut key = String::with_capacity(a.len() + 1 + b.len());
+                    key.push_str(a);
+                    key.push('\0');
+                    key.push_str(b);
+                    merges.insert(key, rank as u32);
                 }
             }
         }
@@ -87,7 +103,8 @@ impl BpeTokenizer {
                         id_to_vocab.insert(id, content.to_string());
                         match content {
                             "<|im_start|>" | "<s>" | "<|begin_of_text|>" => bos_token_id = Some(id),
-                            "<|im_end|>" | "</s>" | "<|end_of_text|>" => eos_token_id = Some(id),
+                            "<|im_end|>" | "<|endoftext|>" | "</s>" | "<|end_of_text|>"
+                            | "<eos>" => eos_token_id = Some(id),
                             "<|pad|>" | "<pad>" => pad_token_id = Some(id),
                             _ => {}
                         }
@@ -156,6 +173,7 @@ impl BpeTokenizer {
             chunks.push(cur);
         }
 
+        let mut pair_key = String::with_capacity(64);
         for word in chunks {
             if let Some(&id) = self.vocab_to_id.get(&word) {
                 tokens.push(id);
@@ -165,22 +183,24 @@ impl BpeTokenizer {
             // Byte/char piece segmentation
             let mut pieces: Vec<String> = word.chars().map(|c| c.to_string()).collect();
             loop {
-                let mut best_pair = None;
+                let mut best_idx = None;
                 let mut best_rank = u32::MAX;
                 for i in 0..pieces.len().saturating_sub(1) {
-                    let pair = (pieces[i].clone(), pieces[i + 1].clone());
-                    if let Some(&rank) = self.merges.get(&pair)
+                    pair_key.clear();
+                    pair_key.push_str(&pieces[i]);
+                    pair_key.push('\0');
+                    pair_key.push_str(&pieces[i + 1]);
+                    if let Some(&rank) = self.merges.get(pair_key.as_str())
                         && rank < best_rank
                     {
                         best_rank = rank;
-                        best_pair = Some((i, pair));
+                        best_idx = Some(i);
                     }
                 }
 
-                if let Some((idx, pair)) = best_pair {
-                    let merged = format!("{}{}", pair.0, pair.1);
-                    pieces.remove(idx + 1);
-                    pieces[idx] = merged;
+                if let Some(idx) = best_idx {
+                    let next = pieces.remove(idx + 1);
+                    pieces[idx].push_str(&next);
                 } else {
                     break;
                 }
@@ -364,5 +384,34 @@ mod tests {
         assert_eq!(tok.encode_special("<s>"), Some(0));
         assert_eq!(tok.encode_special("<missing>"), None);
         assert!(BpeTokenizer::from_json_str("{not valid json").is_err());
+    }
+
+    #[test]
+    fn test_bpe_multistep_merge_and_gpt2_space() {
+        let json_data = r#"{
+            "model": {
+                "vocab": {
+                    "Ġ": 0,
+                    "a": 1,
+                    "b": 2,
+                    "c": 3,
+                    "ab": 4,
+                    "abc": 5,
+                    "Ġa": 6,
+                    "Ġabc": 7
+                },
+                "merges": [
+                    ["Ġ", "a"],
+                    "a b",
+                    "ab c",
+                    "Ġa b",
+                    "Ġab c"
+                ]
+            }
+        }"#;
+        let tok = BpeTokenizer::from_json_str(json_data).expect("parse");
+        let enc = tok.encode("abc a");
+        assert_eq!(enc, vec![5, 6]);
+        assert_eq!(tok.decode(&enc), "abc a");
     }
 }

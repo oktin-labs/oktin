@@ -486,13 +486,30 @@ impl IpcClient {
     }
 
     pub fn read_line(&mut self) -> Result<Option<String>, IpcError> {
-        let mut buf = String::new();
-        let bytes = self.reader.read_line(&mut buf)?;
-        if bytes == 0 {
-            return Ok(None);
-        }
-        Ok(Some(buf.trim_end_matches(['\r', '\n']).to_string()))
+        read_bounded_ipc_line(&mut self.reader, MAX_IPC_FRAME_BYTES)
     }
+}
+
+/// Maximum allowed NDJSON IPC frame size (32 MiB) to prevent unbounded memory allocation.
+pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_bounded_ipc_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, IpcError> {
+    let mut buf = String::new();
+    let bytes = io::Read::take(reader, max_bytes as u64 + 1).read_line(&mut buf)?;
+    if bytes == 0 {
+        return Ok(None);
+    }
+    if bytes > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC frame exceeds maximum allowed size",
+        )
+        .into());
+    }
+    Ok(Some(buf.trim_end_matches(['\r', '\n']).to_string()))
 }
 
 pub fn escape_json(input: &str) -> String {
@@ -664,5 +681,15 @@ mod tests {
 
         let mut huge_reader = &b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"[..];
         assert!(read_bounded_line(&mut huge_reader, 16).is_err());
+
+        let mut frame_ok = BufReader::new(&b"{\"ok\":true}\n"[..]);
+        assert_eq!(
+            read_bounded_ipc_line(&mut frame_ok, 64)
+                .expect("ok")
+                .as_deref(),
+            Some("{\"ok\":true}")
+        );
+        let mut frame_big = BufReader::new(&b"0123456789abcdef\n"[..]);
+        assert!(read_bounded_ipc_line(&mut frame_big, 8).is_err());
     }
 }

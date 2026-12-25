@@ -30,6 +30,16 @@ impl SafeTensorsLoader {
                 let mut shard_paths = Vec::new();
                 for val in weight_map.values() {
                     if let Some(fname) = val.as_str() {
+                        let mut comps = Path::new(fname).components();
+                        let valid_single_file = matches!(
+                            (comps.next(), comps.next()),
+                            (Some(std::path::Component::Normal(_)), None)
+                        );
+                        if !valid_single_file {
+                            return Err(LoaderError::InvalidFormat(format!(
+                                "invalid shard filename in weight_map (path traversal blocked): {fname}"
+                            )));
+                        }
                         let p = parent.join(fname);
                         if !shard_paths.contains(&p) {
                             shard_paths.push(p);
@@ -64,9 +74,17 @@ impl SafeTensorsLoader {
                     expected_min: 8,
                 });
             }
-            let header_len = u64::from_le_bytes([
+            const MAX_SAFETENSORS_HEADER_BYTES: usize = 100 * 1024 * 1024;
+            let header_len_u64 = u64::from_le_bytes([
                 mmap[0], mmap[1], mmap[2], mmap[3], mmap[4], mmap[5], mmap[6], mmap[7],
-            ]) as usize;
+            ]);
+            let header_len = usize::try_from(header_len_u64)
+                .map_err(|_| LoaderError::InvalidFormat("header_len overflow".to_string()))?;
+            if header_len > MAX_SAFETENSORS_HEADER_BYTES {
+                return Err(LoaderError::InvalidFormat(
+                    "safetensors header_len exceeds 100 MiB safety cap".to_string(),
+                ));
+            }
             let data_base = 8usize
                 .checked_add(header_len)
                 .ok_or_else(|| LoaderError::InvalidFormat("header_len overflow".to_string()))?;

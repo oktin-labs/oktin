@@ -176,7 +176,8 @@ impl QuantizedPayload {
                 }
                 let scale = f32::from_le_bytes(bytes[1..5].try_into().ok()?);
                 let len = u32::from_le_bytes(bytes[5..9].try_into().ok()?) as usize;
-                let slice = bytes.get(9..9 + len)?;
+                let end = 9usize.checked_add(len)?;
+                let slice = bytes.get(9..end)?;
                 let data = slice.iter().map(|&b| b as i8).collect();
                 Some(QuantizedPayload::Q8 { scale, data })
             }
@@ -187,7 +188,11 @@ impl QuantizedPayload {
                 let scale = f32::from_le_bytes(bytes[1..5].try_into().ok()?);
                 let len = u32::from_le_bytes(bytes[5..9].try_into().ok()?) as usize;
                 let plen = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
-                let packed = bytes.get(13..13 + plen)?.to_vec();
+                if plen != len.div_ceil(2) {
+                    return None;
+                }
+                let end = 13usize.checked_add(plen)?;
+                let packed = bytes.get(13..end)?.to_vec();
                 Some(QuantizedPayload::Q4 { scale, len, packed })
             }
             _ => None,
@@ -422,6 +427,7 @@ impl KvCacheManager {
                         self.stats.cached_tokens_served += tok_count as u64;
                         cached_tokens += tok_count;
                     } else {
+                        self.blocks.remove(&hash);
                         self.stats.misses += 1;
                         break;
                     }
@@ -704,10 +710,22 @@ impl KvCacheManager {
     }
 
     fn write_cold_block(&self, hash: u64, bytes: &[u8]) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let Some(path) = self.cold_path(hash) else {
             return false;
         };
-        fs::write(path, bytes).is_ok()
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("kv.{}.{seq}.tmp", std::process::id()));
+        if fs::write(&tmp, bytes).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        true
     }
 
     fn read_cold_block(&self, hash: u64) -> Option<QuantizedPayload> {
@@ -743,11 +761,16 @@ fn fnv1a_mix_u32(mut state: u64, val: u32) -> u64 {
 }
 
 fn sha256_seed(tenant_id: Option<&str>, model_id: &str) -> [u8; 32] {
-    let mut input = Vec::new();
-    if let Some(t) = tenant_id {
-        input.extend_from_slice(t.as_bytes());
+    let mut input = Vec::with_capacity(tenant_id.map_or(0, str::len) + model_id.len() + 18);
+    match tenant_id {
+        None => input.push(0x00),
+        Some(t) => {
+            input.push(0x01);
+            input.extend_from_slice(&(t.len() as u64).to_le_bytes());
+            input.extend_from_slice(t.as_bytes());
+        }
     }
-    input.push(0xff);
+    input.extend_from_slice(&(model_id.len() as u64).to_le_bytes());
     input.extend_from_slice(model_id.as_bytes());
     sha256(&input)
 }

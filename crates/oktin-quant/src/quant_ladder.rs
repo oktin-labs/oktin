@@ -237,7 +237,7 @@ pub fn quantize_block(tier: QuantTier, src: &[f32; LADDER_GROUP_SIZE]) -> Vec<u8
         // Exact zero block across all tiers (prevents mid-riser Q2/Q3 from decoding to non-zero).
         return vec![0u8; tier.block_bytes()];
     }
-    let scale = max_abs;
+    let scale = max_abs.min(65504.0);
     let scale_f16 = f32_to_f16_bits(scale);
     let eff_scale = f16_bits_to_f32(scale_f16);
     let eff_scale = if eff_scale.is_finite() {

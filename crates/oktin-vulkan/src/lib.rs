@@ -725,7 +725,7 @@ mod runtime {
         pub embed_table: Vec<Vec<f32>>,
         pub layers: Vec<VulkanTransformerLayer>,
         pub final_norm: Vec<f32>,
-        pub lm_head: VulkanResidentWeight,
+        pub lm_head: Option<VulkanResidentWeight>,
         pub num_heads: usize,
         pub num_kv_heads: usize,
         pub head_dim: usize,
@@ -823,7 +823,11 @@ mod runtime {
                 .device
                 .rmsnorm_f32(&h, &self.final_norm, self.rms_eps)?;
             self.seq_pos = seq_len;
-            self.device.q4_g64_gemv_resident(&self.lm_head, &final_h)
+            let lm_head = self
+                .lm_head
+                .as_ref()
+                .ok_or_else(|| VulkanError::DriverError("lm_head freed".to_string()))?;
+            self.device.q4_g64_gemv_resident(lm_head, &final_h)
         }
     }
 
@@ -880,9 +884,20 @@ mod runtime {
                 .chain(self.v_caches.iter())
                 .map(|v| (v.len() * 4) as u64)
                 .sum();
+            let weights_bytes: u64 = self
+                .layers
+                .iter()
+                .flat_map(|l| {
+                    [
+                        &l.q_w, &l.k_w, &l.v_w, &l.o_w, &l.gate_w, &l.up_w, &l.down_w,
+                    ]
+                })
+                .chain(self.lm_head.iter())
+                .map(|w| w.w_bytes + w.s_bytes)
+                .sum();
             oktin_backend::BackendStats {
                 active_kv_bytes,
-                weights_bytes: 0,
+                weights_bytes,
                 gpu_layers: self.layers.len(),
                 cpu_layers: 0,
             }
@@ -891,6 +906,9 @@ mod runtime {
 
     impl Drop for VulkanTransformerModel {
         fn drop(&mut self) {
+            if let Some(lm) = self.lm_head.take() {
+                self.device.free_resident_weight(lm);
+            }
             for layer in self.layers.drain(..) {
                 self.device.free_resident_weight(layer.q_w);
                 self.device.free_resident_weight(layer.k_w);
