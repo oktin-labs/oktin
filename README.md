@@ -1,5 +1,5 @@
 <p>
-  <img src="assets/oktin-banner.svg" width="100%" alt="Oktin — Pure Rust LLM Inference Engine" />
+  <img src="assets/oktin-banner.svg" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
 </p>
 
 # Oktin
@@ -27,13 +27,20 @@ Think of Oktin as the **quiet engine under the hood**. It does one job well: ope
 
 ## Why People Choose Oktin
 
-- **Tiny & clutter-free:** Only `30` crates total (**1.50 MiB** CUDA+NVRTC / **1.13 MiB** CPU-only). Nothing extra runs in the background.
-- **No file conversion:** Download a Hugging Face `SafeTensors` model and run it right away — no GGUF conversion needed. Optional `.oktin` cache makes restarts faster (`--verify-cache` checks file integrity).
+- **Tiny & clutter-free:** Only `30` crates total (**1.50 MiB** CUDA+NVRTC binary that dynamically loads your host NVIDIA driver, **1.13 MiB** CPU-only). Nothing extra runs in the background.
+- **No file conversion:** Download standard decoder-only Hugging Face `SafeTensors` models (Llama, Qwen2/2.5, Mistral, Gemma-style) and run them right away — no GGUF conversion needed. Pre-quantized packed checkpoints (`AWQ`/`GPTQ`), `PEFT`/LoRA adapters, vision/diffusion models, and custom `auto_map` Python code are outside scope. Optional `.oktin` cache makes restarts faster (`--verify-cache` checks file integrity).
 - **Gentle on your laptop:** Automatically saves memory (`2-bit` to `8-bit` weights + compressed KV cache) and lowers its own priority when your computer gets busy or warm so your browser, music, and IDE stay smooth.
 - **Private by default:** Talks over a private local socket (`0700` folder / `0600` file) with no open internet ports. Nothing you type is saved, logged, or sent anywhere.
 - **Free for any use:** Dual-licensed under **`Apache-2.0 OR MIT`** — free for personal, school, or commercial projects.
 
 *The engine runtime is pure Rust. GPU kernels are written directly in native GPU languages (`CUDA`, `HIP`, `Metal`, `Vulkan`).*
+
+---
+
+### Scope (What Oktin Is — and Isn't)
+
+- **Is:** A single-node, embeddable headless LLM inference engine for standard decoder-only `SafeTensors` text-generation models (Rust runtime + native GPU kernels).
+- **Isn't:** A distributed multi-node cluster server (like `vLLM`/`SGLang` at datacenter scale), a chat UI/agent app, or a model training/fine-tuning framework.
 
 ---
 
@@ -101,7 +108,10 @@ Learn more: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/ZDR_POLICY.
 ### Run a Local OpenAI / Anthropic-Compatible API (`oktin-edge`)
 
 ```bash
+# Terminal 1: start the Oktin inference daemon
 oktin serve --model qwen2.5-3b-instruct --device auto --quant q4
+
+# Terminal 2: start the local OpenAI/Anthropic HTTP gateway
 oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 ```
 

@@ -7,16 +7,23 @@ Submitted upstream entry for [`huggingface/huggingface.js`](https://github.com/h
 
 ## Highlights
 
-- **Direct SafeTensors loading:** Pulls and runs Hugging Face `SafeTensors` checkpoints (single or sharded) with no GGUF conversion step.
+- **Direct SafeTensors loading:** Pulls and runs standard decoder-only Hugging Face `SafeTensors` checkpoints (single or sharded) with no GGUF conversion step. Pre-quantized packed checkpoints (`AWQ`/`GPTQ`), `PEFT` adapters, and custom `auto_map` Python code are excluded.
 - **CLI one-liner:** `oktin run <owner/repo> "<prompt>"` auto-pulls and runs the model on the best detected backend.
-- **Pure headless engine:** `1.50 MiB` CUDA+NVRTC / `1.13 MiB` CPU-only Rust binary (`30` crates total) with zero chat UI, Python, Docker, or agent bloat.
+- **Headless engine:** `1.50 MiB` CUDA+NVRTC (dynamically loads host NVIDIA driver) / `1.13 MiB` CPU-only Rust binary (`30` crates total) with zero chat UI, Python, Docker, or agent bloat.
 - **Permissive license:** Dual-licensed under `Apache-2.0 OR MIT`.
 
 ## Submitted Snippet (`packages/tasks/src/local-apps.ts`)
 
 ```ts
 function isOktinModel(model: ModelData): boolean {
-	return isTransformersModel(model) && model.tags.includes("safetensors") && model.pipeline_tag === "text-generation";
+	return (
+		isTransformersModel(model) &&
+		model.tags.includes("safetensors") &&
+		model.pipeline_tag === "text-generation" &&
+		!model.config?.quantization_config &&
+		!model.config?.auto_map &&
+		!model.config?.peft
+	);
 }
 
 const snippetOktin = (model: ModelData): LocalAppSnippet[] => [
@@ -32,9 +39,9 @@ const snippetOktin = (model: ModelData): LocalAppSnippet[] => [
 		title: "Start local OpenAI-compatible API",
 		setup: "curl -fsSL https://raw.githubusercontent.com/oktin-labs/oktin/main/install.sh | bash",
 		content: [
-			`oktin serve --model ${model.id} --device auto --quant q4`,
-			"oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback",
-		].join("\n"),
+			`# Terminal 1: start the Oktin inference daemon\noktin serve --model ${model.id} --device auto --quant q4`,
+			"# Terminal 2: start the local OpenAI/Anthropic HTTP gateway\noktin-edge --bind 127.0.0.1:8080 --no-auth-loopback",
+		],
 	},
 ];
 
