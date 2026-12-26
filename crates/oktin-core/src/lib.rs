@@ -219,6 +219,14 @@ pub(crate) fn dot_bf16_4rows(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_engine::has_aarch64_neon() {
+            // SAFETY: NEON detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
+            unsafe { dot_bf16_4rows_neon(data, r0, in_dim, vec, out4) };
+            return;
+        }
+    }
     let stride = in_dim * 2;
     for (k, dst) in out4.iter_mut().enumerate() {
         let off = (r0 + k) * stride;
@@ -316,6 +324,138 @@ unsafe fn dot_f32_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
         }
 
         let mut sum = _mm512_reduce_add_ps(acc);
+        while i < n {
+            let b_off = i * 4;
+            let w = f32::from_le_bytes([
+                row_bytes[b_off],
+                row_bytes[b_off + 1],
+                row_bytes[b_off + 2],
+                row_bytes[b_off + 3],
+            ]);
+            sum += w * *vec_ptr.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_bf16_f32_neon(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = vec.len().min(row_bytes.len() / 2);
+        let mut i = 0usize;
+        let mut acc = vdupq_n_f32(0.0);
+        let raw_ptr = row_bytes.as_ptr();
+        let vec_ptr = vec.as_ptr();
+
+        while i + 4 <= n {
+            let bytes = vld1_u8(raw_ptr.add(i * 2));
+            let halfs = vreinterpret_u16_u8(bytes);
+            let ints = vmovl_u16(halfs);
+            let shifted = vshlq_n_u32::<16>(ints);
+            let w_ps = vreinterpretq_f32_u32(shifted);
+            let v_ps = vld1q_f32(vec_ptr.add(i));
+            acc = vfmaq_f32(acc, w_ps, v_ps);
+            i += 4;
+        }
+
+        let mut sum = vaddvq_f32(acc);
+        while i < n {
+            let b0 = *raw_ptr.add(i * 2);
+            let b1 = *raw_ptr.add(i * 2 + 1);
+            sum += bf16_to_f32(u16::from_le_bytes([b0, b1])) * *vec_ptr.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_bf16_4rows_neon(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    vec: &[f32],
+    out4: &mut [f32; 4],
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let stride = in_dim * 2;
+        let base = data.as_ptr();
+        let p0 = base.add(r0 * stride);
+        let p1 = base.add((r0 + 1) * stride);
+        let p2 = base.add((r0 + 2) * stride);
+        let p3 = base.add((r0 + 3) * stride);
+        let vp = vec.as_ptr();
+        let n = vec.len().min(in_dim);
+        let mut i = 0usize;
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut a1 = vdupq_n_f32(0.0);
+        let mut a2 = vdupq_n_f32(0.0);
+        let mut a3 = vdupq_n_f32(0.0);
+
+        while i + 4 <= n {
+            let v_ps = vld1q_f32(vp.add(i));
+            let w0 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
+                vld1_u8(p0.add(i * 2)),
+            ))));
+            let w1 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
+                vld1_u8(p1.add(i * 2)),
+            ))));
+            let w2 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
+                vld1_u8(p2.add(i * 2)),
+            ))));
+            let w3 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
+                vld1_u8(p3.add(i * 2)),
+            ))));
+            a0 = vfmaq_f32(a0, w0, v_ps);
+            a1 = vfmaq_f32(a1, w1, v_ps);
+            a2 = vfmaq_f32(a2, w2, v_ps);
+            a3 = vfmaq_f32(a3, w3, v_ps);
+            i += 4;
+        }
+
+        let mut s = [
+            vaddvq_f32(a0),
+            vaddvq_f32(a1),
+            vaddvq_f32(a2),
+            vaddvq_f32(a3),
+        ];
+        let ptrs = [p0, p1, p2, p3];
+        while i < n {
+            let xv = *vp.add(i);
+            for k in 0..4 {
+                let p = ptrs[k];
+                s[k] += bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)])) * xv;
+            }
+            i += 1;
+        }
+        *out4 = s;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_f32_neon(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = vec.len().min(row_bytes.len() / 4);
+        let mut i = 0usize;
+        let mut acc = vdupq_n_f32(0.0);
+        let raw_ptr = row_bytes.as_ptr();
+        let vec_ptr = vec.as_ptr();
+
+        while i + 4 <= n {
+            let w_ps = vreinterpretq_f32_u8(vld1q_u8(raw_ptr.add(i * 4)));
+            let v_ps = vld1q_f32(vec_ptr.add(i));
+            acc = vfmaq_f32(acc, w_ps, v_ps);
+            i += 4;
+        }
+
+        let mut sum = vaddvq_f32(acc);
         while i < n {
             let b_off = i * 4;
             let w = f32::from_le_bytes([

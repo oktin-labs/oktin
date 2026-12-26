@@ -381,9 +381,15 @@ pub fn calculate_budget_with_policy(
 
     match mode {
         ExecutionMode::SharedDevice => {
-            // Base physical RAM reserve for OS & applications: 25% of RAM or 4096 MB.
+            // Base physical RAM reserve for OS & applications:
+            // - On SBCs / small systems (<= 8 GiB): 25% clamped to [512, 2048] MiB so 4 GiB boards stay usable.
+            // - On larger machines (> 8 GiB): 25% with a 4096 MiB floor.
             let quarter_ram = memory.total_mb / 4;
-            let base_reserved_os = quarter_ram.max(4096).min(memory.total_mb);
+            let base_reserved_os = if memory.total_mb <= 8192 {
+                quarter_ram.clamp(512, 2048).min(memory.total_mb)
+            } else {
+                quarter_ram.max(4096).min(memory.total_mb)
+            };
 
             // Adaptive OS reserve with optional RuntimePolicy override.
             let reserved_os_mb = if let Some(explicit) = policy.os_reserve_mb {
@@ -804,6 +810,49 @@ mod tests {
         assert_eq!(budget2.hot_ram_budget_mb, 869);
         assert_eq!(budget2.spill_swap_budget_mb, 1_000);
         assert!(!budget2.is_degraded);
+    }
+
+    #[test]
+    fn test_calculate_budget_sbc_4gb_rpi4() {
+        let mem = MemoryInfo {
+            total_mb: 4096,
+            available_mb: 3200,
+            swap_total_mb: 256,
+            swap_free_mb: 100,
+        };
+        let budget = calculate_budget(&mem, 4, ExecutionMode::SharedDevice);
+        assert_eq!(budget.reserved_os_mb, 1024);
+        assert_eq!(budget.hot_ram_budget_mb, 2176);
+        assert_eq!(budget.thread_budget, 3);
+        assert!(!budget.is_degraded);
+    }
+
+    #[test]
+    fn test_calculate_budget_sbc_8gb_rpi5() {
+        let mem = MemoryInfo {
+            total_mb: 8192,
+            available_mb: 6500,
+            swap_total_mb: 512,
+            swap_free_mb: 512,
+        };
+        let budget = calculate_budget(&mem, 4, ExecutionMode::SharedDevice);
+        assert_eq!(budget.reserved_os_mb, 2048);
+        assert_eq!(budget.hot_ram_budget_mb, 4452);
+        assert!(!budget.is_degraded);
+    }
+
+    #[test]
+    fn test_calculate_budget_sbc_2gb() {
+        let mem = MemoryInfo {
+            total_mb: 2048,
+            available_mb: 1500,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        };
+        let budget = calculate_budget(&mem, 4, ExecutionMode::SharedDevice);
+        assert_eq!(budget.reserved_os_mb, 512);
+        assert_eq!(budget.hot_ram_budget_mb, 988);
+        assert!(!budget.is_degraded);
     }
 
     #[test]

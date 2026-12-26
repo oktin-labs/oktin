@@ -28,9 +28,9 @@ Think of Oktin as the **quiet engine under the hood**. It does one job well: ope
 ## Why People Choose Oktin
 
 - **Tiny & clutter-free:** Only `30` crates total (**1.50 MiB** CUDA+NVRTC binary that dynamically loads your host NVIDIA driver, **1.13 MiB** CPU-only). Nothing extra runs in the background.
-- **No file conversion:** Download standard decoder-only Hugging Face `SafeTensors` models (Llama, Qwen2/2.5, Mistral, Gemma-style) and run them right away — no GGUF conversion needed. Pre-quantized packed checkpoints (`AWQ`/`GPTQ`), `PEFT`/LoRA adapters, vision/diffusion models, and custom `auto_map` Python code are outside scope. Optional `.oktin` cache makes restarts faster (`--verify-cache` checks file integrity).
+- **No file conversion:** Download standard decoder-only Hugging Face `SafeTensors` models (Llama, Qwen2/2.5, Mistral, Gemma-style) and memory-map (`mmap`) them directly — no GGUF conversion needed, and no duplicate converted weight copies wasting disk space. Pre-quantized packed checkpoints (`AWQ`/`GPTQ`), `PEFT`/LoRA adapters, vision/diffusion models, and custom `auto_map` Python code are outside scope. Optional `.oktin` cache makes restarts faster (`--verify-cache` checks file integrity).
 - **Gentle on your laptop:** Automatically saves memory (`2-bit` to `8-bit` weights + compressed KV cache) and lowers its own priority when your computer gets busy or warm so your browser, music, and IDE stay smooth.
-- **Private by default:** Talks over a private local socket (`0700` folder / `0600` file) with no open internet ports. Nothing you type is saved, logged, or sent anywhere.
+- **Private by default:** Talks over a private local socket (`0700` folder / `0600` file) with no open internet ports. Local inference already keeps prompts off external servers, and ZDR prevents local disk/HTTP gateway logging, chat history, and `.kv` spill files by default.
 - **Free for any use:** Dual-licensed under **`Apache-2.0 OR MIT`** — free for personal, school, or commercial projects.
 
 *The engine runtime is pure Rust. GPU kernels are written directly in native GPU languages (`CUDA`, `HIP`, `Metal`, `Vulkan`).*
@@ -101,7 +101,7 @@ oktin help serve                       # see options for any command
 
 Other commands: `serve`/`up`, `list`/`ls`, `ps`, `show`, `stop`/`unload`, `rm [--cache]`, `trim`, `mode <auto|shared|dedicated>`, `tune`, `eval-kl`, `calibrate`, `launch`, `status`, `health`, `monitor`/`top`, `metrics`, `cache`, `schema`.
 
-**Private by default (Zero Data Retention):** Oktin starts in `--zdr-mode strict` (no `.kv` disk files, no `runs.jsonl` log, no shared cache between requests, memory wiped after use). Set `OKTIN_OFFLINE=1` to block all downloads.
+**Private by default (Zero Data Retention):** Local inference already keeps prompts off external servers; Oktin's `--zdr-mode strict` default governs local disk, RAM, and `oktin-edge` HTTP gateway retention (no `.kv` disk files, no `runs.jsonl` log, no shared cache between requests, memory wiped after use). Set `OKTIN_OFFLINE=1` to block all downloads.
 
 Learn more: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/ZDR_POLICY.md`](docs/ZDR_POLICY.md) · [`docs/REPRODUCIBILITY.md`](docs/REPRODUCIBILITY.md) · [`docs/EMBEDDER_GUIDE.md`](docs/EMBEDDER_GUIDE.md) · [`docs/HF_LOCAL_APPS.md`](docs/HF_LOCAL_APPS.md) · [`examples/wrappers/`](examples/wrappers/)
 
@@ -172,7 +172,7 @@ Every layer only depends on layers below it (enforced automatically by [`crates/
 
 | Backend | Crate | Status |
 | :--- | :--- | :--- |
-| **CPU (SIMD + scalar)** | `oktin-core` | Implemented, tested, **hardware-validated** (`x86_64` AVX-512/AVX2) |
+| **CPU (SIMD + scalar)** | `oktin-core` | Implemented, tested, **hardware-validated** (`x86_64` AVX-512/AVX2); CI-compiled for `aarch64` with runtime NEON/dotprod dispatch, awaiting physical ARM64 receipt |
 | **NVIDIA CUDA** | `oktin-cuda` | Implemented, tested, **hardware-validated** (`RTX 3050 Laptop GPU`, `Q4_G64`, `k8v4`) |
 | **Vulkan 1.3** | `oktin-vulkan` | Implemented, compiled (`--features vulkan`), 18/18 FP64-free SPIR-V shaders validated (`glslangValidator`), live Vulkan 1.3 parity tested |
 | **AMD ROCm / HIP** | `oktin-rocm` | Implemented, compiled, Parity Oracle tested; awaiting physical AMD GPU receipt |
@@ -196,6 +196,18 @@ Every layer only depends on layers below it (enforced automatically by [`crates/
 - **Cooler laptops by default (`cudaDeviceScheduleBlockingSync`):** Stops CUDA from burning a CPU core while waiting for the GPU (`-13 °C to -27 °C` CPU temp). Power users on dedicated servers can opt into spin-wait with `OKTIN_CUDA_SPIN=1`.
 - **Faster prompt reading (Mini-LLM-BLAS, zero `cuBLAS`):** INT8 `__dp4a` double-buffered SMEM Q4_G64 prefill (`M >= 32`) is **1.86×–4.80× faster** (up to **9.25 TF/s** on 4 GiB laptop GPU; parity `1.79e-7..2.98e-7`), and BF16 tiled prefill (`M > 64`) is **1.45×–1.73× faster**.
 - **Release file sizes:** `oktin` CPU-only **1,183,696 B** (`1.13 MiB`, bit-for-bit reproducible), `oktin` CUDA+NVRTC **1,578,688 B** (`1.50 MiB`, `<= 1.8 MiB` gate), `oktin-edge` **476,024 B** (`465 KiB`), `liboktin_ffi.so` **791,200 B** (`773 KiB`), `30` crates total.
+
+### CPU-Only Small Models (`v0.1.3`, `Intel Core i5-11400H` 6C/12T, AVX-512 VNNI, 9 threads, Q4, 3-run median)
+
+| Model | `p50` TTFT | `p99` TTFT | Median Decode | Power (Efficiency) |
+| :--- | ---: | ---: | ---: | ---: |
+| `smollm2-360m-instruct` | **`87.02 ms`** | `90.29 ms` | **`75.10 tok/s`** | `10.53 W` (`7.13 tok/s/W`) |
+| `qwen2.5-0.5b-instruct` | **`81.27 ms`** | `86.93 ms` | **`73.87 tok/s`** | `5.39 W` (`13.70 tok/s/W`) |
+| `qwen2.5-coder-1.5b` | **`266.09 ms`** | `266.21 ms` | **`19.12 tok/s`** | `5.45 W` (`3.51 tok/s/W`) |
+
+Reproduce with: `oktin bench --model <name> --device cpu --quant q4 --runs 3 --json`.
+
+*Honesty note: non-AVX-512 `x86_64` and ARM64 CPUs will differ; community [Benchmark Receipts](.github/ISSUE_TEMPLATE/benchmark_receipt.yml) are welcome.*
 
 ---
 
