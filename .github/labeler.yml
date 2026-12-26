@@ -42,6 +42,14 @@
   - changed-files:
       - any-glob-to-any-file: ["SECURITY.md", "docs/ZDR_POLICY.md", "fuzz/**", "deny.toml"]
 
+"area: supply-chain":
+  - changed-files:
+      - any-glob-to-any-file: ["scripts/generate_sbom.py", "docs/REPRODUCIBILITY.md", "install.sh", "install.ps1", ".github/workflows/release-assets.yml"]
+
+"area: thermal-governor":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/oktin-hw/src/governor.rs"]
+
 documentation:
   - changed-files:
       - any-glob-to-any-file: ["*.md", "docs/**", "assets/**"]
