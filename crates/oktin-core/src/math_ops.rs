@@ -12,6 +12,12 @@ pub(crate) fn dot_bf16_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
             return unsafe { dot_bf16_f32_avx2(row_bytes, vec) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return unsafe { dot_bf16_f32_neon(row_bytes, vec) };
+        }
+    }
     let mut sum = 0.0f32;
     for (c, &v) in row_bytes.as_chunks::<2>().0.iter().zip(vec.iter()) {
         sum += bf16_to_f32(u16::from_le_bytes([c[0], c[1]])) * v;
@@ -29,6 +35,12 @@ pub(crate) fn dot_f32_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             return unsafe { dot_f32_f32_avx2(row_bytes, vec) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return unsafe { dot_f32_f32_neon(row_bytes, vec) };
         }
     }
     let mut sum = 0.0f32;

@@ -4,6 +4,10 @@
 
 If you *want* faster repeated prompts or timing logs, you must turn them on yourself.
 
+## Why Does a Local Engine Need ZDR?
+
+By itself, local inference already keeps your prompts off external servers. ZDR in Oktin specifically governs **local disk, RAM, and HTTP gateway (`oktin-edge`) retention** — preventing silent request logs, chat histories, telemetry, `.kv` disk spill files, or cross-request prefix cache reuse by default. You can verify the active posture at any time with `oktin zdr --check --json`.
+
 ## Privacy Modes (`oktin_protocol::ZdrMode`)
 
 | Feature | `strict` (Default) | `ephemeral` (Extra Strict) | `standard` (Opt-In) |

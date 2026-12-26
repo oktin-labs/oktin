@@ -57,12 +57,17 @@ impl PreparedInput {
 
     pub fn new(x: Vec<f32>) -> Self {
         #[cfg(target_arch = "x86_64")]
-        let use_vnni = has_avx512_vnni();
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_vnni = false;
+        let use_q8 = has_avx512_vnni();
+        #[cfg(target_arch = "aarch64")]
+        let use_q8 = has_aarch64_dotprod();
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let use_q8 = false;
+
         #[cfg(target_arch = "x86_64")]
-        let use_eo = !use_vnni && (has_avx512f() || has_avx2_fma());
-        #[cfg(not(target_arch = "x86_64"))]
+        let use_eo = !use_q8 && (has_avx512f() || has_avx2_fma());
+        #[cfg(target_arch = "aarch64")]
+        let use_eo = !use_q8 && has_aarch64_neon();
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let use_eo = false;
 
         let (even, odd) = if use_eo {
@@ -78,7 +83,7 @@ impl PreparedInput {
             (Vec::new(), Vec::new())
         };
 
-        let (q8_eo, q8_scales, q8_bias) = if use_vnni {
+        let (q8_eo, q8_scales, q8_bias) = if use_q8 {
             let n_groups = x.len() / Q4_GROUP_SIZE;
             let mut q8_eo = vec![0i8; n_groups * Q4_GROUP_SIZE];
             let mut q8_scales = vec![0.0f32; n_groups];
@@ -152,6 +157,112 @@ pub(crate) fn has_avx512f() -> bool {
             false
         }
     })
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn has_aarch64_dotprod() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::arch::is_aarch64_feature_detected!("dotprod"))
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn has_aarch64_neon() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::arch::is_aarch64_feature_detected!("neon"))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q4_g64_aarch64_dotprod(
+    packed: &[u8],
+    scales: &[f32],
+    q8_eo: &[i8],
+    q8_scales: &[f32],
+) -> f32 {
+    unsafe {
+        use std::arch::aarch64::{
+            vaddvq_s32, vandq_u8, vdotq_s32, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vld1q_s8,
+            vld1q_u8, vreinterpretq_s8_u8, vshrq_n_u8, vsubq_s8,
+        };
+        let mask_lo = vdupq_n_u8(0x0F);
+        let bias = vdupq_n_s8(8);
+        let mut total = 0.0f32;
+        for (g, (&sw, &sx)) in scales.iter().zip(q8_scales.iter()).enumerate() {
+            if sx == 0.0 {
+                continue;
+            }
+            let p_base = g * 32;
+            let q_base = g * Q4_GROUP_SIZE;
+            let p0 = vld1q_u8(packed.as_ptr().add(p_base));
+            let p1 = vld1q_u8(packed.as_ptr().add(p_base + 16));
+            let e0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p0, mask_lo)), bias);
+            let e1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p1, mask_lo)), bias);
+            let o0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(p0)), bias);
+            let o1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(p1)), bias);
+            let x_ptr = q8_eo.as_ptr().add(q_base);
+            let mut acc = vdupq_n_s32(0);
+            acc = vdotq_s32(acc, e0, vld1q_s8(x_ptr));
+            acc = vdotq_s32(acc, e1, vld1q_s8(x_ptr.add(16)));
+            acc = vdotq_s32(acc, o0, vld1q_s8(x_ptr.add(32)));
+            acc = vdotq_s32(acc, o1, vld1q_s8(x_ptr.add(48)));
+            total += (vaddvq_s32(acc) as f32) * (sw * sx);
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q4_g64_aarch64_neon(packed: &[u8], scales: &[f32], even: &[f32], odd: &[f32]) -> f32 {
+    unsafe {
+        use std::arch::aarch64::{
+            vaddvq_f32, vandq_u8, vcvtq_f32_u32, vdupq_n_f32, vdupq_n_u8, vfmaq_f32, vget_high_u8,
+            vget_high_u16, vget_low_u8, vget_low_u16, vld1q_f32, vld1q_u8, vmovl_u8, vmovl_u16,
+            vshrq_n_u8, vsubq_f32,
+        };
+        let mask_lo = vdupq_n_u8(0x0F);
+        let bias = vdupq_n_f32(8.0);
+        let mut total = 0.0f32;
+        for (g, &scale) in scales.iter().enumerate() {
+            let p_base = g * 32;
+            let f_base = g * 32;
+            let mut acc = vdupq_n_f32(0.0);
+            for half in 0..2 {
+                let p = vld1q_u8(packed.as_ptr().add(p_base + half * 16));
+                let lo_u8 = vandq_u8(p, mask_lo);
+                let hi_u8 = vshrq_n_u8::<4>(p);
+                let e_ptr = even.as_ptr().add(f_base + half * 16);
+                let o_ptr = odd.as_ptr().add(f_base + half * 16);
+
+                let lo0_16 = vmovl_u8(vget_low_u8(lo_u8));
+                let lo1_16 = vmovl_u8(vget_high_u8(lo_u8));
+                let hi0_16 = vmovl_u8(vget_low_u8(hi_u8));
+                let hi1_16 = vmovl_u8(vget_high_u8(hi_u8));
+
+                let e0 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo0_16))), bias);
+                let e1 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo0_16))), bias);
+                let e2 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo1_16))), bias);
+                let e3 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo1_16))), bias);
+
+                let o0 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi0_16))), bias);
+                let o1 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi0_16))), bias);
+                let o2 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi1_16))), bias);
+                let o3 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi1_16))), bias);
+
+                acc = vfmaq_f32(acc, e0, vld1q_f32(e_ptr));
+                acc = vfmaq_f32(acc, e1, vld1q_f32(e_ptr.add(4)));
+                acc = vfmaq_f32(acc, e2, vld1q_f32(e_ptr.add(8)));
+                acc = vfmaq_f32(acc, e3, vld1q_f32(e_ptr.add(12)));
+
+                acc = vfmaq_f32(acc, o0, vld1q_f32(o_ptr));
+                acc = vfmaq_f32(acc, o1, vld1q_f32(o_ptr.add(4)));
+                acc = vfmaq_f32(acc, o2, vld1q_f32(o_ptr.add(8)));
+                acc = vfmaq_f32(acc, o3, vld1q_f32(o_ptr.add(12)));
+            }
+            total += vaddvq_f32(acc) * scale;
+        }
+        total
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -458,6 +569,22 @@ impl HostWeight {
                     if has_avx2_fma() && x.even.len() >= ppr && x.odd.len() >= ppr {
                         // SAFETY: AVX2+FMA availability and slice lengths verified.
                         return unsafe { dot_q4_g64_avx2(packed, scales, &x.even, &x.odd) };
+                    }
+                }
+                #[cfg(target_arch = "aarch64")]
+                if x.x.len() >= m.in_dim {
+                    if has_aarch64_dotprod()
+                        && x.q8_eo.len() >= m.in_dim
+                        && x.q8_scales.len() >= gpr
+                    {
+                        // SAFETY: ARM64 dotprod availability and slice lengths verified.
+                        return unsafe {
+                            dot_q4_g64_aarch64_dotprod(packed, scales, &x.q8_eo, &x.q8_scales)
+                        };
+                    }
+                    if has_aarch64_neon() && x.even.len() >= ppr && x.odd.len() >= ppr {
+                        // SAFETY: ARM64 NEON availability and slice lengths verified.
+                        return unsafe { dot_q4_g64_aarch64_neon(packed, scales, &x.even, &x.odd) };
                     }
                 }
                 dot_q4_g64_row(packed, scales, &x.x)

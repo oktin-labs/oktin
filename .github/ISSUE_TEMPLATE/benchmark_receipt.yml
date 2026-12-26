@@ -1,5 +1,5 @@
 name: Benchmark Receipt
-description: Submit sanitized real-hardware benchmark receipts for Apple Silicon (Metal), AMD (ROCm/Vulkan), Intel Arc (Vulkan), ARM64 SBCs (RPi 5, RK3588, Orin Nano), or NVIDIA/CPU
+description: Submit sanitized real-hardware benchmark receipts for Apple Silicon (Metal), AMD (ROCm/Vulkan), Intel Arc (Vulkan), ARM64 SBCs (RPi 4B/5, RK3588, Orin Nano), or NVIDIA/CPU
 labels: ["benchmark-receipt", "hardware-report"]
 body:
   - type: markdown
@@ -18,6 +18,7 @@ body:
         - AMD (ROCm / HIP)
         - AMD (Vulkan 1.3)
         - Intel Arc (Vulkan 1.3)
+        - ARM64 SBC — Raspberry Pi 4B
         - ARM64 SBC — Raspberry Pi 5
         - ARM64 SBC — RK3588
         - ARM64 SBC — Jetson Orin Nano
