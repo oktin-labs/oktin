@@ -231,8 +231,25 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
         .iter()
         .map(|s| format!("\"{}\"", oktin_ipc::escape_json(s)))
         .collect();
+    let all_gpus = CudaDeviceInfo::detect_all();
+    let gpus_json: Vec<String> = all_gpus
+        .iter()
+        .map(|g| {
+            format!(
+                "{{\"id\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}}",
+                g.device_id,
+                oktin_ipc::escape_json(&g.name),
+                oktin_ipc::escape_json(&g.compute_cap),
+                oktin_ipc::escape_json(&g.driver_version),
+                g.total_vram_mb,
+                g.free_vram_mb,
+                g.has_tensor_cores,
+                g.has_dp4a,
+            )
+        })
+        .collect();
     format!(
-        "{{\"schema\":\"oktin.doctor.v1\",\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"logical_cores\":{},\"thread_budget\":{},\"simd_features\":[{}]}},\"memory\":{{\"total_mb\":{},\"available_mb\":{},\"hot_ram_budget_mb\":{}}},\"gpu\":{{\"available\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"vram_usable_mb\":{}}},\"storage\":{{\"class\":\"{}\",\"page_size\":{},\"sector_size\":{},\"io_strategy\":\"{:?}\",\"io_chunk_kb\":{},\"kv_compressor\":\"{}\"}},\"models_installed\":{},\"backends\":{{\"cpu\":true,\"cuda\":{},\"rocm\":{},\"metal\":{},\"vulkan\":{}}},\"daemon\":{{\"online\":{},\"socket\":\"{}\"}}}}",
+        "{{\"schema\":\"oktin.doctor.v1\",\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"logical_cores\":{},\"thread_budget\":{},\"simd_features\":[{}]}},\"memory\":{{\"total_mb\":{},\"available_mb\":{},\"hot_ram_budget_mb\":{}}},\"gpu\":{{\"available\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"vram_usable_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}},\"gpus\":[{}],\"storage\":{{\"class\":\"{}\",\"page_size\":{},\"sector_size\":{},\"io_strategy\":\"{:?}\",\"io_chunk_kb\":{},\"kv_compressor\":\"{}\"}},\"models_installed\":{},\"backends\":{{\"cpu\":true,\"cuda\":{},\"rocm\":{},\"metal\":{},\"vulkan\":{}}},\"daemon\":{{\"online\":{},\"socket\":\"{}\"}}}}",
         oktin_ipc::escape_json(env!("CARGO_PKG_VERSION")),
         oktin_ipc::escape_json(std::env::consts::OS),
         oktin_ipc::escape_json(std::env::consts::ARCH),
@@ -249,6 +266,9 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
         gpu.total_vram_mb,
         gpu.free_vram_mb,
         vram.usable_vram_mb,
+        gpu.has_tensor_cores,
+        gpu.has_dp4a,
+        gpus_json.join(","),
         oktin_ipc::escape_json(dev_profile.storage_class.as_str()),
         dev_profile.page_size,
         dev_profile.fs_sector_size,

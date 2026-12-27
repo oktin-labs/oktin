@@ -26,42 +26,72 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: oktin-linux-x86_64.tar.gz
+            target: ""
+            features: ""
+            archive: tar
+          - os: ubuntu-latest
+            asset: oktin-linux-x86_64-musl.tar.gz
+            target: x86_64-unknown-linux-musl
             features: ""
             archive: tar
           - os: ubuntu-24.04-arm
             asset: oktin-linux-aarch64.tar.gz
+            target: ""
+            features: ""
+            archive: tar
+          - os: ubuntu-24.04-arm
+            asset: oktin-linux-aarch64-musl.tar.gz
+            target: aarch64-unknown-linux-musl
             features: ""
             archive: tar
           - os: macos-latest
             asset: oktin-macos-aarch64.tar.gz
+            target: ""
             features: "--features metal"
             archive: tar
           - os: windows-latest
             asset: oktin-windows-x86_64.zip
+            target: ""
             features: ""
             archive: zip
           - os: windows-11-arm
             asset: oktin-windows-aarch64.zip
+            target: ""
             features: ""
             archive: zip
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.101
       - uses: Swatinem/rust-cache@v2
+      - name: Install musl target & tools
+        if: matrix.target != ''
+        shell: bash
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup target add "${{ matrix.target }}"
       - name: Build release binaries
         shell: bash
         run: |
-          if [ "${{ matrix.archive }}" = "tar" ]; then
-            export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
+          if [ -n "${{ matrix.target }}" ]; then
+            export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
+            cargo build --release --locked -p oktin-daemon -p oktin-edge --target "${{ matrix.target }}" ${{ matrix.features }}
+          else
+            if [ "${{ matrix.archive }}" = "tar" ]; then
+              export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
+            fi
+            cargo build --release --locked -p oktin-daemon ${{ matrix.features }}
+            cargo build --release --locked -p oktin-edge
           fi
-          cargo build --release --locked -p oktin-daemon ${{ matrix.features }}
-          cargo build --release --locked -p oktin-edge
       - name: Package archive (POSIX)
         if: matrix.archive == 'tar'
         shell: bash
         run: |
+          BIN_DIR="target/release"
+          if [ -n "${{ matrix.target }}" ]; then
+            BIN_DIR="target/${{ matrix.target }}/release"
+          fi
           mkdir -p dist stage
-          cp target/release/oktin target/release/oktin-edge LICENSE-MIT LICENSE-APACHE stage/
+          cp "$BIN_DIR/oktin" "$BIN_DIR/oktin-edge" LICENSE-MIT LICENSE-APACHE stage/
           chmod 755 stage/oktin stage/oktin-edge
           tar -czf "dist/${{ matrix.asset }}" -C stage .
           rm -rf stage
@@ -88,7 +118,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.101
       - uses: actions/download-artifact@v4
         with:

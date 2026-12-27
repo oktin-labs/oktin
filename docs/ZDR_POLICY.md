@@ -1,6 +1,6 @@
 # Your Privacy (Zero Data Retention Policy)
 
-**In plain English:** By default, **Oktin forgets everything as soon as your answer finishes.** It does not save your prompts, does not save AI replies, does not write chat history, does not send analytics over the internet, and locks its local connection so only your user account can access it.
+By default, **Oktin forgets everything as soon as your answer finishes.** It does not save your prompts, does not save AI replies, does not write chat history, does not send analytics over the internet, and locks its local connection so only your user account can access it.
 
 If you *want* faster repeated prompts or timing logs, you must turn them on yourself.
 

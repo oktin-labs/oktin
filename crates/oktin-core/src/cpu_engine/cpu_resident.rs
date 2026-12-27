@@ -117,22 +117,30 @@ impl CpuResidentEngine {
             .iter()
             .find(|e| e.name == norm_name)
             .ok_or_else(|| format!("missing tensor: {norm_name}"))?;
-        let final_norm = decode_tensor_to_f32(
+        let mut final_norm = decode_tensor_to_f32(
             &norm_name,
             norm_entry.dtype,
             loader
                 .weights_slice(&norm_name)
                 .map_err(|e| format!("read {norm_name}: {e}"))?,
         )?;
+        if cfg.rmsnorm_unit_offset {
+            for x in &mut final_norm {
+                *x += 1.0;
+            }
+        }
         let lm_head = if entries.iter().any(|e| e.name == "lm_head.weight") {
             Some(matrix("lm_head.weight", cfg.vocab, cfg.hidden)?)
         } else {
             None
         };
         let layers = (0..n_layers)
-            .map(|l| CpuLayer::load_with_policy(loader, l, n_layers, policy))
+            .map(|l| {
+                oktin_hw::check_load_headroom(l, n_layers)?;
+                CpuLayer::load_with_policy(loader, l, n_layers, policy)
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let rope = Rope::new(cfg.head_dim, cfg.rope_theta);
+        let rope = Rope::new_partial(cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);
         Ok(Self {
             cfg,
             embed,
@@ -205,10 +213,25 @@ impl CpuResidentEngine {
         self.yield_ms = yield_ms.min(10);
     }
 
-    pub fn memory_bytes(&self) -> usize {
+    pub fn weights_bytes(&self) -> usize {
         self.embed.memory_bytes()
             + self.lm_head.as_ref().map_or(0, |w| w.memory_bytes())
-            + self.layers.iter().map(|l| l.memory_bytes()).sum::<usize>()
+            + self.layers.iter().map(|l| l.weights_bytes()).sum::<usize>()
+    }
+
+    pub fn kv_cache_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| l.kv_cache_bytes())
+            .sum::<usize>()
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        self.decode_scratch.memory_bytes() + self.logits_scratch.capacity() * 4
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.weights_bytes() + self.kv_cache_bytes()
     }
 
     pub fn clear_kv(&mut self) {
@@ -230,9 +253,19 @@ impl CpuResidentEngine {
             return vec![0.0f32; self.cfg.vocab];
         }
         let h = self.cfg.hidden;
+        let embed_scale = if self.cfg.scale_embeddings {
+            (h as f32).sqrt()
+        } else {
+            1.0
+        };
         let mut hidden = Vec::with_capacity(tokens.len() * h);
         for &tok in tokens {
-            hidden.extend(self.embed.row_f32(tok as usize % self.cfg.vocab));
+            let row = self.embed.row_f32(tok as usize % self.cfg.vocab);
+            if embed_scale != 1.0 {
+                hidden.extend(row.into_iter().map(|v| v * embed_scale));
+            } else {
+                hidden.extend(row);
+            }
         }
         forward_layers_with_scratch(
             &mut self.layers,
@@ -250,6 +283,13 @@ impl CpuResidentEngine {
         )];
         let mut logits = vec![0.0f32; self.cfg.vocab];
         lm_w.matmul(&normed, &mut logits);
+        if let Some(cap) = self.cfg.final_logit_softcapping
+            && cap > 0.0
+        {
+            for l in &mut logits {
+                *l = softcap(*l, cap);
+            }
+        }
         logits
     }
 
@@ -259,9 +299,19 @@ impl CpuResidentEngine {
             return 0;
         }
         let h = self.cfg.hidden;
+        let embed_scale = if self.cfg.scale_embeddings {
+            (h as f32).sqrt()
+        } else {
+            1.0
+        };
         let mut hidden = Vec::with_capacity(tokens.len() * h);
         for &tok in tokens {
-            hidden.extend(self.embed.row_f32(tok as usize % self.cfg.vocab));
+            let row = self.embed.row_f32(tok as usize % self.cfg.vocab);
+            if embed_scale != 1.0 {
+                hidden.extend(row.into_iter().map(|v| v * embed_scale));
+            } else {
+                hidden.extend(row);
+            }
         }
         forward_layers_with_scratch(
             &mut self.layers,
@@ -285,6 +335,13 @@ impl CpuResidentEngine {
             self.logits_scratch.resize(self.cfg.vocab, 0.0);
         }
         lm_w.matmul(&normed, &mut self.logits_scratch);
+        if let Some(cap) = self.cfg.final_logit_softcapping
+            && cap > 0.0
+        {
+            for l in &mut self.logits_scratch {
+                *l = softcap(*l, cap);
+            }
+        }
         if self.repetition_penalty > 1.0 {
             let win = self.repetition_window;
             let start = self.cached_tokens.len().saturating_sub(win);
@@ -413,7 +470,8 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
             ));
         }
         let kv_dim = self.cfg.kv_dim;
-        Ok(self.layers.len() * seq_len * kv_dim * 8)
+        // 2 tensors (K + V) * 2 bytes/element (BF16) = 4 bytes per element per token.
+        Ok(self.layers.len() * seq_len * kv_dim * 4)
     }
 
     fn trim(&mut self) -> usize {
@@ -427,7 +485,7 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
 
     fn stats(&self) -> oktin_backend::BackendStats {
         oktin_backend::BackendStats {
-            active_kv_bytes: (self.layers.len() * self.cached_tokens.len() * self.cfg.kv_dim * 8)
+            active_kv_bytes: (self.layers.len() * self.cached_tokens.len() * self.cfg.kv_dim * 4)
                 as u64,
             weights_bytes: self.memory_bytes() as u64,
             gpu_layers: 0,

@@ -1,6 +1,6 @@
 # Adding Oktin to Your App (Embedder Guide)
 
-**In plain English:** You do not have to run Oktin from a terminal window. Developers can plug Oktin directly into a desktop app, backend server, or script written in almost any language — with no heavy setup and no hidden background services.
+You do not have to run Oktin from a terminal window. Developers can plug Oktin directly into a desktop app, backend server, or script written in almost any language — with no heavy setup and no hidden background services.
 
 ## 4 Ways to Integrate
 

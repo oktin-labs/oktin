@@ -5,11 +5,12 @@ use crate::CudaError;
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
-/// RAII GPU VRAM allocation. Automatically calls `cudaFree` on drop.
+/// RAII GPU VRAM allocation tied to its originating CUDA device. Automatically calls `cudaFree` on drop.
 #[cfg(feature = "cuda")]
 pub struct DeviceBuf {
     ptr: *mut c_void,
     bytes: usize,
+    device_id: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -20,12 +21,42 @@ unsafe impl Sync for DeviceBuf {}
 #[cfg(feature = "cuda")]
 impl DeviceBuf {
     pub fn alloc(bytes: usize) -> Result<Self, CudaError> {
+        let mut dev: i32 = 0;
+        let _ = unsafe { oktin_cuda_get_device(&mut dev) };
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { oktin_cuda_malloc(&mut ptr, bytes.max(4)) };
         if rc != 0 {
             return Err(CudaError::KernelError(rc));
         }
-        Ok(Self { ptr, bytes })
+        Ok(Self {
+            ptr,
+            bytes,
+            device_id: dev,
+        })
+    }
+
+    pub fn alloc_on(device_id: i32, bytes: usize) -> Result<Self, CudaError> {
+        let mut prev: i32 = 0;
+        let _ = unsafe { oktin_cuda_get_device(&mut prev) };
+        if prev != device_id {
+            let rc = unsafe { oktin_cuda_set_device(device_id) };
+            if rc != 0 {
+                return Err(CudaError::KernelError(rc));
+            }
+        }
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { oktin_cuda_malloc(&mut ptr, bytes.max(4)) };
+        if prev != device_id {
+            let _ = unsafe { oktin_cuda_set_device(prev) };
+        }
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(Self {
+            ptr,
+            bytes,
+            device_id,
+        })
     }
 
     pub fn upload_bytes(data: &[u8]) -> Result<Self, CudaError> {
@@ -36,6 +67,26 @@ impl DeviceBuf {
             return Err(CudaError::KernelError(rc));
         }
         Ok(buf)
+    }
+
+    pub fn upload_bytes_on(device_id: i32, data: &[u8]) -> Result<Self, CudaError> {
+        let mut prev: i32 = 0;
+        let _ = unsafe { oktin_cuda_get_device(&mut prev) };
+        if prev != device_id {
+            let rc = unsafe { oktin_cuda_set_device(device_id) };
+            if rc != 0 {
+                return Err(CudaError::KernelError(rc));
+            }
+        }
+        let res = Self::upload_bytes(data);
+        if prev != device_id {
+            let _ = unsafe { oktin_cuda_set_device(prev) };
+        }
+        res
+    }
+
+    pub fn device_id(&self) -> i32 {
+        self.device_id
     }
 
     pub fn as_ptr(&self) -> *mut c_void {
@@ -56,7 +107,15 @@ impl Drop for DeviceBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
+                let mut prev: i32 = 0;
+                let _ = oktin_cuda_get_device(&mut prev);
+                if prev != self.device_id {
+                    let _ = oktin_cuda_set_device(self.device_id);
+                }
                 let _ = oktin_cuda_free(self.ptr);
+                if prev != self.device_id {
+                    let _ = oktin_cuda_set_device(prev);
+                }
             }
             self.ptr = std::ptr::null_mut();
         }
@@ -139,6 +198,80 @@ pub fn quantize_bf16_to_q4_g64(
             }
         });
     (packed, scales)
+}
+
+/// Reusable host staging buffers for streaming SafeTensors -> Q4_G64 -> VRAM uploads.
+/// Eliminates 3–4 transient heap allocations per tensor on cold start.
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+pub struct Q4UploadStaging {
+    pub packed: Vec<u8>,
+    pub scales_bf16: Vec<u8>,
+    pub bf16_scratch: Vec<u8>,
+}
+
+/// Quantizes BF16 `[out_dim, in_dim]` bytes directly into reusable `(packed, scales_bf16)` buffers,
+/// skipping the intermediate `Vec<f32>` scales allocation.
+#[cfg(feature = "cuda")]
+pub fn quantize_bf16_to_q4_g64_into(
+    raw_bf16: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    staging: &mut Q4UploadStaging,
+) -> bool {
+    if !in_dim.is_multiple_of(64) || raw_bf16.len() != out_dim * in_dim * 2 {
+        return false;
+    }
+    let groups_per_row = in_dim / 64;
+    let packed_per_row = in_dim / 2;
+    let scales_bytes_per_row = groups_per_row * 2;
+    staging.packed.resize(out_dim * packed_per_row, 0);
+    staging
+        .scales_bf16
+        .resize(out_dim * scales_bytes_per_row, 0);
+
+    let bf16_to_f32 =
+        |lo: u8, hi: u8| -> f32 { f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16) };
+
+    use rayon::prelude::*;
+    staging
+        .packed
+        .par_chunks_mut(packed_per_row)
+        .zip(staging.scales_bf16.par_chunks_mut(scales_bytes_per_row))
+        .enumerate()
+        .for_each(|(row, (row_packed, row_scales))| {
+            let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
+            for g in 0..groups_per_row {
+                let base = g * 64;
+                let mut max_abs = 0.0f32;
+                for k in 0..64 {
+                    let b = (base + k) * 2;
+                    let vf = bf16_to_f32(row_bytes[b], row_bytes[b + 1]);
+                    let v = if vf.is_finite() { vf.abs() } else { 0.0 };
+                    if v > max_abs {
+                        max_abs = v;
+                    }
+                }
+                let raw_scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
+                let scale_bf16 = f32_to_bf16_bits(raw_scale);
+                row_scales[g * 2..g * 2 + 2].copy_from_slice(&scale_bf16.to_le_bytes());
+                let eff_scale = f32::from_bits((scale_bf16 as u32) << 16).max(1e-30);
+                let inv_scale = 1.0 / eff_scale;
+
+                for pair in 0..32 {
+                    let b0 = (base + pair * 2) * 2;
+                    let b1 = (base + pair * 2 + 1) * 2;
+                    let v0_raw = bf16_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
+                    let v1_raw = bf16_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
+                    let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
+                    let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
+                    let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
+                    let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
+                    row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+                }
+            }
+        });
+    true
 }
 
 #[cfg(feature = "cuda")]
@@ -234,52 +367,6 @@ impl DeviceWeight {
     }
 
     /// Launches the batched BF16 or Q4_G64 prefill GEMM kernel into `d_out`.
-    ///
-    /// # Safety
-    /// `d_x` must point to at least `batch_m * in_dim` valid device `f32` elements and `d_out`
-    /// must point to at least `batch_m * out_dim` writable device `f32` elements.
-    #[inline]
-    pub unsafe fn gemm_batch(
-        &self,
-        d_x: *const f32,
-        d_out: *mut f32,
-        batch_m: i32,
-        out_dim: i32,
-        in_dim: i32,
-    ) -> i32 {
-        unsafe {
-            match self {
-                Self::Bf16(b) => {
-                    if batch_m > 64 && out_dim > 0 && in_dim > 0 {
-                        // SAFETY: Caller guarantees `d_x` holds at least `batch_m * in_dim` valid f32
-                        // elements, `d_out` holds at least `batch_m * out_dim` writable f32 elements,
-                        // and `b` holds the BF16 weight matrix `[out_dim, in_dim]`.
-                        // Benchmarked 1.45x-1.73x faster than `oktin_bf16_gemv_matmul` on RTX 3050 for M > 64.
-                        crate::mini_blas::bf16_gemm_device(
-                            b.as_ptr(),
-                            d_x,
-                            d_out,
-                            batch_m as usize,
-                            out_dim as usize,
-                            in_dim as usize,
-                        )
-                    } else {
-                        oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
-                    }
-                }
-                Self::Q4 { data, scales } => oktin_q4_gemm_prefill(
-                    data.as_ptr() as *const u8,
-                    scales.as_ptr() as *const c_void,
-                    d_x,
-                    d_out,
-                    batch_m,
-                    out_dim,
-                    in_dim,
-                ),
-            }
-        }
-    }
-
     /// # Safety
     /// For `Q4` weights with `in_dim % 64 == 0`, `d_x_pairs`, `d_x_scales`, and `d_x_bias` must
     /// hold the `oktin_quantize_q8_g64_batch` output for `d_x`.
@@ -357,6 +444,25 @@ impl DeviceWeight {
         args: GemmBatchDp4aArgs,
         stream: *mut c_void,
     ) -> i32 {
+        if args.batch_m > 64
+            && args.out_dim > 0
+            && args.in_dim > 0
+            && let Self::Bf16(b) = self
+        {
+            // SAFETY: Caller satisfies all `gemm_batch_dp4a` preconditions and `stream` matches
+            // surrounding launches on `self.decode_stream` (avoids implicit stream-0 sync).
+            return unsafe {
+                crate::mini_blas::bf16_gemm_device_on_stream(
+                    b.as_ptr(),
+                    args.d_x,
+                    args.d_out,
+                    args.batch_m as usize,
+                    args.out_dim as usize,
+                    args.in_dim as usize,
+                    stream,
+                )
+            };
+        }
         if args.batch_m >= 32
             && args.out_dim > 0
             && args.in_dim > 0
@@ -383,43 +489,6 @@ impl DeviceWeight {
         }
         // SAFETY: Caller satisfies all `gemm_batch_dp4a` preconditions.
         unsafe { self.gemm_batch_dp4a(args) }
-    }
-
-    /// Launches the Mini-LLM-BLAS regime-selected BF16 or Q4_G64 GEMM kernel into `d_out`.
-    ///
-    /// # Safety
-    /// `d_x` must point to at least `batch_m * in_dim` valid device `f32` elements and `d_out`
-    /// must point to at least `batch_m * out_dim` writable device `f32` elements.
-    #[inline]
-    pub unsafe fn gemm_mini_blas(
-        &self,
-        d_x: *const f32,
-        d_out: *mut f32,
-        batch_m: usize,
-        out_dim: usize,
-        in_dim: usize,
-    ) -> i32 {
-        unsafe {
-            match self {
-                Self::Bf16(b) => crate::mini_blas::bf16_gemm_device(
-                    b.as_ptr(),
-                    d_x,
-                    d_out,
-                    batch_m,
-                    out_dim,
-                    in_dim,
-                ),
-                Self::Q4 { data, scales } => crate::mini_blas::q4_gemm_device(
-                    data.as_ptr() as *const u8,
-                    scales.as_ptr() as *const c_void,
-                    d_x,
-                    d_out,
-                    batch_m,
-                    out_dim,
-                    in_dim,
-                ),
-            }
-        }
     }
 
     #[inline]
@@ -462,6 +531,7 @@ pub struct ResidentConfig {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    pub rotary_dim: usize,
     pub rms_eps: f32,
     pub rope_theta: f32,
     pub max_seq: usize,

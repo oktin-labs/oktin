@@ -64,6 +64,7 @@ pub struct DaemonState {
     pub batch_scheduler: BatchScheduler,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
+    pub load_ms: AtomicU64,
 }
 
 impl DaemonState {
@@ -84,7 +85,14 @@ impl DaemonState {
             TransformerEngine::from_loader_profile(&profile, model.as_deref(), cold_dir);
         engine.set_allow_prefix_cache(false);
 
-        let arch_desc = Self::detect_arch(&model_name);
+        let arch_desc = model
+            .as_deref()
+            .map(|m| m.metadata().model_type.as_str())
+            .filter(|mt| !mt.is_empty())
+            .map(oktin_loader::arch::ModelArch::from_model_type)
+            .filter(|a| *a != oktin_loader::arch::ModelArch::Unknown)
+            .map(|a| a.descriptor())
+            .unwrap_or_else(|| Self::detect_arch(&model_name));
         Self {
             profile,
             model,
@@ -104,6 +112,7 @@ impl DaemonState {
             batch_scheduler: BatchScheduler::new(1, 32),
             arch_desc,
             zdr: ZdrPolicy::strict(),
+            load_ms: AtomicU64::new(0),
         }
     }
 
@@ -124,11 +133,15 @@ impl DaemonState {
             oktin_loader::arch::ModelArch::Qwen3
         } else if lower.contains("qwen") {
             oktin_loader::arch::ModelArch::Qwen2
+        } else if lower.contains("gemma2") || lower.contains("gemma-2") {
+            oktin_loader::arch::ModelArch::Gemma2
         } else if lower.contains("gemma") {
             oktin_loader::arch::ModelArch::Gemma3
         } else if lower.contains("phi") {
             oktin_loader::arch::ModelArch::Phi4Mini
-        } else if lower.contains("mistral") || lower.contains("mixtral") {
+        } else if lower.contains("mixtral") {
+            oktin_loader::arch::ModelArch::Mixtral
+        } else if lower.contains("mistral") {
             oktin_loader::arch::ModelArch::Mistral
         } else if lower.contains("deepseek") {
             oktin_loader::arch::ModelArch::DeepSeek
@@ -212,12 +225,6 @@ impl DaemonState {
         });
     }
 
-    pub fn set_backend_engine(&self, engine: Box<dyn oktin_backend::ComputeBackend>) {
-        if let Ok(mut g) = self.backend_engine.lock() {
-            *g = Some(engine);
-        }
-    }
-
     pub fn set_cpu_q4_engine(&self, engine: oktin_core::CpuResidentEngine) {
         if let Ok(mut g) = self.cpu_q4_engine.lock() {
             *g = Some(engine);
@@ -293,6 +300,17 @@ impl DaemonState {
         }
         false
     }
+}
+
+pub fn daemon_pid_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".pid");
+    std::path::PathBuf::from(os)
+}
+
+pub fn parse_pid(contents: &str) -> Option<u32> {
+    let pid: u32 = contents.trim().parse().ok()?;
+    (pid > 0).then_some(pid)
 }
 
 pub fn serve_server(server: IpcServer, state: Arc<DaemonState>) -> Result<(), IpcError> {
@@ -420,21 +438,6 @@ pub(crate) fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> s
     guard.write_all(&buf)?;
     guard.flush()?;
     Ok(())
-}
-
-pub fn load_optional_model(path: Option<&Path>) -> Result<(Option<MappedModel>, String), String> {
-    match path {
-        Some(p) => {
-            let mapped = MappedModel::open(p).map_err(|e| format!("failed to load model: {e}"))?;
-            let name = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("custom-model")
-                .to_string();
-            Ok((Some(mapped), name))
-        }
-        None => Ok((None, "oktin-v0.1".to_string())),
-    }
 }
 
 pub type LoadedModelBundle = (
@@ -604,5 +607,30 @@ pub fn load_optional_model_auto(path: Option<&Path>) -> Result<LoadedModelBundle
             Ok((Some(loader), tokenizer, name))
         }
         None => Ok((None, None, "oktin-v0.1".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod pid_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_daemon_pid_path_appends_pid_extension() {
+        let sock = Path::new("/tmp/oktin/oktin.sock");
+        assert_eq!(
+            daemon_pid_path(sock),
+            Path::new("/tmp/oktin/oktin.sock.pid")
+        );
+    }
+
+    #[test]
+    fn test_parse_pid_validates_positive_integers() {
+        assert_eq!(parse_pid("12345"), Some(12345));
+        assert_eq!(parse_pid("  42\r\n"), Some(42));
+        assert_eq!(parse_pid("0"), None);
+        assert_eq!(parse_pid("-5"), None);
+        assert_eq!(parse_pid(""), None);
+        assert_eq!(parse_pid("not-a-pid"), None);
     }
 }

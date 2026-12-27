@@ -221,7 +221,7 @@ pub(crate) fn dot_bf16_4rows(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("neon") {
+        if crate::cpu_engine::has_aarch64_neon() {
             // SAFETY: NEON detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
             unsafe { dot_bf16_4rows_neon(data, r0, in_dim, vec, out4) };
             return;

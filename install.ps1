@@ -40,6 +40,36 @@ function Write-PostInstall {
     Write-Host "Run 'oktin doctor' to verify detected CPU SIMD, RAM, GPU, and IPC health."
 }
 
+function Initialize-MsvcEnvironment {
+    # nvcc invokes cl.exe for host code on Windows; VS BuildTools does not add it to PATH by default.
+    if (Get-Command cl.exe -ErrorAction SilentlyContinue) { return $true }
+
+    $VsWhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
+    $VsPath = $null
+    if (Test-Path $VsWhere) {
+        try {
+            $VsPath = & $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1
+        } catch {
+            $VsPath = $null
+        }
+    }
+    if (-not $VsPath) { return $false }
+
+    $DevShellDll = Join-Path $VsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+    if (-not (Test-Path $DevShellDll)) { return $false }
+
+    try {
+        Import-Module $DevShellDll -ErrorAction Stop
+        Enter-VsDevShell -VsInstallPath $VsPath -DevCmdArguments "-arch=x64 -host_arch=x64" -ErrorAction Stop | Out-Null
+    } catch {
+        return $false
+    }
+
+    if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { return $false }
+    Write-Host "==> Loaded MSVC x64 build environment from $VsPath"
+    return $true
+}
+
 function Get-PrebuiltAssetName {
     $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLower()
     switch ($Arch) {
@@ -119,6 +149,13 @@ function Try-InstallPrebuilt {
 
 try {
     $HasNvcc = [bool](Get-Command nvcc -ErrorAction SilentlyContinue)
+    $BackendList = $Backend -split "," | ForEach-Object { $_.Trim() }
+    $NeedsCuda = ($BackendList -contains "cuda") -or (($Backend -eq "auto") -and $HasNvcc)
+    if ($NeedsCuda -and -not (Initialize-MsvcEnvironment)) {
+        Write-Error "CUDA source build requires MSVC's cl.exe in PATH, but no Visual Studio C++ toolchain could be loaded. Install the 'Desktop development with C++' workload via Visual Studio Build Tools (https://visualstudio.microsoft.com/visual-cpp-build-tools/), or run this installer from a 'Developer Command Prompt for VS'."
+        exit 1
+    }
+
     $ShouldUsePrebuilt = (-not $InLocalCheckout) -and (-not $FromSource) -and (
         ($Backend -eq "cpu") -or (($Backend -eq "auto") -and (-not $HasNvcc))
     )
