@@ -113,6 +113,14 @@ pub struct ModelMetadata {
     pub eos_token_id: Option<u32>,
     pub max_position_embeddings: Option<u32>,
     pub quantization_method: Option<String>,
+    pub architectures: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub num_labels: Option<usize>,
+    pub is_causal: bool,
+    pub has_linear_attention: bool,
+    pub layer_types: Vec<String>,
+    pub has_vision: bool,
+    pub has_audio: bool,
 }
 
 impl Default for ModelMetadata {
@@ -146,6 +154,14 @@ impl Default for ModelMetadata {
             eos_token_id: None,
             max_position_embeddings: None,
             quantization_method: None,
+            architectures: Vec::new(),
+            capabilities: Vec::new(),
+            num_labels: None,
+            is_causal: true,
+            has_linear_attention: false,
+            layer_types: Vec::new(),
+            has_vision: false,
+            has_audio: false,
         }
     }
 }

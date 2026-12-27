@@ -1294,6 +1294,159 @@ fn main() {
         }
         "up" | "serve" => cmd_up(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        "embed" => {
+            let Some(model) = args.get(1) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin embed <model> <text> [--pooling mean|cls|last|weighted_mean] [--no-normalize] [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let Some(text) = args.get(2) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin embed <model> <text> [--pooling mean|cls|last|weighted_mean] [--no-normalize] [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let socket_path = parse_flag_value(&args[3..], "--socket")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_socket_path);
+            let pooling =
+                parse_flag_value(&args[3..], "--pooling").unwrap_or_else(|| "mean".to_string());
+            let normalize = !args[3..].iter().any(|a| a == "--no-normalize");
+            let mut client = match ensure_daemon_running(&socket_path, model, "cpu", "q4") {
+                Ok(c) => c,
+                Err(e) => {
+                    oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
+                    process::exit(1);
+                }
+            };
+            if client
+                .send_request(&Request {
+                    id: "cli-embed".to_string(),
+                    method: Method::Embed,
+                    model: Some(model.clone()),
+                    prompt: Some(text.clone()),
+                    system: Some(format!("pooling={pooling};normalize={normalize}")),
+                    target_id: None,
+                })
+                .is_ok()
+                && let Ok(Some(line)) = client.read_line()
+            {
+                println!("{line}");
+            }
+        }
+        "rerank" => {
+            let Some(model) = args.get(1) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin rerank <model> --query <q> --doc <d1> [--doc <d2> ...] [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let query = parse_flag_value(&args[2..], "--query").unwrap_or_default();
+            let mut docs = Vec::new();
+            let mut i = 2usize;
+            while i < args.len() {
+                if args[i] == "--doc" && i + 1 < args.len() {
+                    docs.push(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            if query.is_empty() || docs.is_empty() {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin rerank <model> --query <q> --doc <d1> [--doc <d2> ...] [--socket <path>]"
+                );
+                process::exit(1);
+            }
+            let socket_path = parse_flag_value(&args[2..], "--socket")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_socket_path);
+            let docs_json = format!(
+                "{{\"documents\":[{}]}}",
+                docs.iter()
+                    .map(|d| format!("\"{}\"", oktin_ipc::escape_json(d)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let mut client = match ensure_daemon_running(&socket_path, model, "cpu", "q4") {
+                Ok(c) => c,
+                Err(e) => {
+                    oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
+                    process::exit(1);
+                }
+            };
+            if client
+                .send_request(&Request {
+                    id: "cli-rerank".to_string(),
+                    method: Method::Rerank,
+                    model: Some(model.clone()),
+                    prompt: Some(docs_json),
+                    system: Some(query),
+                    target_id: None,
+                })
+                .is_ok()
+                && let Ok(Some(line)) = client.read_line()
+            {
+                println!("{line}");
+            }
+        }
+        "classify" => {
+            let Some(model) = args.get(1) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin classify <model> <text> [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let Some(text) = args.get(2) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin classify <model> <text> [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let socket_path = parse_flag_value(&args[3..], "--socket")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_socket_path);
+            let mut client = match ensure_daemon_running(&socket_path, model, "cpu", "q4") {
+                Ok(c) => c,
+                Err(e) => {
+                    oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
+                    process::exit(1);
+                }
+            };
+            if client
+                .send_request(&Request {
+                    id: "cli-classify".to_string(),
+                    method: Method::Classify,
+                    model: Some(model.clone()),
+                    prompt: Some(text.clone()),
+                    system: None,
+                    target_id: None,
+                })
+                .is_ok()
+                && let Ok(Some(line)) = client.read_line()
+            {
+                println!("{line}");
+            }
+        }
         "list" | "ls" => cmd_list(),
         "ps" => cmd_ps(&args[1..]),
         "stop" | "unload" => cmd_stop(&args[1..]),

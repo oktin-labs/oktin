@@ -1,7 +1,13 @@
 //! Pure stateless protocol DTOs, ZDR policy, error codes, run receipts, and zeroize helpers for Oktin.
 //! Zero dependencies on UI, daemon, or execution backends.
 
+pub mod modality;
 pub mod structured;
+
+pub use modality::{
+    ClassifyRequest, ClassifyResponse, ClassifyScore, EmbedRequest, EmbedResponse, ModelCapability,
+    PoolingMode, RerankRequest, RerankResponse, RerankScore, TranscribeRequest, TranscribeResponse,
+};
 
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};

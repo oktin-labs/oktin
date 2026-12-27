@@ -26,6 +26,11 @@ pub enum Method {
     ModeSet,
     GovernorStatus,
     MemoryStats,
+    Embed,
+    Rerank,
+    Score,
+    Classify,
+    Transcribe,
     Unknown(String),
 }
 
@@ -42,6 +47,11 @@ impl Method {
             "mode.set" => Method::ModeSet,
             "governor.status" => Method::GovernorStatus,
             "memory.stats" => Method::MemoryStats,
+            "embed" => Method::Embed,
+            "rerank" => Method::Rerank,
+            "score" => Method::Score,
+            "classify" => Method::Classify,
+            "transcribe" => Method::Transcribe,
             other => Method::Unknown(other.to_string()),
         }
     }
@@ -58,6 +68,11 @@ impl Method {
             Method::ModeSet => "mode.set",
             Method::GovernorStatus => "governor.status",
             Method::MemoryStats => "memory.stats",
+            Method::Embed => "embed",
+            Method::Rerank => "rerank",
+            Method::Score => "score",
+            Method::Classify => "classify",
+            Method::Transcribe => "transcribe",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -271,6 +286,161 @@ pub fn format_memory_stats(
         peak_rss_mb,
         vram_mb
     )
+}
+
+pub fn format_embedding(id: &str, embedding: &[f32], prompt_tokens: usize) -> String {
+    let mut vec_str = String::with_capacity(embedding.len().saturating_mul(10) + 2);
+    vec_str.push('[');
+    for (i, &v) in embedding.iter().enumerate() {
+        if i > 0 {
+            vec_str.push(',');
+        }
+        let clean = if v.is_finite() { v } else { 0.0 };
+        vec_str.push_str(&format!("{clean:.6}"));
+    }
+    vec_str.push(']');
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"embedding\",\"embedding\":{},\"prompt_tokens\":{}}}",
+        escape_json(id),
+        vec_str,
+        prompt_tokens
+    )
+}
+
+pub fn format_rerank_scores(id: &str, scores: &[(usize, f32)], prompt_tokens: usize) -> String {
+    let items: Vec<String> = scores
+        .iter()
+        .map(|&(idx, s)| {
+            let clean = if s.is_finite() { s } else { 0.0 };
+            format!("{{\"index\":{idx},\"score\":{clean:.6}}}")
+        })
+        .collect();
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"rerank\",\"results\":[{}],\"prompt_tokens\":{}}}",
+        escape_json(id),
+        items.join(","),
+        prompt_tokens
+    )
+}
+
+pub fn format_classification(
+    id: &str,
+    scores: &[(String, usize, f32)],
+    prompt_tokens: usize,
+) -> String {
+    let items: Vec<String> = scores
+        .iter()
+        .map(|(label, idx, s)| {
+            let clean = if s.is_finite() { *s } else { 0.0 };
+            format!(
+                "{{\"label\":\"{}\",\"index\":{idx},\"score\":{clean:.6}}}",
+                escape_json(label)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"classify\",\"scores\":[{}],\"prompt_tokens\":{}}}",
+        escape_json(id),
+        items.join(","),
+        prompt_tokens
+    )
+}
+
+pub fn format_transcription(id: &str, text: &str, language: Option<&str>) -> String {
+    let lang = language
+        .map(|l| format!("\"{}\"", escape_json(l)))
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"transcription\",\"text\":\"{}\",\"language\":{}}}",
+        escape_json(id),
+        escape_json(text),
+        lang
+    )
+}
+
+/// Extracts a boolean field from a compact JSON object string.
+pub fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let pattern = format!("\"{key}\"");
+    let mut search_from = 0;
+    while let Some(rel_idx) = json[search_from..].find(&pattern) {
+        let key_start = search_from + rel_idx;
+        let after_key = &json[key_start + pattern.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if val.starts_with("true") {
+                return Some(true);
+            }
+            if val.starts_with("false") {
+                return Some(false);
+            }
+        }
+        search_from = key_start + pattern.len();
+    }
+    None
+}
+
+/// Extracts a JSON array of strings for `key` (supports escaped quotes and unicode).
+pub fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
+    let pattern = format!("\"{key}\"");
+    let mut out = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel_idx) = json[search_from..].find(&pattern) {
+        let key_start = search_from + rel_idx;
+        let after_key = &json[key_start + pattern.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':')
+            && let Some(mut rest) = after_colon.trim_start().strip_prefix('[')
+        {
+            loop {
+                rest = rest.trim_start();
+                if rest.starts_with(']') || rest.is_empty() {
+                    return out;
+                }
+                if let Some(body) = rest.strip_prefix('"') {
+                    let mut s = String::new();
+                    let mut chars = body.char_indices();
+                    let mut closed_at = None;
+                    while let Some((idx, ch)) = chars.next() {
+                        match ch {
+                            '"' => {
+                                closed_at = Some(idx + 1);
+                                break;
+                            }
+                            '\\' => {
+                                if let Some((_, esc)) = chars.next() {
+                                    match esc {
+                                        '"' => s.push('"'),
+                                        '\\' => s.push('\\'),
+                                        '/' => s.push('/'),
+                                        'n' => s.push('\n'),
+                                        'r' => s.push('\r'),
+                                        't' => s.push('\t'),
+                                        other => s.push(other),
+                                    }
+                                }
+                            }
+                            c => s.push(c),
+                        }
+                    }
+                    out.push(s);
+                    let Some(next) = closed_at else {
+                        return out;
+                    };
+                    rest = body[next..].trim_start();
+                    if let Some(after_comma) = rest.strip_prefix(',') {
+                        rest = after_comma;
+                    } else {
+                        return out;
+                    }
+                } else {
+                    return out;
+                }
+            }
+        }
+        search_from = key_start + pattern.len();
+    }
+    out
 }
 
 /// Extracts a numeric JSON field (integer or floating point) from a compact JSON object string.
@@ -754,6 +924,42 @@ mod tests {
         let resp = format_trimmed("trim-1", 4096);
         assert!(resp.contains("\"event\":\"trimmed\""));
         assert!(resp.contains("\"reclaimed_bytes\":4096"));
+
+        assert_eq!(Method::parse("embed"), Method::Embed);
+        assert_eq!(Method::parse("rerank"), Method::Rerank);
+        assert_eq!(Method::parse("score"), Method::Score);
+        assert_eq!(Method::parse("classify"), Method::Classify);
+        assert_eq!(Method::parse("transcribe"), Method::Transcribe);
+
+        let emb = format_embedding("e1", &[0.5, -0.25, f32::NAN], 4);
+        assert!(emb.contains("\"event\":\"embedding\""));
+        assert!(emb.contains("[0.500000,-0.250000,0.000000]"));
+
+        let rk = format_rerank_scores("r1", &[(1, 0.91), (0, 0.12)], 12);
+        assert!(rk.contains("\"event\":\"rerank\""));
+        assert!(rk.contains("\"index\":1,\"score\":0.910000"));
+
+        let cls = format_classification("c1", &[("positive".to_string(), 1, 0.88)], 6);
+        assert!(cls.contains("\"event\":\"classify\""));
+        assert!(cls.contains("\"label\":\"positive\""));
+
+        let tr = format_transcription("t1", "halo dunia", Some("id"));
+        assert!(tr.contains("\"event\":\"transcription\""));
+        assert!(tr.contains("\"language\":\"id\""));
+
+        let arr = extract_json_string_array(
+            r#"{"query":"hi","documents":["doc \"1\"","doc 2"],"normalize":true}"#,
+            "documents",
+        );
+        assert_eq!(arr, vec!["doc \"1\"", "doc 2"]);
+        assert_eq!(
+            extract_json_bool(r#"{"normalize":true}"#, "normalize"),
+            Some(true)
+        );
+        assert_eq!(
+            extract_json_bool(r#"{"normalize": false}"#, "normalize"),
+            Some(false)
+        );
     }
 
     #[test]

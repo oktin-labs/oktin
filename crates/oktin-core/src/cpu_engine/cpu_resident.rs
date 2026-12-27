@@ -6,6 +6,7 @@ pub struct CpuResidentEngine {
     embed: HostWeight,
     final_norm: Vec<f32>,
     lm_head: Option<HostWeight>,
+    score_head: Option<HostWeight>,
     pub layers: Vec<CpuLayer>,
     rope: Rope,
     cached_tokens: Vec<u32>,
@@ -134,6 +135,20 @@ impl CpuResidentEngine {
         } else {
             None
         };
+        let score_head = [
+            "score.weight",
+            "classifier.weight",
+            "classifier.out_proj.weight",
+        ]
+        .iter()
+        .find_map(|cand| {
+            let entry = entries.iter().find(|e| e.name == *cand)?;
+            if entry.shape.len() == 2 && entry.shape[1] == cfg.hidden {
+                matrix(cand, entry.shape[0], entry.shape[1]).ok()
+            } else {
+                None
+            }
+        });
         let layers = (0..n_layers)
             .map(|l| {
                 oktin_hw::check_load_headroom(l, n_layers)?;
@@ -146,6 +161,7 @@ impl CpuResidentEngine {
             embed,
             final_norm,
             lm_head,
+            score_head,
             layers,
             rope,
             cached_tokens: Vec::new(),
@@ -216,6 +232,7 @@ impl CpuResidentEngine {
     pub fn weights_bytes(&self) -> usize {
         self.embed.memory_bytes()
             + self.lm_head.as_ref().map_or(0, |w| w.memory_bytes())
+            + self.score_head.as_ref().map_or(0, |w| w.memory_bytes())
             + self.layers.iter().map(|l| l.weights_bytes()).sum::<usize>()
     }
 
@@ -245,6 +262,95 @@ impl CpuResidentEngine {
         self.sampling = cfg;
         self.repetition_penalty = cfg.repeat_penalty;
         self.rng_state = cfg.seed;
+    }
+
+    /// Runs a full forward pass over `tokens` skipping `lm_head` and returns normalized final
+    /// hidden states `[tokens.len() * cfg.hidden]`. Clears KV cache first so calls are stateless.
+    pub fn forward_hidden_all(&mut self, tokens: &[u32]) -> Vec<f32> {
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        self.clear_kv();
+        let h = self.cfg.hidden;
+        let embed_scale = if self.cfg.scale_embeddings {
+            (h as f32).sqrt()
+        } else {
+            1.0
+        };
+        let mut hidden = Vec::with_capacity(tokens.len() * h);
+        for &tok in tokens {
+            let row = self.embed.row_f32(tok as usize % self.cfg.vocab);
+            if embed_scale != 1.0 {
+                hidden.extend(row.into_iter().map(|v| v * embed_scale));
+            } else {
+                hidden.extend(row);
+            }
+        }
+        forward_layers_with_scratch(
+            &mut self.layers,
+            &mut hidden,
+            0,
+            &self.cfg,
+            &self.rope,
+            &mut self.decode_scratch,
+        );
+        for row in hidden.chunks_exact_mut(h) {
+            rmsnorm_inplace(row, &self.final_norm, self.cfg.rms_eps);
+        }
+        hidden
+    }
+
+    /// Computes a dense pooled embedding vector for `tokens`.
+    pub fn embed(
+        &mut self,
+        tokens: &[u32],
+        pooling: oktin_protocol::PoolingMode,
+        normalize: bool,
+    ) -> Vec<f32> {
+        if tokens.is_empty() {
+            return vec![0.0f32; self.cfg.hidden];
+        }
+        let mut hidden = self.forward_hidden_all(tokens);
+        let pooled = oktin_backend::math::pool_hidden_states(
+            &hidden,
+            tokens.len(),
+            self.cfg.hidden,
+            pooling,
+            normalize,
+        );
+        oktin_protocol::zeroize_f32(&mut hidden);
+        pooled
+    }
+
+    /// Computes sequence classification / reward / reranker logits using `score_head`
+    /// (`score.weight` / `classifier.weight`).
+    pub fn classify_or_score(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let (out_dim, need_prep) = match self.score_head.as_ref() {
+            Some(head) => (head.out_dim(), head.needs_q4_prep()),
+            None => {
+                return Err("model has no score.weight or classifier.weight head".to_string());
+            }
+        };
+        let mut hidden = self.forward_hidden_all(tokens);
+        let h = self.cfg.hidden;
+        if hidden.len() < h {
+            return Err("empty token sequence for scoring".to_string());
+        }
+        let last = hidden[hidden.len() - h..].to_vec();
+        oktin_protocol::zeroize_f32(&mut hidden);
+        let inp = [PreparedInput::new_for(last, need_prep)];
+        let mut scores = vec![0.0f32; out_dim];
+        let head = self
+            .score_head
+            .as_ref()
+            .ok_or_else(|| "score head missing".to_string())?;
+        head.matmul(&inp, &mut scores);
+        Ok(scores)
+    }
+
+    /// Returns whether this loaded model carries a linear scoring/classification head.
+    pub fn has_score_head(&self) -> bool {
+        self.score_head.is_some()
     }
 
     /// Feeds `tokens` at `start_pos..` and returns raw logits for the final token.
@@ -491,6 +597,36 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
             gpu_layers: 0,
             cpu_layers: self.layers.len(),
         }
+    }
+
+    fn supported_capabilities(&self) -> &'static [oktin_protocol::ModelCapability] {
+        &[
+            oktin_protocol::ModelCapability::TextGeneration,
+            oktin_protocol::ModelCapability::Embedding,
+            oktin_protocol::ModelCapability::Rerank,
+            oktin_protocol::ModelCapability::Classification,
+            oktin_protocol::ModelCapability::HybridLinear,
+        ]
+    }
+
+    fn forward_hidden(
+        &mut self,
+        tokens: &[u32],
+        _causal: bool,
+    ) -> Result<(Vec<f32>, usize, usize), oktin_protocol::EngineError> {
+        if tokens.is_empty() {
+            return Err(oktin_protocol::EngineError::new(
+                "empty_prompt",
+                "forward_hidden requires at least 1 token",
+            ));
+        }
+        let hidden = self.forward_hidden_all(tokens);
+        Ok((hidden, tokens.len(), self.cfg.hidden))
+    }
+
+    fn score_sequence(&mut self, tokens: &[u32]) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+        self.classify_or_score(tokens)
+            .map_err(|e| oktin_protocol::EngineError::new("score_error", e))
     }
 }
 

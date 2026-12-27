@@ -182,6 +182,15 @@ pub(crate) fn cmd_inspect(args: &[String]) {
     println!("Model       : {target}");
     println!("Path        : {}", info.path);
     println!("Arch        : {} ({})", info.arch.as_str(), info.model_type);
+    if let Ok(loader) = open_model_auto(Path::new(&info.path))
+        && !loader.metadata().capabilities.is_empty()
+    {
+        println!(
+            "Capabilities: {} (default pooling: {})",
+            loader.metadata().capabilities.join(", "),
+            info.arch.descriptor().default_pooling
+        );
+    }
     println!(
         "Status      : {}",
         if info.supported {

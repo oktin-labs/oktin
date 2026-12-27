@@ -1339,6 +1339,356 @@ fn handle_http_connection(
         }
     }
 
+    // Route: POST /v1/embeddings (OpenAI Embeddings API compatible)
+    if method == "POST" && path == "/v1/embeddings" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let pooling =
+            extract_json_string(&body_str, "pooling").unwrap_or_else(|| "mean".to_string());
+        let normalize = oktin_ipc::extract_json_bool(&body_str, "normalize").unwrap_or(true);
+        let mut inputs = oktin_ipc::extract_json_string_array(&body_str, "input");
+        if inputs.is_empty()
+            && let Some(single) = extract_json_string(&body_str, "input")
+        {
+            inputs.push(single);
+        }
+        if inputs.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"input string or array is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let mut data_items = Vec::with_capacity(inputs.len());
+        let mut total_prompt = 0u64;
+        for (idx, text) in inputs.iter().enumerate() {
+            let req_id = format!("emb-{}-{idx}", now_nanos());
+            if ipc
+                .send_request(&Request {
+                    id: req_id,
+                    method: Method::Embed,
+                    model: model.clone(),
+                    prompt: Some(text.clone()),
+                    system: Some(format!("pooling={pooling};normalize={normalize}")),
+                    target_id: None,
+                })
+                .is_err()
+            {
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    b"{\"error\":{\"message\":\"IPC embed request failed\"}}",
+                )?;
+                return Ok(());
+            }
+            let Some(line) = ipc.read_line().ok().flatten() else {
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    b"{\"error\":{\"message\":\"empty embed response from daemon\"}}",
+                )?;
+                return Ok(());
+            };
+            if line.contains("\"ok\":false") {
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    line.as_bytes(),
+                )?;
+                return Ok(());
+            }
+            let vec_json = line
+                .split("\"embedding\":")
+                .nth(1)
+                .and_then(|s| s.split(']').next())
+                .map(|s| format!("{s}]"))
+                .unwrap_or_else(|| "[]".to_string());
+            total_prompt += parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+            data_items.push(format!(
+                "{{\"object\":\"embedding\",\"embedding\":{vec_json},\"index\":{idx}}}"
+            ));
+        }
+        gw.record_tokens(&tenant, total_prompt, 0, 0);
+        let model_esc = oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
+        let resp_json = format!(
+            "{{\"object\":\"list\",\"data\":[{}],\"model\":\"{model_esc}\",\"usage\":{{\"prompt_tokens\":{total_prompt},\"total_tokens\":{total_prompt}}}}}",
+            data_items.join(",")
+        );
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            resp_json.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/rerank, /rerank, /v1/score (Cohere/Jina Rerank API compatible)
+    if method == "POST" && (path == "/v1/rerank" || path == "/rerank" || path == "/v1/score") {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let query = extract_json_string(&body_str, "query").unwrap_or_default();
+        if query.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"query is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let ipc_method = if path == "/v1/score" {
+            Method::Score
+        } else {
+            Method::Rerank
+        };
+        if ipc
+            .send_request(&Request {
+                id: format!("rk-{}", now_nanos()),
+                method: ipc_method,
+                model,
+                prompt: Some(body_str.to_string()),
+                system: Some(query),
+                target_id: None,
+            })
+            .is_err()
+        {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC rerank request failed\"}}",
+            )?;
+            return Ok(());
+        }
+        let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
+            "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
+        });
+        let status = if resp_line.contains("\"ok\":false") {
+            502
+        } else {
+            200
+        };
+        let status_text = if status == 200 { "OK" } else { "Bad Gateway" };
+        write_http_response(
+            &mut stream,
+            status,
+            status_text,
+            "application/json",
+            resp_line.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/classify
+    if method == "POST" && path == "/v1/classify" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let input = extract_json_string(&body_str, "input")
+            .or_else(|| extract_json_string(&body_str, "text"))
+            .unwrap_or_default();
+        if input.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"input is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        if ipc
+            .send_request(&Request {
+                id: format!("cls-{}", now_nanos()),
+                method: Method::Classify,
+                model,
+                prompt: Some(input),
+                system: None,
+                target_id: None,
+            })
+            .is_err()
+        {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC classify request failed\"}}",
+            )?;
+            return Ok(());
+        }
+        let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
+            "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
+        });
+        let status = if resp_line.contains("\"ok\":false") {
+            502
+        } else {
+            200
+        };
+        let status_text = if status == 200 { "OK" } else { "Bad Gateway" };
+        write_http_response(
+            &mut stream,
+            status,
+            status_text,
+            "application/json",
+            resp_line.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/audio/transcriptions
+    if method == "POST" && path == "/v1/audio/transcriptions" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let _ = ipc.send_request(&Request {
+            id: format!("asr-{}", now_nanos()),
+            method: Method::Transcribe,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        });
+        let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
+            "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
+        });
+        let status = if resp_line.contains("\"ok\":false") {
+            501
+        } else {
+            200
+        };
+        let status_text = if status == 200 {
+            "OK"
+        } else {
+            "Not Implemented"
+        };
+        write_http_response(
+            &mut stream,
+            status,
+            status_text,
+            "application/json",
+            resp_line.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
     write_http_response(
         &mut stream,
         404,

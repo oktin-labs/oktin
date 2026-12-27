@@ -1,0 +1,255 @@
+//! Pure-Rust zero-dependency Vision-Language frontend (`--features vision`).
+//!
+//! Includes Base64 decoding, uncompressed PPM (`P6`) and 24/32-bit BMP image decoding,
+//! bilinear resizing, ImageNet/SigLIP normalization, and ViT patchification.
+
+/// Decoded interleaved RGB8 image buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+impl RgbImage {
+    /// Zeroizes raw pixel bytes for ZDR compliance.
+    pub fn zeroize(&mut self) {
+        oktin_protocol::zeroize_bytes(&mut self.pixels);
+    }
+}
+
+/// Decodes standard Base64 (ignoring ASCII whitespace) into raw bytes.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let clean = input.split_once(',').map(|(_, rest)| rest).unwrap_or(input);
+    let mut vals = Vec::with_capacity(clean.len());
+    for b in clean.bytes() {
+        match b {
+            b'A'..=b'Z' => vals.push(b - b'A'),
+            b'a'..=b'z' => vals.push(b - b'a' + 26),
+            b'0'..=b'9' => vals.push(b - b'0' + 52),
+            b'+' | b'-' => vals.push(62),
+            b'/' | b'_' => vals.push(63),
+            b'=' => vals.push(64),
+            b' ' | b'\n' | b'\r' | b'\t' => {}
+            _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
+        }
+    }
+    if vals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let a = chunk[0] as u32;
+        let b = chunk[1] as u32;
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if chunk.len() > 2 && chunk[2] != 64 {
+            let c = chunk[2] as u32;
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            if chunk.len() > 3 && chunk[3] != 64 {
+                let d = chunk[3] as u32;
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a PPM (`P6`) or uncompressed 24/32-bit BMP image into [`RgbImage`].
+pub fn decode_image_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
+    if bytes.starts_with(b"P6") {
+        return decode_ppm(bytes);
+    }
+    if bytes.starts_with(b"BM") {
+        return decode_bmp(bytes);
+    }
+    Err(
+        "unsupported image format (pure-Rust decoder supports P6 PPM and 24/32-bit BMP)"
+            .to_string(),
+    )
+}
+
+fn decode_ppm(bytes: &[u8]) -> Result<RgbImage, String> {
+    let mut i = 2usize;
+    let mut tokens = Vec::with_capacity(3);
+    while tokens.len() < 3 {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if start == i {
+            return Err("truncated PPM header".to_string());
+        }
+        let s = std::str::from_utf8(&bytes[start..i]).map_err(|_| "invalid PPM header UTF-8")?;
+        tokens.push(s.parse::<usize>().map_err(|_| "invalid PPM number")?);
+    }
+    if i >= bytes.len() {
+        return Err("missing PPM pixel separator".to_string());
+    }
+    i += 1; // single whitespace byte after maxval
+    let (w, h, maxv) = (tokens[0], tokens[1], tokens[2]);
+    if w == 0 || h == 0 || maxv != 255 {
+        return Err("unsupported PPM dimensions or maxval".to_string());
+    }
+    let need = w
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or("PPM size overflow")?;
+    if bytes.len() - i < need {
+        return Err("truncated PPM pixel data".to_string());
+    }
+    Ok(RgbImage {
+        width: w,
+        height: h,
+        pixels: bytes[i..i + need].to_vec(),
+    })
+}
+
+fn decode_bmp(bytes: &[u8]) -> Result<RgbImage, String> {
+    if bytes.len() < 54 {
+        return Err("truncated BMP header".to_string());
+    }
+    let data_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+    if width <= 0 || height == 0 || (bpp != 24 && bpp != 32) {
+        return Err("unsupported BMP dimensions or bit depth".to_string());
+    }
+    let w = width as usize;
+    let top_down = height < 0;
+    let h = height.unsigned_abs() as usize;
+    let row_bytes = (w * (bpp / 8)).div_ceil(4) * 4;
+    let need = data_offset
+        .checked_add(row_bytes.checked_mul(h).ok_or("BMP size overflow")?)
+        .ok_or("BMP offset overflow")?;
+    if bytes.len() < need {
+        return Err("truncated BMP pixel data".to_string());
+    }
+    let ch = bpp / 8;
+    let mut pixels = vec![0u8; w * h * 3];
+    for y in 0..h {
+        let src_y = if top_down { y } else { h - 1 - y };
+        let src_row = &bytes[data_offset + src_y * row_bytes..];
+        let dst_row = &mut pixels[y * w * 3..(y + 1) * w * 3];
+        for x in 0..w {
+            let b = src_row[x * ch];
+            let g = src_row[x * ch + 1];
+            let r = src_row[x * ch + 2];
+            dst_row[x * 3] = r;
+            dst_row[x * 3 + 1] = g;
+            dst_row[x * 3 + 2] = b;
+        }
+    }
+    Ok(RgbImage {
+        width: w,
+        height: h,
+        pixels,
+    })
+}
+
+/// Resizes an [`RgbImage`] using bilinear interpolation.
+pub fn resize_bilinear(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
+    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+        return RgbImage {
+            width: dst_w,
+            height: dst_h,
+            pixels: vec![0u8; dst_w * dst_h * 3],
+        };
+    }
+    let mut out = vec![0u8; dst_w * dst_h * 3];
+    let x_scale = (src.width as f32) / (dst_w as f32);
+    let y_scale = (src.height as f32) / (dst_h as f32);
+    for y in 0..dst_h {
+        let sy = ((y as f32 + 0.5) * y_scale - 0.5).clamp(0.0, (src.height - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src.height - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..dst_w {
+            let sx = ((x as f32 + 0.5) * x_scale - 0.5).clamp(0.0, (src.width - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src.width - 1);
+            let fx = sx - x0 as f32;
+            for c in 0..3 {
+                let p00 = src.pixels[(y0 * src.width + x0) * 3 + c] as f32;
+                let p01 = src.pixels[(y0 * src.width + x1) * 3 + c] as f32;
+                let p10 = src.pixels[(y1 * src.width + x0) * 3 + c] as f32;
+                let p11 = src.pixels[(y1 * src.width + x1) * 3 + c] as f32;
+                let top = p00 + (p01 - p00) * fx;
+                let bot = p10 + (p11 - p10) * fx;
+                out[(y * dst_w + x) * 3 + c] =
+                    (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RgbImage {
+        width: dst_w,
+        height: dst_h,
+        pixels: out,
+    }
+}
+
+/// Converts an RGB8 image into normalized ViT patches `[num_patches, 3 * patch * patch]`.
+pub fn extract_patches(
+    img: &RgbImage,
+    patch_size: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> (Vec<f32>, usize, usize) {
+    if patch_size == 0 || img.width < patch_size || img.height < patch_size {
+        return (Vec::new(), 0, 0);
+    }
+    let cols = img.width / patch_size;
+    let rows = img.height / patch_size;
+    let patch_dim = 3 * patch_size * patch_size;
+    let mut out = Vec::with_capacity(rows * cols * patch_dim);
+    for pr in 0..rows {
+        for pc in 0..cols {
+            for c in 0..3 {
+                let inv_std = 1.0 / std[c].max(1e-6);
+                for dy in 0..patch_size {
+                    let y = pr * patch_size + dy;
+                    for dx in 0..patch_size {
+                        let x = pc * patch_size + dx;
+                        let px = img.pixels[(y * img.width + x) * 3 + c] as f32 / 255.0;
+                        out.push((px - mean[c]) * inv_std);
+                    }
+                }
+            }
+        }
+    }
+    (out, rows * cols, patch_dim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_base64_ppm_resize_and_patchify() {
+        let raw =
+            decode_base64("data:image/x-portable-pixmap;base64,UDYKMiAyCjI1NQAAAAAA").expect("b64");
+        assert!(raw.starts_with(b"P6"));
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        let img = decode_image_rgb(&ppm).expect("ppm decode");
+        assert_eq!((img.width, img.height), (2, 2));
+        let resized = resize_bilinear(&img, 4, 4);
+        assert_eq!((resized.width, resized.height), (4, 4));
+        let (patches, n, pdim) = extract_patches(&resized, 2, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
+        assert_eq!(n, 4);
+        assert_eq!(pdim, 12);
+        assert_eq!(patches.len(), 48);
+    }
+}

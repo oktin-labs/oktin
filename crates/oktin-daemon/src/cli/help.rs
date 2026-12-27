@@ -6,6 +6,9 @@ pub fn print_usage() {
          Available Commands:\n\
            serve | up    Start oktin daemon (CPU, GPU, or Hybrid)\n\
            run           Run a model (auto-detects best device, defaults to Q4)\n\
+           embed         Compute dense text embeddings (mean | cls | last | weighted_mean)\n\
+           rerank        Rank documents against a query by relevance score\n\
+           classify      Classify text or compute reward score\n\
            pull          Pull a SafeTensors model from Hugging Face (single or sharded)\n\
            list | ls     List models\n\
            ps            List running models\n\

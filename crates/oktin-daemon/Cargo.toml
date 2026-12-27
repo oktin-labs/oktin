@@ -18,6 +18,8 @@ rocm = ["oktin-rocm/rocm"]
 metal = ["oktin-metal/metal"]
 vulkan = ["oktin-vulkan/vulkan"]
 quant-e8p = ["oktin-core/quant-e8p"]
+vision = ["oktin-core/vision"]
+audio = ["oktin-core/audio"]
 
 [dependencies]
 oktin-backend = { path = "../oktin-backend" }

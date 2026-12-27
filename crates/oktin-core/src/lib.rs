@@ -1,12 +1,17 @@
+#[cfg(feature = "audio")]
+pub mod audio;
 pub mod bitnet_158;
 pub mod cpu_engine;
 pub mod flash_stream;
 pub mod grammar;
 pub mod kv_sink;
 pub mod kv_turbo;
+pub mod linear_attn;
 pub mod moe_cache;
 pub mod runtime;
 pub mod speculative;
+#[cfg(feature = "vision")]
+pub mod vision;
 
 pub use cpu_engine::{CpuLayer, CpuModelConfig, CpuResidentEngine, Rope};
 

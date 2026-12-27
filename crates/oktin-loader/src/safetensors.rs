@@ -14,12 +14,27 @@ fn string_array_in(obj: &BTreeMap<String, JsonValue>, key: &str) -> Vec<String> 
         .unwrap_or_default()
 }
 
-/// Fail fast with an actionable error when `config.json` declares an architecture
-/// that cannot be executed by the decoder-only Transformer engine, instead of
-/// letting the forward pass fail later with a misleading `missing tensor` error.
-fn check_model_config(cfg: &JsonValue) -> Result<(), LoaderError> {
+struct DetectedCapabilities {
+    capabilities: Vec<String>,
+    is_causal: bool,
+    is_linear: bool,
+    architectures: Vec<String>,
+    layer_types: Vec<String>,
+}
+
+/// Inspects `config.json` and detects capabilities across causal LMs, encoders
+/// (embeddings/rerankers/classifiers), hybrid linear-attention models (`Qwen3.5`/Mamba),
+/// vision-language models, and audio/ASR models. Only truly unknown `model_type` values
+/// fail fast here so multi-modal checkpoints can always be inspected cleanly.
+fn detect_config_capabilities(cfg: &JsonValue) -> Result<DetectedCapabilities, LoaderError> {
     let Some(root) = cfg.as_object() else {
-        return Ok(());
+        return Ok(DetectedCapabilities {
+            capabilities: Vec::new(),
+            is_causal: true,
+            is_linear: false,
+            architectures: Vec::new(),
+            layer_types: Vec::new(),
+        });
     };
     let text_cfg = root.get("text_config").and_then(JsonValue::as_object);
 
@@ -46,6 +61,20 @@ fn check_model_config(cfg: &JsonValue) -> Result<(), LoaderError> {
         || text_cfg.is_some_and(|t| {
             t.get("vision_config")
                 .is_some_and(|v| !matches!(v, JsonValue::Null))
+        })
+        || architectures.iter().any(|a| {
+            let l = a.to_ascii_lowercase();
+            l.contains("forimagetotext") || l.contains("forvision") || l.contains("_vl")
+        });
+    let has_audio = root
+        .get("audio_config")
+        .is_some_and(|v| !matches!(v, JsonValue::Null))
+        || model_type
+            .as_deref()
+            .is_some_and(|mt| mt.eq_ignore_ascii_case("whisper"))
+        || architectures.iter().any(|a| {
+            let l = a.to_ascii_lowercase();
+            l.contains("whisper") || l.contains("audio")
         });
     let has_linear_attn = root
         .get("linear_attn_config")
@@ -58,39 +87,66 @@ fn check_model_config(cfg: &JsonValue) -> Result<(), LoaderError> {
             .iter()
             .any(|t| t.eq_ignore_ascii_case("linear_attention"));
 
-    let reason = if has_vision {
-        Some(
-            "vision/multimodal models are not supported (text-only decoder weights required)"
-                .to_string(),
-        )
-    } else if has_linear_attn {
-        Some("hybrid linear attention (Gated DeltaNet) layers are not supported".to_string())
-    } else if architectures.iter().any(|a| {
-        let lower = a.to_ascii_lowercase();
-        lower.contains("conditionalgeneration")
-            || lower.contains("forimagetotext")
-            || lower.contains("forvision")
-    }) {
-        Some("multimodal conditional-generation architectures are not supported".to_string())
-    } else if let Some(mt) = model_type.as_deref()
-        && !ModelArch::from_model_type(mt).is_supported()
+    let arch = model_type
+        .as_deref()
+        .map(ModelArch::from_model_type)
+        .unwrap_or(ModelArch::Unknown);
+    if let Some(mt) = model_type.as_deref()
+        && !arch.is_supported()
     {
-        Some(format!(
-            "unsupported model_type; supported types: {}",
+        let reason = format!(
+            "unsupported model_type '{mt}'; supported types: {}",
             ModelArch::supported_model_types().join(", ")
-        ))
-    } else {
-        None
-    };
-
-    if let Some(reason) = reason {
+        );
         return Err(LoaderError::UnsupportedArchitecture {
             model_type,
             architectures,
             reason,
         });
     }
-    Ok(())
+
+    let desc = arch.descriptor();
+    let is_causal = desc.is_causal;
+    let is_linear = has_linear_attn || desc.has_linear_attention;
+    let mut caps = Vec::new();
+    let is_seq_cls = architectures
+        .iter()
+        .any(|a| a.to_ascii_lowercase().contains("forsequenceclassification"));
+    let is_reward = architectures
+        .iter()
+        .any(|a| a.to_ascii_lowercase().contains("forreward"));
+
+    if is_seq_cls || is_reward {
+        caps.push("classification".to_string());
+        caps.push("rerank".to_string());
+    }
+    if arch.is_encoder_only() {
+        caps.push("embedding".to_string());
+        if !caps.iter().any(|c| c == "rerank") {
+            caps.push("rerank".to_string());
+        }
+    } else if !matches!(arch, ModelArch::Whisper) && !is_seq_cls && !is_reward {
+        caps.push("text-generation".to_string());
+        if desc.supports_embedding {
+            caps.push("embedding".to_string());
+        }
+    }
+    if is_linear {
+        caps.push("hybrid-linear".to_string());
+    }
+    if has_vision {
+        caps.push("vision-language".to_string());
+    }
+    if has_audio {
+        caps.push("audio-asr".to_string());
+    }
+    Ok(DetectedCapabilities {
+        capabilities: caps,
+        is_causal,
+        is_linear,
+        architectures,
+        layer_types,
+    })
 }
 
 #[derive(Debug)]
@@ -285,11 +341,29 @@ impl SafeTensorsLoader {
             if let Ok(cfg_text) = fs::read_to_string(config_path)
                 && let Ok(cfg_val) = parse_json(&cfg_text)
             {
-                check_model_config(&cfg_val)?;
+                let detected = detect_config_capabilities(&cfg_val)?;
                 if let JsonValue::Object(cfg) = cfg_val {
                     let text_cfg = cfg.get("text_config").and_then(JsonValue::as_object);
                     let get_val =
                         |key: &str| cfg.get(key).or_else(|| text_cfg.and_then(|t| t.get(key)));
+                    metadata.capabilities = detected.capabilities;
+                    metadata.is_causal = detected.is_causal;
+                    metadata.has_linear_attention = detected.is_linear;
+                    metadata.architectures = detected.architectures;
+                    metadata.layer_types = detected.layer_types;
+                    metadata.has_vision = cfg
+                        .get("vision_config")
+                        .is_some_and(|v| !matches!(v, JsonValue::Null));
+                    metadata.has_audio = cfg
+                        .get("audio_config")
+                        .is_some_and(|v| !matches!(v, JsonValue::Null))
+                        || cfg
+                            .get("model_type")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|mt| mt.eq_ignore_ascii_case("whisper"));
+                    metadata.num_labels = get_val("num_labels")
+                        .and_then(JsonValue::as_u64)
+                        .map(|v| v as usize);
 
                     metadata.model_type = cfg
                         .get("model_type")
@@ -1112,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reject_qwen35_conditional_generation_config() {
+    fn test_detect_qwen35_conditional_generation_capabilities() {
         let dir = temp_model_dir("qwen35");
         let config = r#"{
             "model_type": "qwen3_5",
@@ -1127,20 +1201,18 @@ mod tests {
         fs::write(dir.join("config.json"), config).expect("write config");
         let path = write_minimal_safetensors(&dir);
 
-        assert_unsupported(
-            &path,
-            &[
-                "model_type=qwen3_5",
-                "Qwen3_5ForConditionalGeneration",
-                "vision/multimodal",
-            ],
-        );
+        let loader = open_model_auto(&path).expect("qwen3_5 should load for capability routing");
+        let meta = loader.metadata();
+        assert!(meta.has_vision);
+        assert!(meta.has_linear_attention);
+        assert!(meta.capabilities.iter().any(|c| c == "hybrid-linear"));
+        assert!(meta.capabilities.iter().any(|c| c == "vision-language"));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_reject_hybrid_linear_attention_config() {
+    fn test_detect_hybrid_linear_attention_config() {
         let dir = temp_model_dir("gdn");
         let config = r#"{
             "model_type": "qwen3_5_text",
@@ -1153,9 +1225,68 @@ mod tests {
         fs::write(dir.join("config.json"), config).expect("write config");
         let path = write_minimal_safetensors(&dir);
 
-        assert_unsupported(&path, &["linear attention", "Gated DeltaNet"]);
+        let loader = open_model_auto(&path).expect("hybrid linear config should load");
+        let meta = loader.metadata();
+        assert!(meta.has_linear_attention);
+        assert_eq!(meta.layer_types.len(), 3);
+        assert!(meta.capabilities.iter().any(|c| c == "hybrid-linear"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detect_encoder_classifier_and_multimodal_configs() {
+        let dir_bert = temp_model_dir("bert");
+        fs::write(
+            dir_bert.join("config.json"),
+            r#"{"model_type":"bert","architectures":["BertModel"],"hidden_size":384}"#,
+        )
+        .expect("write config");
+        let loader = open_model_auto(write_minimal_safetensors(&dir_bert)).expect("bert load");
+        assert!(!loader.metadata().is_causal);
+        assert!(
+            loader
+                .metadata()
+                .capabilities
+                .iter()
+                .any(|c| c == "embedding")
+        );
+        let _ = fs::remove_dir_all(&dir_bert);
+
+        let dir_cls = temp_model_dir("qwen3_cls");
+        fs::write(
+            dir_cls.join("config.json"),
+            r#"{"model_type":"qwen3","architectures":["Qwen3ForSequenceClassification"],"num_labels":2}"#,
+        )
+        .expect("write config");
+        let loader = open_model_auto(write_minimal_safetensors(&dir_cls)).expect("cls load");
+        assert_eq!(loader.metadata().num_labels, Some(2));
+        assert!(
+            loader
+                .metadata()
+                .capabilities
+                .iter()
+                .any(|c| c == "classification")
+        );
+        assert!(loader.metadata().capabilities.iter().any(|c| c == "rerank"));
+        let _ = fs::remove_dir_all(&dir_cls);
+
+        let dir_wh = temp_model_dir("whisper");
+        fs::write(
+            dir_wh.join("config.json"),
+            r#"{"model_type":"whisper","architectures":["WhisperForConditionalGeneration"]}"#,
+        )
+        .expect("write config");
+        let loader = open_model_auto(write_minimal_safetensors(&dir_wh)).expect("whisper load");
+        assert!(loader.metadata().has_audio);
+        assert!(
+            loader
+                .metadata()
+                .capabilities
+                .iter()
+                .any(|c| c == "audio-asr")
+        );
+        let _ = fs::remove_dir_all(&dir_wh);
     }
 
     #[test]

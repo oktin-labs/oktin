@@ -816,6 +816,242 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 ),
             );
         }
+        Method::Embed => {
+            let input = req.prompt.as_deref().unwrap_or("");
+            if input.is_empty() {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(&req.id, "missing_input", "prompt/input is required"),
+                );
+                return;
+            }
+            let opts = req.system.as_deref().unwrap_or("");
+            let mut pooling = oktin_protocol::PoolingMode::Mean;
+            let mut normalize = true;
+            for part in opts.split(';') {
+                if let Some((k, v)) = part.split_once('=') {
+                    match k.trim() {
+                        "pooling" => {
+                            if let Some(p) = oktin_protocol::PoolingMode::parse(v) {
+                                pooling = p;
+                            }
+                        }
+                        "normalize" => {
+                            normalize = !matches!(v.trim(), "0" | "false" | "no");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let token_ids = if let Some(tok) = &state.tokenizer {
+                tok.encode_with_special(input)
+            } else {
+                tokenize_words(input)
+            };
+            let prompt_tokens = token_ids.len();
+            if let Ok(mut cq) = state.cpu_q4_engine.lock()
+                && let Some(ref mut ce) = *cq
+            {
+                let mut vec = ce.embed(&token_ids, pooling, normalize);
+                let _ = write_ndjson_line(
+                    writer,
+                    &oktin_ipc::format_embedding(&req.id, &vec, prompt_tokens),
+                );
+                if state.zdr.mode != ZdrMode::Standard {
+                    oktin_protocol::zeroize_f32(&mut vec);
+                }
+                return;
+            }
+            if let Ok(mut bg) = state.backend_engine.lock()
+                && let Some(ref mut be) = *bg
+            {
+                match be.embed(&token_ids, pooling, normalize) {
+                    Ok(mut vec) => {
+                        let _ = write_ndjson_line(
+                            writer,
+                            &oktin_ipc::format_embedding(&req.id, &vec, prompt_tokens),
+                        );
+                        if state.zdr.mode != ZdrMode::Standard {
+                            oktin_protocol::zeroize_f32(&mut vec);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = write_ndjson_line(
+                            writer,
+                            &format_error(&req.id, &err.code, &err.message),
+                        );
+                    }
+                }
+                return;
+            }
+            let _ = write_ndjson_line(
+                writer,
+                &format_error(
+                    &req.id,
+                    "embed_unavailable",
+                    "CPU or ComputeBackend engine must be loaded for embeddings",
+                ),
+            );
+        }
+        Method::Rerank | Method::Score => {
+            let query = req.system.as_deref().unwrap_or("");
+            let docs_raw = req.prompt.as_deref().unwrap_or("");
+            let docs = if docs_raw.trim_start().starts_with('{')
+                || docs_raw.trim_start().starts_with('[')
+            {
+                let parsed = oktin_ipc::extract_json_string_array(docs_raw, "documents");
+                if parsed.is_empty() && !docs_raw.is_empty() {
+                    vec![docs_raw.to_string()]
+                } else {
+                    parsed
+                }
+            } else if docs_raw.is_empty() {
+                Vec::new()
+            } else {
+                vec![docs_raw.to_string()]
+            };
+            if docs.is_empty() {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(&req.id, "missing_documents", "documents are required"),
+                );
+                return;
+            }
+            if let Ok(mut cq) = state.cpu_q4_engine.lock()
+                && let Some(ref mut ce) = *cq
+            {
+                let mut total_toks = 0usize;
+                let mut scored: Vec<(usize, f32)> = Vec::with_capacity(docs.len());
+                if ce.has_score_head() {
+                    for (idx, doc) in docs.iter().enumerate() {
+                        let pair = format!("{query}\n\n{doc}");
+                        let toks = if let Some(tok) = &state.tokenizer {
+                            tok.encode_with_special(&pair)
+                        } else {
+                            tokenize_words(&pair)
+                        };
+                        total_toks += toks.len();
+                        let s = ce
+                            .classify_or_score(&toks)
+                            .ok()
+                            .and_then(|v| v.first().copied())
+                            .map(oktin_backend::math::sigmoid_f32)
+                            .unwrap_or(0.0);
+                        scored.push((idx, s));
+                    }
+                } else {
+                    // Fallback: cosine similarity between query and document embeddings.
+                    let q_toks = if let Some(tok) = &state.tokenizer {
+                        tok.encode_with_special(query)
+                    } else {
+                        tokenize_words(query)
+                    };
+                    total_toks += q_toks.len();
+                    let mut q_emb = ce.embed(&q_toks, oktin_protocol::PoolingMode::Mean, true);
+                    for (idx, doc) in docs.iter().enumerate() {
+                        let d_toks = if let Some(tok) = &state.tokenizer {
+                            tok.encode_with_special(doc)
+                        } else {
+                            tokenize_words(doc)
+                        };
+                        total_toks += d_toks.len();
+                        let mut d_emb = ce.embed(&d_toks, oktin_protocol::PoolingMode::Mean, true);
+                        let sim = oktin_backend::math::cosine_similarity(&q_emb, &d_emb);
+                        if state.zdr.mode != ZdrMode::Standard {
+                            oktin_protocol::zeroize_f32(&mut d_emb);
+                        }
+                        scored.push((idx, sim));
+                    }
+                    if state.zdr.mode != ZdrMode::Standard {
+                        oktin_protocol::zeroize_f32(&mut q_emb);
+                    }
+                }
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let _ = write_ndjson_line(
+                    writer,
+                    &oktin_ipc::format_rerank_scores(&req.id, &scored, total_toks),
+                );
+                return;
+            }
+            let _ = write_ndjson_line(
+                writer,
+                &format_error(
+                    &req.id,
+                    "rerank_unavailable",
+                    "CPU engine must be loaded for reranking",
+                ),
+            );
+        }
+        Method::Classify => {
+            let input = req.prompt.as_deref().unwrap_or("");
+            if input.is_empty() {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(&req.id, "missing_input", "prompt/input is required"),
+                );
+                return;
+            }
+            let token_ids = if let Some(tok) = &state.tokenizer {
+                tok.encode_with_special(input)
+            } else {
+                tokenize_words(input)
+            };
+            if let Ok(mut cq) = state.cpu_q4_engine.lock()
+                && let Some(ref mut ce) = *cq
+            {
+                match ce.classify_or_score(&token_ids) {
+                    Ok(mut logits) => {
+                        if logits.len() > 1 {
+                            oktin_backend::math::softmax_inplace(&mut logits);
+                        }
+                        let scores: Vec<(String, usize, f32)> = logits
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &s)| (format!("LABEL_{i}"), i, s))
+                            .collect();
+                        let _ = write_ndjson_line(
+                            writer,
+                            &oktin_ipc::format_classification(&req.id, &scores, token_ids.len()),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = write_ndjson_line(
+                            writer,
+                            &format_error(&req.id, "classify_unsupported", &e),
+                        );
+                    }
+                }
+                return;
+            }
+            let _ = write_ndjson_line(
+                writer,
+                &format_error(
+                    &req.id,
+                    "classify_unavailable",
+                    "CPU engine with score.weight/classifier.weight must be loaded",
+                ),
+            );
+        }
+        Method::Transcribe => {
+            #[cfg(not(feature = "audio"))]
+            let _ = write_ndjson_line(
+                writer,
+                &format_error(
+                    &req.id,
+                    "feature_disabled",
+                    "audio transcription requires compiling with '--features audio'",
+                ),
+            );
+            #[cfg(feature = "audio")]
+            let _ = write_ndjson_line(
+                writer,
+                &format_error(
+                    &req.id,
+                    "audio_model_required",
+                    "load a Whisper or audio-language model to transcribe audio",
+                ),
+            );
+        }
         Method::Unknown(other) => {
             let _ = write_ndjson_line(
                 writer,
