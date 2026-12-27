@@ -202,6 +202,77 @@ pub(crate) fn is_safe_hf_repo(repo: &str) -> bool {
     })
 }
 
+const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+
+/// Resolve the user-private home directory, falling back to `USERPROFILE` on Windows
+/// where `HOME` is often unset. Matches the convention used elsewhere in Oktin.
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Validate and normalize an `HF_ENDPOINT` base URL (trailing slashes removed).
+fn normalize_hf_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    if rest.is_empty()
+        || rest.contains(char::is_whitespace)
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains("..")
+        || rest.contains('\\')
+        || rest.contains('@')
+    {
+        return None;
+    }
+    if rest.split('/').next().unwrap_or("").is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve the Hub base URL, honoring the standard `HF_ENDPOINT` variable
+/// (e.g. `https://hf-mirror.com`) for mirrors and offline-friendly networks.
+fn hf_endpoint() -> String {
+    match env::var_os("HF_ENDPOINT") {
+        Some(raw) if !raw.to_string_lossy().trim().is_empty() => {
+            match raw.to_str().and_then(normalize_hf_endpoint) {
+                Some(endpoint) => endpoint,
+                None => {
+                    oktin_log!(
+                        LogLevel::Error,
+                        "oktin-cli",
+                        "invalid_hf_endpoint",
+                        "HF_ENDPOINT must be an http(s) URL without query, fragment or '..'."
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        _ => DEFAULT_HF_ENDPOINT.to_string(),
+    }
+}
+
+fn hf_resolve_url(endpoint: &str, repo: &str, file: &str) -> String {
+    format!(
+        "{}/{repo}/resolve/main/{file}",
+        endpoint.trim_end_matches('/')
+    )
+}
+
+/// Keep curl's protocol restriction aligned with the configured endpoint scheme.
+fn curl_proto_for_endpoint(endpoint: &str) -> &'static str {
+    if endpoint.starts_with("http://") {
+        "=http,https"
+    } else {
+        "=https"
+    }
+}
+
 pub(crate) fn cmd_rm(args: &[String]) {
     if args.iter().any(|a| a == "--cache") {
         match oktin_loader::q4_cache::clear_q4_cache() {
@@ -239,16 +310,16 @@ pub(crate) fn cmd_rm(args: &[String]) {
         );
         process::exit(1);
     }
-    let Some(home) = env::var_os("HOME") else {
+    let Some(home) = home_dir() else {
         oktin_log!(
             LogLevel::Error,
             "oktin-cli",
             "missing_home",
-            "HOME is not set"
+            "Neither HOME nor USERPROFILE is set"
         );
         process::exit(1);
     };
-    let models_root = Path::new(&home).join(".local/share/oktin/models");
+    let models_root = home.join(".local/share/oktin/models");
     let target_path = models_root.join(target);
     if target_path.is_symlink() || target_path.is_file() {
         if let Err(err) = fs::remove_file(&target_path) {
@@ -313,15 +384,17 @@ pub(crate) fn cmd_pull(args: &[String]) {
         );
         process::exit(1);
     }
-    let Some(home) = env::var_os("HOME") else {
+    let Some(home) = home_dir() else {
         oktin_log!(
             LogLevel::Error,
             "oktin-cli",
             "missing_home",
-            "HOME is not set"
+            "Neither HOME nor USERPROFILE is set"
         );
         process::exit(1);
     };
+    let endpoint = hf_endpoint();
+    let proto = curl_proto_for_endpoint(&endpoint);
     let slug = repo.split('/').next_back().unwrap_or(repo).to_lowercase();
     if !is_safe_model_name(&slug) {
         oktin_log!(
@@ -332,7 +405,7 @@ pub(crate) fn cmd_pull(args: &[String]) {
         );
         process::exit(1);
     }
-    let models_root = Path::new(&home).join(".local/share/oktin/models");
+    let models_root = home.join(".local/share/oktin/models");
     let dest_dir = models_root.join(&slug);
     if let Err(err) = fs::create_dir_all(&dest_dir) {
         oktin_log!(
@@ -381,19 +454,19 @@ pub(crate) fn cmd_pull(args: &[String]) {
         process::exit(1);
     }
     let download_file = |file: &str, optional: bool| -> bool {
-        let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+        let url = hf_resolve_url(&endpoint, repo, file);
         let part_dest = dest_dir.join(format!("{file}.part"));
         let final_dest = dest_dir.join(file);
         if final_dest.exists() {
             println!("Skipping {file} (already downloaded).");
             return true;
         }
-        println!("Downloading {file} from {repo}...");
+        println!("Downloading {file} from {endpoint} ({repo})...");
         let status = Command::new("curl")
             .args([
                 "-fL",
                 "--proto",
-                "=https",
+                proto,
                 "--max-redirs",
                 "5",
                 "-C",
@@ -1063,6 +1136,70 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
     if mode_label == "synthetic_f32_ramp" {
         println!(
             "Note: Pass --model <name|path> to evaluate real SafeTensors weights; Q2_I64 requires imatrix calibration."
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_hf_endpoint_accepts_mirrors() {
+        assert_eq!(
+            normalize_hf_endpoint("https://hf-mirror.com"),
+            Some("https://hf-mirror.com".to_string())
+        );
+        assert_eq!(
+            normalize_hf_endpoint("  https://hf-mirror.com///  "),
+            Some("https://hf-mirror.com".to_string())
+        );
+        assert_eq!(
+            normalize_hf_endpoint("http://127.0.0.1:8080/hf/"),
+            Some("http://127.0.0.1:8080/hf".to_string())
+        );
+    }
+
+    #[test]
+    fn test_normalize_hf_endpoint_rejects_invalid_urls() {
+        for bad in [
+            "",
+            "hf-mirror.com",
+            "ftp://hf-mirror.com",
+            "https://",
+            "https://hf-mirror.com?token=x",
+            "https://hf-mirror.com/#frag",
+            "https://hf-mirror.com/../evil",
+            "https://user@hf-mirror.com",
+            "https://hf-mirror.com/a b",
+            "https://hf-mirror.com\\evil",
+        ] {
+            assert_eq!(normalize_hf_endpoint(bad), None, "should reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_hf_resolve_url_and_proto() {
+        assert_eq!(
+            hf_resolve_url(
+                DEFAULT_HF_ENDPOINT,
+                "Qwen/Qwen2.5-3B-Instruct",
+                "config.json"
+            ),
+            "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/main/config.json"
+        );
+        assert_eq!(
+            hf_resolve_url(
+                "https://hf-mirror.com/",
+                "Qwen/Qwen2.5-3B-Instruct",
+                "tokenizer.json"
+            ),
+            "https://hf-mirror.com/Qwen/Qwen2.5-3B-Instruct/resolve/main/tokenizer.json"
+        );
+        assert_eq!(curl_proto_for_endpoint("https://hf-mirror.com"), "=https");
+        assert_eq!(
+            curl_proto_for_endpoint("http://127.0.0.1:8080"),
+            "=http,https"
         );
     }
 }
