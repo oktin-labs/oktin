@@ -41,6 +41,33 @@ impl ModelArch {
         }
     }
 
+    /// Model types explicitly recognized by the declarative architecture registry.
+    pub fn supported_model_types() -> &'static [&'static str] {
+        &[
+            "qwen2",
+            "qwen2_vl",
+            "qwen3",
+            "qwen3_moe",
+            "gemma3",
+            "gemma3_text",
+            "phi3",
+            "phi4",
+            "phi4_mini",
+            "mistral",
+            "mixtral",
+            "llama",
+            "smollm",
+            "smollm2",
+            "deepseek",
+            "deepseek_v2",
+            "deepseek_v3",
+        ]
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
     pub fn descriptor(self) -> ArchDescriptor {
         match self {
             Self::Qwen2 | Self::Qwen3 | Self::Qwen3Moe => ArchDescriptor {
@@ -148,6 +175,16 @@ mod tests {
         assert_eq!(ModelArch::from_model_type("llama"), ModelArch::Llama);
         assert!(ModelArch::from_model_type("deepseek_v3").is_moe());
         assert!(!ModelArch::Qwen2.requires_qk_norm());
+        assert!(ModelArch::Qwen2.is_supported());
+        assert!(!ModelArch::from_model_type("qwen3_5").is_supported());
+        assert!(ModelArch::supported_model_types().contains(&"qwen3"));
+    }
+
+    #[test]
+    fn test_supported_model_types_match_registry() {
+        for mt in ModelArch::supported_model_types() {
+            assert!(ModelArch::from_model_type(mt).is_supported(), "{mt}");
+        }
     }
 
     #[test]

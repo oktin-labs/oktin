@@ -1,4 +1,97 @@
 use super::*;
+use crate::arch::ModelArch;
+use std::collections::BTreeMap;
+
+fn string_array_in(obj: &BTreeMap<String, JsonValue>, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Fail fast with an actionable error when `config.json` declares an architecture
+/// that cannot be executed by the decoder-only Transformer engine, instead of
+/// letting the forward pass fail later with a misleading `missing tensor` error.
+fn check_model_config(cfg: &JsonValue) -> Result<(), LoaderError> {
+    let Some(root) = cfg.as_object() else {
+        return Ok(());
+    };
+    let text_cfg = root.get("text_config").and_then(JsonValue::as_object);
+
+    let model_type = root
+        .get("model_type")
+        .and_then(JsonValue::as_str)
+        .or_else(|| {
+            text_cfg
+                .and_then(|t| t.get("model_type"))
+                .and_then(JsonValue::as_str)
+        })
+        .map(str::to_string);
+
+    let mut architectures = string_array_in(root, "architectures");
+    let mut layer_types = string_array_in(root, "layer_types");
+    if let Some(t) = text_cfg {
+        architectures.extend(string_array_in(t, "architectures"));
+        layer_types.extend(string_array_in(t, "layer_types"));
+    }
+
+    let has_vision = root
+        .get("vision_config")
+        .is_some_and(|v| !matches!(v, JsonValue::Null))
+        || text_cfg.is_some_and(|t| {
+            t.get("vision_config")
+                .is_some_and(|v| !matches!(v, JsonValue::Null))
+        });
+    let has_linear_attn = root
+        .get("linear_attn_config")
+        .is_some_and(|v| !matches!(v, JsonValue::Null))
+        || text_cfg.is_some_and(|t| {
+            t.get("linear_attn_config")
+                .is_some_and(|v| !matches!(v, JsonValue::Null))
+        })
+        || layer_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("linear_attention"));
+
+    let reason = if has_vision {
+        Some(
+            "vision/multimodal models are not supported (text-only decoder weights required)"
+                .to_string(),
+        )
+    } else if has_linear_attn {
+        Some("hybrid linear attention (Gated DeltaNet) layers are not supported".to_string())
+    } else if architectures.iter().any(|a| {
+        let lower = a.to_ascii_lowercase();
+        lower.contains("conditionalgeneration")
+            || lower.contains("forimagetotext")
+            || lower.contains("forvision")
+    }) {
+        Some("multimodal conditional-generation architectures are not supported".to_string())
+    } else if let Some(mt) = model_type.as_deref()
+        && !ModelArch::from_model_type(mt).is_supported()
+    {
+        Some(format!(
+            "unsupported model_type; supported types: {}",
+            ModelArch::supported_model_types().join(", ")
+        ))
+    } else {
+        None
+    };
+
+    if let Some(reason) = reason {
+        return Err(LoaderError::UnsupportedArchitecture {
+            model_type,
+            architectures,
+            reason,
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct SafeTensorsLoader {
@@ -201,60 +294,63 @@ impl SafeTensorsLoader {
         {
             let config_path = parent.join("config.json");
             if let Ok(cfg_text) = fs::read_to_string(config_path)
-                && let Ok(JsonValue::Object(cfg)) = parse_json(&cfg_text)
+                && let Ok(cfg_val) = parse_json(&cfg_text)
             {
-                metadata.hidden_size = cfg
-                    .get("hidden_size")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0) as u32;
-                metadata.layer_count = cfg
-                    .get("num_hidden_layers")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0) as u32;
-                metadata.vocab_size = cfg
-                    .get("vocab_size")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0) as u32;
-                metadata.num_attention_heads = cfg
-                    .get("num_attention_heads")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0) as u32;
-                metadata.num_key_value_heads = cfg
-                    .get("num_key_value_heads")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0) as u32;
-                metadata.intermediate_size = cfg
-                    .get("intermediate_size")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0) as u32;
-                if let Some(eps) = cfg.get("rms_norm_eps").and_then(JsonValue::as_f64) {
-                    metadata.rms_norm_eps = eps as f32;
+                check_model_config(&cfg_val)?;
+                if let JsonValue::Object(cfg) = cfg_val {
+                    metadata.hidden_size = cfg
+                        .get("hidden_size")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as u32;
+                    metadata.layer_count = cfg
+                        .get("num_hidden_layers")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as u32;
+                    metadata.vocab_size = cfg
+                        .get("vocab_size")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as u32;
+                    metadata.num_attention_heads = cfg
+                        .get("num_attention_heads")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as u32;
+                    metadata.num_key_value_heads = cfg
+                        .get("num_key_value_heads")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as u32;
+                    metadata.intermediate_size = cfg
+                        .get("intermediate_size")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as u32;
+                    if let Some(eps) = cfg.get("rms_norm_eps").and_then(JsonValue::as_f64) {
+                        metadata.rms_norm_eps = eps as f32;
+                    }
+                    if let Some(theta) = cfg.get("rope_theta").and_then(JsonValue::as_f64) {
+                        metadata.rope_theta = theta as f32;
+                    }
+                    metadata.bos_token_id = cfg
+                        .get("bos_token_id")
+                        .and_then(JsonValue::as_u64)
+                        .map(|v| v as u32);
+                    metadata.eos_token_id = cfg.get("eos_token_id").and_then(|v| {
+                        v.as_u64().map(|n| n as u32).or_else(|| {
+                            v.as_array()
+                                .and_then(|arr| arr.first())
+                                .and_then(JsonValue::as_u64)
+                                .map(|n| n as u32)
+                        })
+                    });
+                    metadata.max_position_embeddings = cfg
+                        .get("max_position_embeddings")
+                        .and_then(JsonValue::as_u64)
+                        .map(|v| v as u32);
+                    metadata.quantization_method = cfg
+                        .get("quantization_config")
+                        .and_then(JsonValue::as_object)
+                        .and_then(|q| q.get("quant_method"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
                 }
-                if let Some(theta) = cfg.get("rope_theta").and_then(JsonValue::as_f64) {
-                    metadata.rope_theta = theta as f32;
-                }
-                metadata.bos_token_id = cfg
-                    .get("bos_token_id")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as u32);
-                metadata.eos_token_id = cfg.get("eos_token_id").and_then(|v| {
-                    v.as_u64().map(|n| n as u32).or_else(|| {
-                        v.as_array()
-                            .and_then(|arr| arr.first())
-                            .and_then(JsonValue::as_u64)
-                            .map(|n| n as u32)
-                    })
-                });
-                metadata.max_position_embeddings = cfg
-                    .get("max_position_embeddings")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as u32);
-                metadata.quantization_method = cfg
-                    .get("quantization_config")
-                    .and_then(JsonValue::as_object)
-                    .and_then(|q| q.get("quant_method"))
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_string);
             }
         }
 
@@ -533,5 +629,130 @@ mod tests {
             assert_eq!(first, i as f32);
         }
         let _ = fs::remove_file(&path);
+    }
+
+    fn temp_model_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oktin_arch_test_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_minimal_safetensors(dir: &Path) -> PathBuf {
+        let path = dir.join("model.safetensors");
+        let header_json = r#"{"w.weight":{"dtype":"F16","shape":[2,4],"data_offsets":[0,16]}}"#;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+        buf.extend_from_slice(header_json.as_bytes());
+        buf.extend_from_slice(&[42u8; 16]);
+        fs::write(&path, &buf).expect("write safetensors");
+        path
+    }
+
+    fn assert_unsupported(path: &Path, expected_fragments: &[&str]) {
+        let err = match open_model_auto(path) {
+            Ok(_) => panic!("expected UnsupportedArchitecture, but model loaded"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            matches!(&err, LoaderError::UnsupportedArchitecture { .. }),
+            "expected UnsupportedArchitecture, got {err:?}"
+        );
+        for fragment in expected_fragments {
+            assert!(msg.contains(fragment), "expected '{fragment}' in '{msg}'");
+        }
+    }
+
+    #[test]
+    fn test_reject_qwen35_conditional_generation_config() {
+        let dir = temp_model_dir("qwen35");
+        let config = r#"{
+            "model_type": "qwen3_5",
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "vision_config": {"hidden_size": 1280},
+            "text_config": {
+                "model_type": "qwen3_5",
+                "num_hidden_layers": 32,
+                "layer_types": ["linear_attention", "full_attention"]
+            }
+        }"#;
+        fs::write(dir.join("config.json"), config).expect("write config");
+        let path = write_minimal_safetensors(&dir);
+
+        assert_unsupported(
+            &path,
+            &[
+                "model_type=qwen3_5",
+                "Qwen3_5ForConditionalGeneration",
+                "vision/multimodal",
+            ],
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reject_hybrid_linear_attention_config() {
+        let dir = temp_model_dir("gdn");
+        let config = r#"{
+            "model_type": "qwen3_5_text",
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "text_config": {
+                "layer_types": ["linear_attention", "linear_attention", "full_attention"],
+                "linear_attn_config": {"linear_conv_kernel_dim": 4}
+            }
+        }"#;
+        fs::write(dir.join("config.json"), config).expect("write config");
+        let path = write_minimal_safetensors(&dir);
+
+        assert_unsupported(&path, &["linear attention", "Gated DeltaNet"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reject_unknown_model_type() {
+        let dir = temp_model_dir("unknown_arch");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"future_arch","architectures":["FutureArchForCausalLM"]}"#,
+        )
+        .expect("write config");
+        let path = write_minimal_safetensors(&dir);
+
+        assert_unsupported(&path, &["unsupported model_type", "qwen2"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_supported_config_still_loads() {
+        let dir = temp_model_dir("qwen2");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"],"hidden_size":2048}"#,
+        )
+        .expect("write config");
+        let path = write_minimal_safetensors(&dir);
+
+        let loader = open_model_auto(&path).expect("supported config should load");
+        assert_eq!(loader.metadata().hidden_size, 2048);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_missing_config_remains_backward_compatible() {
+        let dir = temp_model_dir("no_config");
+        let path = write_minimal_safetensors(&dir);
+
+        let loader = open_model_auto(&path).expect("missing config should still load");
+        assert_eq!(loader.tensor_entries().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

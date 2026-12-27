@@ -9,10 +9,10 @@ use oktin_loader::open_model_auto;
 use oktin_protocol::{LogLevel, clean_debug_tags, oktin_log};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -636,7 +636,7 @@ fn ensure_daemon_running(
         .arg(quant_opt)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     if let Some(resolved) = resolve_model_file(model_arg) {
         cmd.arg("--model").arg(resolved);
@@ -651,6 +651,31 @@ fn ensure_daemon_running(
         .spawn()
         .map_err(|e| format!("failed to auto-spawn oktin daemon: {e}"))?;
 
+    // Retain the daemon's last stderr lines so an early exit (e.g. an unsupported
+    // model architecture) surfaces its actual error instead of only an exit status.
+    let stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let tail = Arc::clone(&stderr_tail);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut buf) = tail.lock() {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.len() > 4096 {
+                                let excess = buf.len() - 4096;
+                                buf.drain(..excess);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
     let timeout_secs: u64 = env::var("OKTIN_DAEMON_START_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -661,9 +686,21 @@ fn ensure_daemon_running(
             return Ok(client);
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!(
-                "oktin daemon exited early with status {status} while loading '{model_arg}'"
-            ));
+            // Give the stderr reader a moment to drain the pipe after process exit.
+            thread::sleep(Duration::from_millis(20));
+            let details = stderr_tail
+                .lock()
+                .ok()
+                .map(|buf| String::from_utf8_lossy(&buf).trim().to_string())
+                .filter(|s| !s.is_empty());
+            return Err(match details {
+                Some(details) => format!(
+                    "oktin daemon exited early with status {status} while loading '{model_arg}': {details}"
+                ),
+                None => format!(
+                    "oktin daemon exited early with status {status} while loading '{model_arg}'"
+                ),
+            });
         }
         thread::sleep(Duration::from_millis(10));
     }

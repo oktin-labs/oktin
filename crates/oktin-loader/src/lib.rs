@@ -332,6 +332,11 @@ pub enum LoaderError {
     },
     InvalidFormat(String),
     TensorNotFound(String),
+    UnsupportedArchitecture {
+        model_type: Option<String>,
+        architectures: Vec<String>,
+        reason: String,
+    },
 }
 
 impl fmt::Display for LoaderError {
@@ -364,6 +369,20 @@ impl fmt::Display for LoaderError {
             ),
             LoaderError::InvalidFormat(msg) => write!(f, "invalid format: {msg}"),
             LoaderError::TensorNotFound(name) => write!(f, "tensor not found: {name}"),
+            LoaderError::UnsupportedArchitecture {
+                model_type,
+                architectures,
+                reason,
+            } => write!(
+                f,
+                "unsupported model architecture: model_type={}, architectures={}; {reason}",
+                model_type.as_deref().unwrap_or("<none>"),
+                if architectures.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    architectures.join(", ")
+                }
+            ),
         }
     }
 }
