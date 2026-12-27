@@ -60,28 +60,50 @@ fn find_nvcc() -> Option<PathBuf> {
     None
 }
 
-fn detect_gpu_arch() -> Option<String> {
-    let output = Command::new("nvidia-smi")
+fn supported_nvcc_archs(nvcc: &Path) -> Vec<String> {
+    let Ok(output) = Command::new(nvcc).arg("--list-gpu-arch").output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("compute_"))
+        .map(|code| format!("sm_{code}"))
+        .collect()
+}
+
+fn detect_gpu_archs() -> Vec<String> {
+    let Ok(output) = Command::new("nvidia-smi")
         .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !output.status.success() {
-        return None;
+        return Vec::new();
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let mut parts = first.split('.');
-    let major = parts.next()?.trim();
-    let minor = parts.next()?.trim();
-    if !major.is_empty()
-        && !minor.is_empty()
-        && major.chars().all(|c| c.is_ascii_digit())
-        && minor.chars().all(|c| c.is_ascii_digit())
-    {
-        Some(format!("sm_{major}{minor}"))
-    } else {
-        None
+    let mut archs: Vec<String> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some((major, minor)) = line.split_once('.') {
+            let major = major.trim();
+            let minor = minor.trim();
+            if !major.is_empty()
+                && !minor.is_empty()
+                && major.chars().all(|c| c.is_ascii_digit())
+                && minor.chars().all(|c| c.is_ascii_digit())
+            {
+                let sm = format!("sm_{major}{minor}");
+                if !archs.contains(&sm) {
+                    archs.push(sm);
+                }
+            }
+        }
     }
+    archs
 }
 
 fn arch_to_gencode(arch: &str) -> String {
@@ -91,6 +113,15 @@ fn arch_to_gencode(arch: &str) -> String {
         .or_else(|| trimmed.strip_prefix("compute_"))
         .unwrap_or(trimmed);
     format!("-gencode=arch=compute_{code},code=sm_{code}")
+}
+
+fn arch_to_ptx_gencode(arch: &str) -> String {
+    let trimmed = arch.trim();
+    let code = trimmed
+        .strip_prefix("sm_")
+        .or_else(|| trimmed.strip_prefix("compute_"))
+        .unwrap_or(trimmed);
+    format!("-gencode=arch=compute_{code},code=compute_{code}")
 }
 
 fn find_cuda_lib_dir(nvcc: &Path) -> Option<PathBuf> {
@@ -135,23 +166,59 @@ fn main() {
         "CUDA feature enabled but nvcc was not found. Set CUDA_HOME/CUDA_PATH, add nvcc to PATH, or install the CUDA toolkit.",
     );
 
-    let arch_env = env::var("OKTIN_CUDA_ARCH")
+    let supported = supported_nvcc_archs(&nvcc);
+    let raw_archs: Vec<String> = match env::var("OKTIN_CUDA_ARCH")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(detect_gpu_arch)
-        .unwrap_or_else(|| {
-            println!(
-                "cargo:warning=Could not detect GPU compute capability via nvidia-smi; defaulting to sm_75. Set OKTIN_CUDA_ARCH to override."
-            );
-            "sm_75".to_string()
-        });
+    {
+        Some(val) if val.trim().eq_ignore_ascii_case("all") => {
+            ["sm_61", "sm_75", "sm_80", "sm_86", "sm_89"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        }
+        Some(val) => val
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        None => {
+            let detected = detect_gpu_archs();
+            if detected.is_empty() {
+                println!(
+                    "cargo:warning=Could not detect GPU compute capability via nvidia-smi; defaulting to sm_75. Set OKTIN_CUDA_ARCH to override."
+                );
+                vec!["sm_75".to_string()]
+            } else {
+                detected
+            }
+        }
+    };
 
-    let arch_list: Vec<String> = arch_env
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
+    let mut arch_list: Vec<String> = Vec::new();
+    for arch in raw_archs {
+        if supported.is_empty() || supported.iter().any(|s| s == &arch) {
+            if !arch_list.contains(&arch) {
+                arch_list.push(arch);
+            }
+        } else {
+            println!(
+                "cargo:warning=Skipping CUDA arch {arch} (not supported by installed nvcc; supported: {})",
+                supported.join(", ")
+            );
+        }
+    }
+    if arch_list.is_empty() {
+        let fallback = supported
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "sm_75".to_string());
+        println!(
+            "cargo:warning=No requested CUDA arch supported by nvcc; falling back to {fallback}"
+        );
+        arch_list.push(fallback);
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let obj_path = out_dir.join("oktin_kernels.o");
@@ -174,6 +241,9 @@ fn main() {
         } else {
             for arch in &arch_list {
                 cmd.arg(arch_to_gencode(arch));
+            }
+            if let Some(highest) = arch_list.last() {
+                cmd.arg(arch_to_ptx_gencode(highest));
             }
         }
         if !cfg!(target_os = "windows") {

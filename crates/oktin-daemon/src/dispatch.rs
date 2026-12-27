@@ -239,17 +239,28 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
 
             let token_ids = if let Some(tok) = &state.tokenizer {
                 let rs = state.arch_desc.chat_role_start;
+                let sys = req.system.as_deref().filter(|s| !s.is_empty());
                 if (!rs.is_empty() && prompt.contains(rs)) || prompt.contains("<|im_start|>") {
                     // Already formatted as multi-turn chat prompt; do not double-wrap.
                     tok.encode_with_special(prompt)
                 } else {
                     let formatted = if tok.has_special_tokens("<|im_start|>", "<|im_end|>") {
-                        format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+                        if let Some(s) = sys {
+                            format!(
+                                "<|im_start|>system\n{s}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+                            )
+                        } else {
+                            format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+                        }
+                    } else if let Some(s) = sys {
+                        format!("{s}\n\n{prompt}")
                     } else {
                         prompt.to_string()
                     };
                     tok.encode_with_special(&formatted)
                 }
+            } else if let Some(s) = req.system.as_deref().filter(|s| !s.is_empty()) {
+                tokenize_words(&format!("{s}\n\n{prompt}"))
             } else {
                 tokenize_words(prompt)
             };
@@ -421,6 +432,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 };
                                 let vram_mb = (ce.total_vram_bytes() / (1024 * 1024)) as u64;
                                 let rss_mb = current_process_rss_mb();
+                                let peak_rss_mb = oktin_hw::peak_process_rss_mb();
+                                let weights_mb = ce.weights_bytes() as f64 / (1024.0 * 1024.0);
+                                let kv_cache_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
+                                let scratch_mb = ce.scratch_bytes() as f64 / (1024.0 * 1024.0);
+                                let load_ms = f64::from_bits(state.load_ms.load(Ordering::Relaxed));
                                 append_daemon_run_receipt(
                                     state.zdr,
                                     RunReceipt {
@@ -435,7 +451,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                         prompt_tokens: token_ids.len(),
                                         cached_tokens,
                                         output_tokens,
-                                        load_ms: 0.0,
+                                        load_ms,
                                         ttft_ms: ttft_ms as f64,
                                         decode_ms,
                                         decode_tps: RunReceipt::compute_decode_tps(
@@ -446,7 +462,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                             as f64,
                                         kv_hit_pct,
                                         rss_mb,
+                                        peak_rss_mb,
                                         vram_mb,
+                                        weights_mb,
+                                        kv_cache_mb,
+                                        scratch_mb,
                                         stop_reason: "completed".to_string(),
                                     },
                                 );
@@ -602,6 +622,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         } else {
                             (cached_tokens as f64 / token_ids.len() as f64) * 100.0
                         };
+                        let load_ms = f64::from_bits(state.load_ms.load(Ordering::Relaxed));
                         append_daemon_run_receipt(
                             state.zdr,
                             RunReceipt {
@@ -616,7 +637,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 prompt_tokens: token_ids.len(),
                                 cached_tokens,
                                 output_tokens,
-                                load_ms: 0.0,
+                                load_ms,
                                 ttft_ms: ttft_ms as f64,
                                 decode_ms,
                                 decode_tps: RunReceipt::compute_decode_tps(
@@ -626,7 +647,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 ) as f64,
                                 kv_hit_pct,
                                 rss_mb: (ce.memory_bytes() / (1024 * 1024)) as u64,
+                                peak_rss_mb: oktin_hw::peak_process_rss_mb(),
                                 vram_mb: 0,
+                                weights_mb: ce.weights_bytes() as f64 / (1024.0 * 1024.0),
+                                kv_cache_mb: ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0),
+                                scratch_mb: ce.scratch_bytes() as f64 / (1024.0 * 1024.0),
                                 stop_reason: "completed".to_string(),
                             },
                         );
@@ -748,6 +773,46 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     &req.id,
                     "no_model_loaded",
                     "No model weights loaded. Start daemon with --model <name|path> or install one with 'oktin pull <hf-repo>'.",
+                ),
+            );
+        }
+        Method::MemoryStats => {
+            let load_ms = f64::from_bits(state.load_ms.load(Ordering::Relaxed));
+            let peak_rss_mb = oktin_hw::peak_process_rss_mb();
+            let mut weights_mb = 0.0f64;
+            let mut kv_cache_mb = 0.0f64;
+            let mut scratch_mb = 0.0f64;
+            #[cfg(feature = "cuda")]
+            let mut vram_mb = 0u64;
+            #[cfg(not(feature = "cuda"))]
+            let vram_mb = 0u64;
+            #[cfg(feature = "cuda")]
+            if let Ok(cg) = state.cuda.engine.lock()
+                && let Some(ref ce) = *cg
+            {
+                weights_mb = ce.weights_bytes() as f64 / (1024.0 * 1024.0);
+                kv_cache_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
+                scratch_mb = ce.scratch_bytes() as f64 / (1024.0 * 1024.0);
+                vram_mb = (ce.total_vram_bytes() / (1024 * 1024)) as u64;
+            }
+            if weights_mb == 0.0
+                && let Ok(cq) = state.cpu_q4_engine.lock()
+                && let Some(ref ce) = *cq
+            {
+                weights_mb = ce.weights_bytes() as f64 / (1024.0 * 1024.0);
+                kv_cache_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
+                scratch_mb = ce.scratch_bytes() as f64 / (1024.0 * 1024.0);
+            }
+            let _ = write_ndjson_line(
+                writer,
+                &oktin_ipc::format_memory_stats(
+                    &req.id,
+                    load_ms,
+                    weights_mb,
+                    kv_cache_mb,
+                    scratch_mb,
+                    peak_rss_mb,
+                    vram_mb,
                 ),
             );
         }

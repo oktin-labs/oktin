@@ -28,8 +28,8 @@ use cli::zdr::cmd_zdr;
 
 use cli::doctor::{cmd_doctor, cmd_profile, parse_zdr_policy};
 use cli::models::{
-    cmd_calibrate, cmd_eval_kl, cmd_list, cmd_ps, cmd_pull, cmd_rm, cmd_show, cmd_stop, cmd_trim,
-    cmd_tune, is_safe_hf_repo,
+    cmd_calibrate, cmd_eval_kl, cmd_inspect, cmd_list, cmd_ps, cmd_pull, cmd_rm, cmd_show,
+    cmd_stop, cmd_trim, cmd_tune, is_safe_hf_repo,
 };
 
 fn cmd_up(args: &[String]) {
@@ -155,11 +155,16 @@ fn cmd_up(args: &[String]) {
     if explicit_kv_quant.is_none() {
         let pool_mb = if device_mode != DeviceMode::Cpu {
             let gpu = CudaDeviceInfo::detect();
-            VramBudget::from_info(&gpu, 512).usable_vram_mb
+            let usable = VramBudget::from_info(&gpu, 512).usable_vram_mb;
+            if usable > 0 {
+                usable
+            } else {
+                gpu.total_vram_mb
+            }
         } else {
             profile.budget.hot_ram_budget_mb
         };
-        if pool_mb > 0 && pool_mb < 6144 {
+        if pool_mb < 6144 {
             kv_quant = oktin_protocol::KvMode::K8V4;
             println!(
                 "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant k8v4",
@@ -266,15 +271,20 @@ fn cmd_up(args: &[String]) {
         }
         let label = quant_policy.label();
         println!("Quantizing model weights to CPU {label} (max_seq=2048)...");
+        let t_cpu_load = std::time::Instant::now();
         match oktin_core::CpuResidentEngine::load_with_policy(loader.as_ref(), 2048, quant_policy) {
             Ok(mut ce) => {
+                let cpu_load_ms = t_cpu_load.elapsed().as_secs_f64() * 1000.0;
+                state
+                    .load_ms
+                    .store(cpu_load_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 if use_turbo_kv {
                     ce.set_turbo_kv(true);
                     println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT over k8v4)");
                 }
                 let mb = ce.memory_bytes() / (1024 * 1024);
                 println!(
-                    "CPU {label} engine ready: {mb} MiB RAM ({} threads, {} layers)",
+                    "CPU {label} engine ready in {cpu_load_ms:.0} ms: {mb} MiB RAM ({} threads, {} layers)",
                     oktin_core::cpu_engine::cpu_threads(),
                     ce.layers.len()
                 );
@@ -388,7 +398,11 @@ fn cmd_up(args: &[String]) {
             cache_tag,
         ) {
             Ok(ce) => {
-                let load_ms = t_load.elapsed().as_millis();
+                let load_ms_f = t_load.elapsed().as_secs_f64() * 1000.0;
+                let load_ms = load_ms_f as u128;
+                state
+                    .load_ms
+                    .store(load_ms_f.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 let vram_mb = ce.total_vram_bytes() / (1024 * 1024);
                 let kv_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
                 println!(
@@ -516,6 +530,7 @@ fn cmd_status(args: &[String]) {
         method: Method::Ping,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     });
     if let Ok(Some(line)) = client.read_line() {
@@ -527,6 +542,7 @@ fn cmd_status(args: &[String]) {
         method: Method::ModelsList,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     });
     if let Ok(Some(line)) = client.read_line() {
@@ -538,6 +554,7 @@ fn cmd_status(args: &[String]) {
         method: Method::GovernorStatus,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     });
     if let Ok(Some(line)) = client.read_line() {
@@ -586,6 +603,7 @@ fn cmd_mode(args: &[String]) {
             method: Method::ModeSet,
             model: None,
             prompt: Some(m.to_string()),
+            system: None,
             target_id: None,
         }
     } else {
@@ -594,6 +612,7 @@ fn cmd_mode(args: &[String]) {
             method: Method::GovernorStatus,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         }
     };
@@ -711,44 +730,143 @@ fn ensure_daemon_running(
     ))
 }
 
-fn stream_prompt(client: &mut IpcClient, req_id: &str, model: &str, prompt: &str) -> bool {
+#[derive(Clone, Copy, Default)]
+struct RunOutputOpts<'a> {
+    quiet: bool,
+    json_stream: bool,
+    system: Option<&'a str>,
+}
+
+fn write_stdout_or_broken_pipe(data: &str) -> bool {
+    let mut out = io::stdout().lock();
+    if let Err(err) = out.write_all(data.as_bytes()).and_then(|()| out.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return false;
+        }
+        return false;
+    }
+    true
+}
+
+fn emit_parsed_event(ev: oktin_protocol::structured::ParsedEvent, json_stream: bool) -> bool {
+    use oktin_protocol::structured::ParsedEvent;
+    if json_stream {
+        let line = match ev {
+            ParsedEvent::Content(text) => format!(
+                "{{\"event\":\"delta\",\"text\":\"{}\"}}\n",
+                oktin_ipc::escape_json(&text)
+            ),
+            ParsedEvent::Reasoning(text) => format!(
+                "{{\"event\":\"reasoning\",\"text\":\"{}\"}}\n",
+                oktin_ipc::escape_json(&text)
+            ),
+            ParsedEvent::ToolCall {
+                id,
+                name,
+                arguments,
+            } => format!(
+                "{{\"event\":\"tool_call\",\"id\":\"{}\",\"name\":\"{}\",\"arguments\":{}}}\n",
+                oktin_ipc::escape_json(&id),
+                oktin_ipc::escape_json(&name),
+                if arguments.starts_with('{') || arguments.starts_with('[') {
+                    arguments
+                } else {
+                    format!("\"{}\"", oktin_ipc::escape_json(&arguments))
+                }
+            ),
+        };
+        write_stdout_or_broken_pipe(&line)
+    } else {
+        match ev {
+            ParsedEvent::Content(text) => write_stdout_or_broken_pipe(&text),
+            ParsedEvent::Reasoning(text) => write_stdout_or_broken_pipe(&text),
+            ParsedEvent::ToolCall {
+                name, arguments, ..
+            } => write_stdout_or_broken_pipe(&format!(
+                "<tool_call>{{\"name\":\"{name}\",\"arguments\":{arguments}}}</tool_call>"
+            )),
+        }
+    }
+}
+
+fn stream_prompt(
+    client: &mut IpcClient,
+    req_id: &str,
+    model: &str,
+    prompt: &str,
+    opts: RunOutputOpts<'_>,
+) -> bool {
     if let Err(err) = client.send_request(&Request {
         id: req_id.to_string(),
         method: Method::InferStream,
         model: Some(model.to_string()),
         prompt: Some(prompt.to_string()),
+        system: opts.system.map(str::to_string),
         target_id: None,
     }) {
-        oktin_log!(
-            LogLevel::Error,
-            "oktin-cli",
-            "infer_send_failed",
-            "Failed to send request: {err}"
-        );
+        if opts.json_stream {
+            let _ = write_stdout_or_broken_pipe(&format!(
+                "{{\"event\":\"error\",\"code\":\"infer_send_failed\",\"message\":\"{}\"}}\n",
+                oktin_ipc::escape_json(&err.to_string())
+            ));
+        } else {
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "infer_send_failed",
+                "Failed to send request: {err}"
+            );
+        }
         return false;
     }
 
+    let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
     let mut first_delta = true;
     while let Ok(Some(line)) = client.read_line() {
         match extract_json_string(&line, "event").as_deref() {
             Some("delta") => {
                 if let Some(text) = extract_json_string(&line, "text") {
-                    let cleaned = if first_delta {
-                        first_delta = false;
-                        clean_debug_tags(&text)
+                    if opts.json_stream {
+                        // Preserve <think>, </think>, <tool_call>, and [TOOL_CALLS] tags so
+                        // StructuredStreamParser separates reasoning and tool calls accurately.
+                        let cleaned = text.replace("<|im_end|>", "").replace("<|endoftext|>", "");
+                        for ev in parser.push(&cleaned) {
+                            if !emit_parsed_event(ev, true) {
+                                return true;
+                            }
+                        }
                     } else {
-                        text
-                    };
-                    print!("{cleaned}");
-                    let _ = io::stdout().flush();
+                        let cleaned = if first_delta {
+                            first_delta = false;
+                            clean_debug_tags(&text)
+                        } else {
+                            text
+                        };
+                        if !write_stdout_or_broken_pipe(&cleaned) {
+                            return true;
+                        }
+                    }
                 }
             }
             Some("done") => {
-                println!();
+                if opts.json_stream {
+                    for ev in parser.finish() {
+                        if !emit_parsed_event(ev, true) {
+                            return true;
+                        }
+                    }
+                    let _ = write_stdout_or_broken_pipe(&format!("{line}\n"));
+                } else {
+                    let _ = write_stdout_or_broken_pipe("\n");
+                }
                 return true;
             }
             Some("cancelled") => {
-                println!("\n[cancelled]");
+                if opts.json_stream {
+                    let _ = write_stdout_or_broken_pipe("{\"event\":\"cancelled\"}\n");
+                } else if !opts.quiet {
+                    let _ = write_stdout_or_broken_pipe("\n[cancelled]\n");
+                }
                 return true;
             }
             _ => {
@@ -756,7 +874,15 @@ fn stream_prompt(client: &mut IpcClient, req_id: &str, model: &str, prompt: &str
                     .unwrap_or_else(|| "stream_error".to_string());
                 let msg = extract_json_string(&line, "message")
                     .unwrap_or_else(|| "daemon returned non-delta event".to_string());
-                oktin_log!(LogLevel::Error, "oktin-cli", &code, "{msg}");
+                if opts.json_stream {
+                    let _ = write_stdout_or_broken_pipe(&format!(
+                        "{{\"event\":\"error\",\"code\":\"{}\",\"message\":\"{}\"}}\n",
+                        oktin_ipc::escape_json(&code),
+                        oktin_ipc::escape_json(&msg)
+                    ));
+                } else {
+                    oktin_log!(LogLevel::Error, "oktin-cli", &code, "{msg}");
+                }
                 return false;
             }
         }
@@ -769,6 +895,15 @@ fn cmd_run(args: &[String]) {
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
+    let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
+    let json_stream = args.iter().any(|a| a == "--json-stream");
+    let system_prompt = parse_flag_value(args, "--system");
+    let out_opts = RunOutputOpts {
+        quiet,
+        json_stream,
+        system: system_prompt.as_deref(),
+    };
+
     let mut device_override: Option<&str> = None;
     let mut quant_override: Option<&str> = None;
     let mut positional = Vec::new();
@@ -779,11 +914,18 @@ fn cmd_run(args: &[String]) {
             continue;
         }
         match arg.as_str() {
-            "--socket" | "--device" | "--quant" | "--zdr-mode" => {
+            "--socket" | "--device" | "--quant" | "--zdr-mode" | "--system" | "--devices"
+            | "--gpu-split" => {
                 skip_next = true;
                 continue;
             }
-            "--allow-kv-spill" | "--allow-runs-log" | "--allow-prefix-cache" | "--no-telemetry" => {
+            "--allow-kv-spill"
+            | "--allow-runs-log"
+            | "--allow-prefix-cache"
+            | "--no-telemetry"
+            | "--quiet"
+            | "-q"
+            | "--json-stream" => {
                 continue;
             }
             "--cpu" => {
@@ -875,6 +1017,7 @@ fn cmd_run(args: &[String]) {
             method: Method::ModelsList,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         })
         .is_ok()
@@ -936,37 +1079,39 @@ fn cmd_run(args: &[String]) {
             oktin_hw::governor::GovernorMode::Auto,
             None,
         );
-        if effective_device == "gpu" || effective_device == "hybrid" {
-            oktin_log!(
-                LogLevel::Info,
-                "oktin-cli",
-                "run_banner",
-                "v{} {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
-                env!("CARGO_PKG_VERSION"),
-                gpu_info.name,
-                effective_device.to_uppercase(),
-                chosen_quant.to_uppercase(),
-                gpu_info.free_vram_mb,
-                profile.governor_mode
-            );
-        } else {
-            oktin_log!(
-                LogLevel::Info,
-                "oktin-cli",
-                "run_banner",
-                "v{} {model} | CPU | {} | ctx={ctx_len} | mode={:?}",
-                env!("CARGO_PKG_VERSION"),
-                chosen_quant.to_uppercase(),
-                profile.governor_mode
-            );
-        }
-        if chosen_quant.eq_ignore_ascii_case("bf16") {
-            oktin_log!(
-                LogLevel::Info,
-                "oktin-cli",
-                "bf16_ctx_cap",
-                "context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048."
-            );
+        if !quiet && !json_stream {
+            if effective_device == "gpu" || effective_device == "hybrid" {
+                oktin_log!(
+                    LogLevel::Info,
+                    "oktin-cli",
+                    "run_banner",
+                    "v{} {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
+                    env!("CARGO_PKG_VERSION"),
+                    gpu_info.name,
+                    effective_device.to_uppercase(),
+                    chosen_quant.to_uppercase(),
+                    gpu_info.free_vram_mb,
+                    profile.governor_mode
+                );
+            } else {
+                oktin_log!(
+                    LogLevel::Info,
+                    "oktin-cli",
+                    "run_banner",
+                    "v{} {model} | CPU | {} | ctx={ctx_len} | mode={:?}",
+                    env!("CARGO_PKG_VERSION"),
+                    chosen_quant.to_uppercase(),
+                    profile.governor_mode
+                );
+            }
+            if chosen_quant.eq_ignore_ascii_case("bf16") {
+                oktin_log!(
+                    LogLevel::Info,
+                    "oktin-cli",
+                    "bf16_ctx_cap",
+                    "context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048."
+                );
+            }
         }
 
         match ensure_daemon_running(&socket_path, model, effective_device, chosen_quant) {
@@ -980,21 +1125,35 @@ fn cmd_run(args: &[String]) {
 
     if positional.len() > 1 {
         let prompt = positional[1..].join(" ");
-        if !stream_prompt(&mut client, "run-1", model, &prompt) {
+        if !stream_prompt(&mut client, "run-1", model, &prompt, out_opts) {
             process::exit(1);
         }
         return;
     }
 
-    println!(
-        "Oktin standalone ({model}) ready on {} — daemon stays warm. Type '/exit' to quit.",
-        socket_path.display()
-    );
+    if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        if io::stdin().lock().read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
+            if !stream_prompt(&mut client, "run-piped", model, buf.trim(), out_opts) {
+                process::exit(1);
+            }
+            return;
+        }
+    }
+
+    if !quiet && !json_stream {
+        println!(
+            "Oktin standalone ({model}) ready on {} — daemon stays warm. Type '/exit' to quit.",
+            socket_path.display()
+        );
+    }
     let stdin = io::stdin();
     let mut turn: u64 = 0;
     loop {
-        print!("> ");
-        let _ = io::stdout().flush();
+        if !quiet && !json_stream {
+            print!("> ");
+            let _ = io::stdout().flush();
+        }
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
             Ok(0) => break, // EOF (Ctrl+D)
@@ -1008,7 +1167,7 @@ fn cmd_run(args: &[String]) {
                 }
                 turn += 1;
                 let req_id = format!("run-{turn}");
-                if !stream_prompt(&mut client, &req_id, model, prompt) {
+                if !stream_prompt(&mut client, &req_id, model, prompt, out_opts) {
                     break;
                 }
             }
@@ -1021,11 +1180,19 @@ fn cmd_default(args: &[String]) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
+    let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
+    let json_stream = args.iter().any(|a| a == "--json-stream");
+    let system_prompt = parse_flag_value(args, "--system");
+    let out_opts = RunOutputOpts {
+        quiet,
+        json_stream,
+        system: system_prompt.as_deref(),
+    };
 
-    // If stdin is piped (e.g. echo "halo" | oktin), run inference directly.
+    // If stdin is piped (e.g. echo "halo" | oktin -q), run inference directly.
     if !io::stdin().is_terminal() {
-        let mut line = String::new();
-        if io::stdin().lock().read_line(&mut line).is_ok() && !line.trim().is_empty() {
+        let mut buf = String::new();
+        if io::stdin().lock().read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
             let mut installed = discover_installed_models();
             installed.sort_by_key(|a| std::cmp::Reverse(a.2));
             let Some((model, _, _)) = installed.into_iter().next() else {
@@ -1049,7 +1216,9 @@ fn cmd_default(args: &[String]) {
                     process::exit(1);
                 }
             };
-            stream_prompt(&mut client, "piped-1", &model, line.trim());
+            if !stream_prompt(&mut client, "piped-1", &model, buf.trim(), out_opts) {
+                process::exit(1);
+            }
             return;
         }
         print_usage();
@@ -1124,6 +1293,7 @@ fn main() {
         "ps" => cmd_ps(&args[1..]),
         "stop" | "unload" => cmd_stop(&args[1..]),
         "show" => cmd_show(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
         "rm" => cmd_rm(&args[1..]),
         "trim" => cmd_trim(&args[1..]),
         "mode" => cmd_mode(&args[1..]),
@@ -1146,6 +1316,13 @@ fn main() {
             println!("oktin version is {}", env!("CARGO_PKG_VERSION"));
         }
         other => {
+            if !io::stdin().is_terminal()
+                && other.starts_with('-')
+                && !matches!(other, "--help" | "-h" | "--version" | "-v")
+            {
+                cmd_default(&args);
+                return;
+            }
             oktin_log!(
                 LogLevel::Error,
                 "oktin-cli",

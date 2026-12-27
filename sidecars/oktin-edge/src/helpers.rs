@@ -33,6 +33,7 @@ pub(crate) fn send_ipc_cancel(sock_path: &Path, req_id: &str) {
             method: Method::InferCancel,
             model: None,
             prompt: None,
+            system: None,
             target_id: Some(req_id.to_string()),
         });
     }

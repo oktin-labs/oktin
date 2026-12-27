@@ -552,6 +552,7 @@ fn handle_http_connection(
             method: Method::ModeSet,
             model: None,
             prompt: Some(mode_val),
+            system: None,
             target_id: None,
         }) {
             let body = format!("{{\"error\":{{\"message\":\"IPC mode request failed: {e}\"}}}}");
@@ -663,6 +664,7 @@ fn handle_http_connection(
                 method: Method::SessionConfig,
                 model: model.clone(),
                 prompt: Some(samp_parts.join(";")),
+                system: None,
                 target_id: None,
             }) {
                 let body = format!("{{\"error\":{{\"message\":\"IPC config failed: {e}\"}}}}");
@@ -682,6 +684,7 @@ fn handle_http_connection(
             method: Method::InferStream,
             model: model.clone(),
             prompt: Some(full_prompt),
+            system: None,
             target_id: None,
         }) {
             let body = format!("{{\"error\":{{\"message\":\"IPC request failed: {e}\"}}}}");
@@ -707,20 +710,53 @@ fn handle_http_connection(
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
+            let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
             while let Ok(Some(line)) = ipc.read_line() {
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         let text = extract_json_string(&line, "text").unwrap_or_default();
-                        let ev = format!(
-                            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
-                            oktin_ipc::escape_json(&text)
-                        );
-                        if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                        let mut failed = false;
+                        for ev_item in parser.push(&text) {
+                            let ev = match ev_item {
+                                oktin_protocol::structured::ParsedEvent::Reasoning(r) => format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&r)
+                                ),
+                                oktin_protocol::structured::ParsedEvent::Content(c) => format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&c)
+                                ),
+                                oktin_protocol::structured::ParsedEvent::ToolCall {
+                                    name,
+                                    arguments,
+                                    ..
+                                } => format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&format!(
+                                        "<tool_call>{{\"name\":\"{name}\",\"arguments\":{arguments}}}</tool_call>"
+                                    ))
+                                ),
+                            };
+                            if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
                             send_ipc_cancel(gw.oktin_socket(), &req_id);
                             break;
                         }
                     }
                     Some("done") => {
+                        for ev_item in parser.finish() {
+                            if let oktin_protocol::structured::ParsedEvent::Content(c) = ev_item {
+                                let ev = format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&c)
+                                );
+                                let _ = stream.write_all(ev.as_bytes());
+                            }
+                        }
                         prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
                         cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
                         output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
@@ -836,6 +872,7 @@ fn handle_http_connection(
             method: Method::Trim,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         }) {
             let body = format!("{{\"error\":{{\"message\":\"IPC trim request failed: {e}\"}}}}");
@@ -881,6 +918,7 @@ fn handle_http_connection(
             method: Method::ModelsList,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         });
 
@@ -938,6 +976,11 @@ fn handle_http_connection(
         let model = extract_json_string(&body_str, "model");
         let is_stream =
             body_str.contains("\"stream\":true") || body_str.contains("\"stream\": true");
+        let parse_reasoning = extract_json_string(&body_str, "reasoning_format")
+            .map(|v| !v.eq_ignore_ascii_case("none"))
+            .unwrap_or(true);
+        let parse_tool_calls = !(body_str.contains("\"parse_tool_calls\":false")
+            || body_str.contains("\"parse_tool_calls\": false"));
         let prompt = extract_prompt_from_messages(&body_str);
 
         if prompt.is_empty() {
@@ -977,6 +1020,7 @@ fn handle_http_connection(
                 method: Method::SessionConfig,
                 model: model.clone(),
                 prompt: Some(samp_parts.join(";")),
+                system: None,
                 target_id: None,
             });
             let _ = ipc.read_line();
@@ -986,6 +1030,7 @@ fn handle_http_connection(
             method: Method::InferStream,
             model: model.clone(),
             prompt: Some(prompt),
+            system: None,
             target_id: None,
         };
         if let Err(e) = ipc.send_request(&ipc_req) {
@@ -1020,20 +1065,60 @@ fn handle_http_connection(
             // immediately instead of waiting until the first token write fails.
             let stream_done = spawn_sse_cancel_watcher(&stream, gw.oktin_socket(), &req_id);
 
+            let mut parser = oktin_protocol::structured::StructuredStreamParser::with_options(
+                parse_reasoning,
+                parse_tool_calls,
+            );
+            let mut tool_call_idx: usize = 0;
+
             while let Ok(Some(line)) = ipc.read_line() {
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         let text = extract_json_string(&line, "text").unwrap_or_default();
-                        let sse_chunk = format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                            req_id,
-                            created,
-                            model_escaped,
-                            oktin_ipc::escape_json(&text)
-                        );
-                        if stream.write_all(sse_chunk.as_bytes()).is_err()
-                            || stream.flush().is_err()
-                        {
+                        let mut failed = false;
+                        for ev in parser.push(&text) {
+                            let sse_chunk = match ev {
+                                oktin_protocol::structured::ParsedEvent::Content(c) => format!(
+                                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                    req_id,
+                                    created,
+                                    model_escaped,
+                                    oktin_ipc::escape_json(&c)
+                                ),
+                                oktin_protocol::structured::ParsedEvent::Reasoning(r) => format!(
+                                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                    req_id,
+                                    created,
+                                    model_escaped,
+                                    oktin_ipc::escape_json(&r)
+                                ),
+                                oktin_protocol::structured::ParsedEvent::ToolCall {
+                                    id,
+                                    name,
+                                    arguments,
+                                } => {
+                                    let idx = tool_call_idx;
+                                    tool_call_idx += 1;
+                                    format!(
+                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":{},\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                                        req_id,
+                                        created,
+                                        model_escaped,
+                                        idx,
+                                        oktin_ipc::escape_json(&id),
+                                        oktin_ipc::escape_json(&name),
+                                        oktin_ipc::escape_json(&arguments)
+                                    )
+                                }
+                            };
+                            if stream.write_all(sse_chunk.as_bytes()).is_err()
+                                || stream.flush().is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
                             // Client disconnected early; cancel the active generation immediately
                             // so the daemon releases its lock for the next request.
                             send_ipc_cancel(gw.oktin_socket(), &req_id);
@@ -1041,14 +1126,63 @@ fn handle_http_connection(
                         }
                     }
                     Some("done") => {
+                        for ev in parser.finish() {
+                            match ev {
+                                oktin_protocol::structured::ParsedEvent::Content(c) => {
+                                    let sse_chunk = format!(
+                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                        req_id,
+                                        created,
+                                        model_escaped,
+                                        oktin_ipc::escape_json(&c)
+                                    );
+                                    let _ = stream.write_all(sse_chunk.as_bytes());
+                                }
+                                oktin_protocol::structured::ParsedEvent::Reasoning(r) => {
+                                    let sse_chunk = format!(
+                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                        req_id,
+                                        created,
+                                        model_escaped,
+                                        oktin_ipc::escape_json(&r)
+                                    );
+                                    let _ = stream.write_all(sse_chunk.as_bytes());
+                                }
+                                oktin_protocol::structured::ParsedEvent::ToolCall {
+                                    id,
+                                    name,
+                                    arguments,
+                                } => {
+                                    let idx = tool_call_idx;
+                                    tool_call_idx += 1;
+                                    let sse_chunk = format!(
+                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":{},\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                                        req_id,
+                                        created,
+                                        model_escaped,
+                                        idx,
+                                        oktin_ipc::escape_json(&id),
+                                        oktin_ipc::escape_json(&name),
+                                        oktin_ipc::escape_json(&arguments)
+                                    );
+                                    let _ = stream.write_all(sse_chunk.as_bytes());
+                                }
+                            }
+                        }
+                        let finish_reason = if tool_call_idx > 0 {
+                            "tool_calls"
+                        } else {
+                            "stop"
+                        };
                         prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
                         cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
                         output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
                         let stop_chunk = format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
                             req_id,
                             created,
                             model_escaped,
+                            finish_reason,
                             prompt_tok,
                             output_tok,
                             prompt_tok + output_tok
@@ -1133,12 +1267,62 @@ fn handle_http_connection(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
+            let mut parser = oktin_protocol::structured::StructuredStreamParser::with_options(
+                parse_reasoning,
+                parse_tool_calls,
+            );
+            let mut content_out = String::new();
+            let mut reasoning_out = String::new();
+            let mut tool_calls_json = Vec::new();
+            let mut all_events = parser.push(&full_text);
+            all_events.extend(parser.finish());
+            for ev in all_events {
+                match ev {
+                    oktin_protocol::structured::ParsedEvent::Content(c) => content_out.push_str(&c),
+                    oktin_protocol::structured::ParsedEvent::Reasoning(r) => {
+                        reasoning_out.push_str(&r)
+                    }
+                    oktin_protocol::structured::ParsedEvent::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        tool_calls_json.push(format!(
+                            "{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                            oktin_ipc::escape_json(&id),
+                            oktin_ipc::escape_json(&name),
+                            oktin_ipc::escape_json(&arguments)
+                        ));
+                    }
+                }
+            }
+            let reasoning_field = if reasoning_out.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ",\"reasoning_content\":\"{}\"",
+                    oktin_ipc::escape_json(&reasoning_out)
+                )
+            };
+            let tool_calls_field = if tool_calls_json.is_empty() {
+                String::new()
+            } else {
+                format!(",\"tool_calls\":[{}]", tool_calls_json.join(","))
+            };
+            let finish_reason = if tool_calls_json.is_empty() {
+                "stop"
+            } else {
+                "tool_calls"
+            };
             let resp_json = format!(
-                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}{}}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                 req_id,
                 now,
                 oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME)),
-                oktin_ipc::escape_json(&full_text),
+                oktin_ipc::escape_json(&content_out),
+                reasoning_field,
+                tool_calls_field,
+                finish_reason,
                 prompt_tok,
                 cached_tok,
                 output_tok,

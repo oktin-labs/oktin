@@ -1,6 +1,6 @@
 # How to Verify Your Download Is Genuine (Reproducibility)
 
-**In plain English:** When you download software from the internet, you should not have to blindly trust it. Every Oktin release comes with:
+When you download software from the internet, you should not have to blindly trust it. Every Oktin release comes with:
 1. a **digital fingerprint** (`SHA256SUMS.txt`) so you can prove the file was not tampered with,
 2. an **ingredient list** (`oktin-v0.1.3-sbom.cdx.json`) listing every library inside, and
 3. a **GitHub proof certificate** showing the file was built directly from Oktin's public source code.

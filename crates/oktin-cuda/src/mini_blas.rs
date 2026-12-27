@@ -60,6 +60,7 @@ mod cuda_impl {
             m: i32,
             n: i32,
             k: i32,
+            stream: *mut c_void,
         ) -> i32;
 
         fn oktin_mini_blas_q4_dp4a_prefill(
@@ -94,6 +95,7 @@ mod cuda_impl {
     ///
     /// # Safety
     /// Device pointers must reference valid allocations sized for `w[n, k]`, `x[m, k]`, and `out[m, n]`.
+    /// Launches the regime-selected BF16 GEMM on device pointers (default stream).
     pub unsafe fn bf16_gemm_device(
         d_weight_bf16: *const c_void,
         d_x: *const f32,
@@ -101,6 +103,26 @@ mod cuda_impl {
         m: usize,
         n: usize,
         k: usize,
+    ) -> i32 {
+        // SAFETY: Caller guarantees device pointers match `[n, k]`, `[m, k]`, and `[m, n]`.
+        unsafe {
+            bf16_gemm_device_on_stream(d_weight_bf16, d_x, d_out, m, n, k, std::ptr::null_mut())
+        }
+    }
+
+    /// Launches the regime-selected BF16 GEMM on an explicit CUDA stream.
+    ///
+    /// # Safety
+    /// Device pointers must reference valid allocations sized for `w[n, k]`, `x[m, k]`, and
+    /// `out[m, n]`, and `stream` must stay valid for the duration of the launch.
+    pub unsafe fn bf16_gemm_device_on_stream(
+        d_weight_bf16: *const c_void,
+        d_x: *const f32,
+        d_out: *mut f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: *mut c_void,
     ) -> i32 {
         if m == 0 || n == 0 || k == 0 {
             return 0;
@@ -115,7 +137,7 @@ mod cuda_impl {
                     oktin_bf16_gemv_matmul(d_weight_bf16, d_x, d_out, mi, ni, ki)
                 }
                 BlasRegime::PrefillTiled => {
-                    oktin_mini_blas_bf16_prefill_gemm(d_weight_bf16, d_x, d_out, mi, ni, ki)
+                    oktin_mini_blas_bf16_prefill_gemm(d_weight_bf16, d_x, d_out, mi, ni, ki, stream)
                 }
             }
         }
@@ -340,7 +362,8 @@ mod cuda_impl {
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
-    Q4Dp4aPrefillArgs, bf16_gemm, bf16_gemm_device, q4_dp4a_prefill_device, q4_gemm, q4_gemm_device,
+    Q4Dp4aPrefillArgs, bf16_gemm, bf16_gemm_device, bf16_gemm_device_on_stream,
+    q4_dp4a_prefill_device, q4_gemm, q4_gemm_device,
 };
 
 #[cfg(test)]

@@ -11,6 +11,8 @@ mod graphs;
 #[cfg(feature = "cuda")]
 mod kv_store;
 #[cfg(feature = "cuda")]
+mod multi_gpu;
+#[cfg(feature = "cuda")]
 mod prefill;
 #[cfg(feature = "cuda")]
 mod speculative;
@@ -21,6 +23,11 @@ pub use buffers::*;
 pub use kv_store::{
     MultiSeqKvPool, cuda_l2_pin_window, cuda_l2_reset_window, cuda_sm_version,
     cuda_supports_tma_wgmma, q4_unpack_magic_bf16, turbo_fwht_rotate_f32,
+};
+#[cfg(feature = "cuda")]
+pub use multi_gpu::{
+    InterGpuBridge, cuda_device_props, cuda_mem_info_device, geglu_tanh_mul_device,
+    logit_softcap_f32_device, scale_inplace_f32_device,
 };
 
 #[cfg(feature = "cuda")]
@@ -189,8 +196,20 @@ impl ResidentCudaEngine {
         }
 
         let half = (cfg.head_dim / 2).max(1);
+        let r_dim = if cfg.rotary_dim > 0 && cfg.rotary_dim < cfg.head_dim {
+            (cfg.rotary_dim & !1).max(2)
+        } else {
+            cfg.head_dim
+        };
+        let r_half = r_dim / 2;
         let inv_freq: Vec<f32> = (0..half)
-            .map(|i| 1.0f32 / cfg.rope_theta.powf((2.0 * i as f32) / cfg.head_dim as f32))
+            .map(|i| {
+                if i < r_half {
+                    1.0f32 / cfg.rope_theta.powf((2.0 * i as f32) / r_dim as f32)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let inv_freq_bytes = unsafe {
             std::slice::from_raw_parts(inv_freq.as_ptr() as *const u8, inv_freq.len() * 4)

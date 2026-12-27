@@ -14,7 +14,7 @@ pub(crate) fn dot_bf16_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("neon") {
+        if crate::cpu_engine::has_aarch64_neon() {
             return unsafe { dot_bf16_f32_neon(row_bytes, vec) };
         }
     }
@@ -39,7 +39,7 @@ pub(crate) fn dot_f32_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("neon") {
+        if crate::cpu_engine::has_aarch64_neon() {
             return unsafe { dot_f32_f32_neon(row_bytes, vec) };
         }
     }

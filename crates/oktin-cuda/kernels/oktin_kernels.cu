@@ -19,8 +19,14 @@ __device__ __forceinline__ __nv_bfloat16 oktin_f32_to_bf16(float v) {
     return __float2bfloat16(v);
 #else
     uint32_t bits = __float_as_uint(v);
-    uint32_t lsb = (bits >> 16) & 1u;
-    uint16_t raw = (uint16_t)((bits + 0x7FFFu + lsb) >> 16);
+    uint32_t exp = (bits >> 23) & 0xFFu;
+    uint16_t raw;
+    if (exp == 0xFFu) {
+        raw = ((bits & 0x007FFFFFu) != 0u) ? ((uint16_t)(bits >> 16) | 0x0040u) : (uint16_t)(bits >> 16);
+    } else {
+        uint32_t lsb = (bits >> 16) & 1u;
+        raw = (uint16_t)((bits + 0x7FFFu + lsb) >> 16);
+    }
     __nv_bfloat16 out;
     *reinterpret_cast<uint16_t*>(&out) = raw;
     return out;
@@ -2510,6 +2516,22 @@ int oktin_residual_add_rmsnorm_q8(
     if (hidden <= 0 || (hidden & 63) != 0) return -1;
     size_t smem_bytes = (size_t)(32 + hidden) * sizeof(float);
     if (smem_bytes > 48 * 1024) {
+        int dev = 0;
+        int max_optin = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        if (max_optin > 0 && smem_bytes > (size_t)max_optin) {
+            // Pascal (sm_61) caps shared memory at 48 KiB: fall back to unfused path cleanly.
+            float* d_tmp = nullptr;
+            cudaError_t mr = cudaMalloc(&d_tmp, (size_t)hidden * sizeof(float));
+            if (mr != cudaSuccess) return (int)mr;
+            int rc = oktin_residual_add_rmsnorm(d_hidden, d_proj, d_weight_bf16, d_tmp, 1, hidden, eps);
+            if (rc == 0) {
+                rc = oktin_quantize_q8_g64(d_tmp, d_out_pairs, d_out_scales, d_out_bias, hidden);
+            }
+            cudaFree(d_tmp);
+            return rc;
+        }
         cudaError_t attr_rc = cudaFuncSetAttribute(
             kernel_residual_add_rmsnorm_q8,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -2535,41 +2557,51 @@ __global__ void kernel_rope_kv_append_g(
     int num_heads,
     int num_kv_heads,
     int head_dim,
+    int rotary_dim,
     const int* __restrict__ d_params
 ) {
     int b = blockIdx.x;
     int idx = threadIdx.x;
     int half = head_dim >> 1;
     if (idx >= half) return;
+    int rhalf = (rotary_dim > 0 && rotary_dim < head_dim) ? (rotary_dim >> 1) : half;
 
     int pos = d_params[1];
-    float angle = (float)pos * __ldg(&inv_freq[idx]);
-    float sin_a, cos_a;
-    __sincosf(angle, &sin_a, &cos_a);
+    int i0, i1;
+    float sin_a = 0.0f, cos_a = 1.0f;
+    if (idx < rhalf) {
+        i0 = idx;
+        i1 = idx + rhalf;
+        float angle = (float)pos * __ldg(&inv_freq[idx]);
+        __sincosf(angle, &sin_a, &cos_a);
+    } else {
+        i0 = (rhalf << 1) + (idx - rhalf);
+        i1 = i0 + (half - rhalf);
+    }
 
     if (b < num_heads) {
         float* qh = q + (size_t)b * head_dim;
-        float x0 = qh[idx];
-        float x1 = qh[idx + half];
-        qh[idx] = x0 * cos_a - x1 * sin_a;
-        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+        float x0 = qh[i0];
+        float x1 = qh[i1];
+        qh[i0] = x0 * cos_a - x1 * sin_a;
+        qh[i1] = x1 * cos_a + x0 * sin_a;
     } else {
         int kh = b - num_heads;
         if (kh >= num_kv_heads) return;
         int kv_dim = num_kv_heads * head_dim;
         float* kp = k + (size_t)kh * head_dim;
         const float* vp = v + (size_t)kh * head_dim;
-        float x0 = kp[idx];
-        float x1 = kp[idx + half];
+        float x0 = kp[i0];
+        float x1 = kp[i1];
         float r0 = x0 * cos_a - x1 * sin_a;
         float r1 = x1 * cos_a + x0 * sin_a;
-        kp[idx] = r0;
-        kp[idx + half] = r1;
+        kp[i0] = r0;
+        kp[i1] = r1;
         size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
-        k_cache[base + idx] = oktin_f32_to_bf16(r0);
-        k_cache[base + idx + half] = oktin_f32_to_bf16(r1);
-        v_cache[base + idx] = oktin_f32_to_bf16(vp[idx]);
-        v_cache[base + idx + half] = oktin_f32_to_bf16(vp[idx + half]);
+        k_cache[base + i0] = oktin_f32_to_bf16(r0);
+        k_cache[base + i1] = oktin_f32_to_bf16(r1);
+        v_cache[base + i0] = oktin_f32_to_bf16(vp[i0]);
+        v_cache[base + i1] = oktin_f32_to_bf16(vp[i1]);
     }
 }
 
@@ -2577,7 +2609,7 @@ int oktin_rope_kv_append_g(
     float* d_q, float* d_k, const float* d_v,
     void* d_k_cache_bf16, void* d_v_cache_bf16,
     const float* d_inv_freq,
-    int num_heads, int num_kv_heads, int head_dim,
+    int num_heads, int num_kv_heads, int head_dim, int rotary_dim,
     const int* d_params
 ) {
     int half = head_dim >> 1;
@@ -2587,7 +2619,7 @@ int oktin_rope_kv_append_g(
         (__nv_bfloat16*)d_k_cache_bf16,
         (__nv_bfloat16*)d_v_cache_bf16,
         d_inv_freq,
-        num_heads, num_kv_heads, head_dim, d_params
+        num_heads, num_kv_heads, head_dim, rotary_dim, d_params
     );
     return (int)cudaGetLastError();
 }
@@ -2761,43 +2793,53 @@ __global__ void kernel_rope_kv_append_batch(
     int start_pos,
     int num_heads,
     int num_kv_heads,
-    int head_dim
+    int head_dim,
+    int rotary_dim
 ) {
     int b = blockIdx.x;
     int m = blockIdx.y;
     int idx = threadIdx.x;
     int half = head_dim >> 1;
     if (m >= batch_m || idx >= half) return;
+    int rhalf = (rotary_dim > 0 && rotary_dim < head_dim) ? (rotary_dim >> 1) : half;
 
     int pos = start_pos + m;
-    float angle = (float)pos * __ldg(&inv_freq[idx]);
-    float sin_a, cos_a;
-    __sincosf(angle, &sin_a, &cos_a);
+    int i0, i1;
+    float sin_a = 0.0f, cos_a = 1.0f;
+    if (idx < rhalf) {
+        i0 = idx;
+        i1 = idx + rhalf;
+        float angle = (float)pos * __ldg(&inv_freq[idx]);
+        __sincosf(angle, &sin_a, &cos_a);
+    } else {
+        i0 = (rhalf << 1) + (idx - rhalf);
+        i1 = i0 + (half - rhalf);
+    }
 
     if (b < num_heads) {
         int q_dim = num_heads * head_dim;
         float* qh = q + (size_t)m * q_dim + (size_t)b * head_dim;
-        float x0 = qh[idx];
-        float x1 = qh[idx + half];
-        qh[idx] = x0 * cos_a - x1 * sin_a;
-        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+        float x0 = qh[i0];
+        float x1 = qh[i1];
+        qh[i0] = x0 * cos_a - x1 * sin_a;
+        qh[i1] = x1 * cos_a + x0 * sin_a;
     } else {
         int kh = b - num_heads;
         if (kh >= num_kv_heads) return;
         int kv_dim = num_kv_heads * head_dim;
         float* kp = k + (size_t)m * kv_dim + (size_t)kh * head_dim;
         const float* vp = v + (size_t)m * kv_dim + (size_t)kh * head_dim;
-        float x0 = kp[idx];
-        float x1 = kp[idx + half];
+        float x0 = kp[i0];
+        float x1 = kp[i1];
         float r0 = x0 * cos_a - x1 * sin_a;
         float r1 = x1 * cos_a + x0 * sin_a;
-        kp[idx] = r0;
-        kp[idx + half] = r1;
+        kp[i0] = r0;
+        kp[i1] = r1;
         size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
-        k_cache[base + idx] = oktin_f32_to_bf16(r0);
-        k_cache[base + idx + half] = oktin_f32_to_bf16(r1);
-        v_cache[base + idx] = oktin_f32_to_bf16(vp[idx]);
-        v_cache[base + idx + half] = oktin_f32_to_bf16(vp[idx + half]);
+        k_cache[base + i0] = oktin_f32_to_bf16(r0);
+        k_cache[base + i1] = oktin_f32_to_bf16(r1);
+        v_cache[base + i0] = oktin_f32_to_bf16(vp[i0]);
+        v_cache[base + i1] = oktin_f32_to_bf16(vp[i1]);
     }
 }
 
@@ -2806,7 +2848,7 @@ int oktin_rope_kv_append_batch(
     void* d_k_cache_bf16, void* d_v_cache_bf16,
     const float* d_inv_freq,
     int batch_m, int start_pos,
-    int num_heads, int num_kv_heads, int head_dim
+    int num_heads, int num_kv_heads, int head_dim, int rotary_dim
 ) {
     int half = head_dim >> 1;
     if (half <= 0 || batch_m <= 0) return 0;
@@ -2815,7 +2857,7 @@ int oktin_rope_kv_append_batch(
         d_q, d_k, d_v,
         (__nv_bfloat16*)d_k_cache_bf16,
         (__nv_bfloat16*)d_v_cache_bf16,
-        d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim
+        d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim, rotary_dim
     );
     return (int)cudaGetLastError();
 }
@@ -2973,6 +3015,7 @@ __global__ void kernel_rope_kv_append_q8_g(
     int num_heads,
     int num_kv_heads,
     int head_dim,
+    int rotary_dim,
     const int* __restrict__ d_params // [token_id, pos, seq_len]
 ) {
     int pos = d_params[1];
@@ -2980,17 +3023,26 @@ __global__ void kernel_rope_kv_append_q8_g(
     int idx = threadIdx.x;
     int half = head_dim >> 1;
     if (idx >= half) return;
+    int rhalf = (rotary_dim > 0 && rotary_dim < head_dim) ? (rotary_dim >> 1) : half;
 
-    float angle = (float)pos * __ldg(&inv_freq[idx]);
-    float sin_a, cos_a;
-    __sincosf(angle, &sin_a, &cos_a);
+    int i0, i1;
+    float sin_a = 0.0f, cos_a = 1.0f;
+    if (idx < rhalf) {
+        i0 = idx;
+        i1 = idx + rhalf;
+        float angle = (float)pos * __ldg(&inv_freq[idx]);
+        __sincosf(angle, &sin_a, &cos_a);
+    } else {
+        i0 = (rhalf << 1) + (idx - rhalf);
+        i1 = i0 + (half - rhalf);
+    }
 
     if (b < num_heads) {
         float* qh = q + (size_t)b * head_dim;
-        float x0 = qh[idx];
-        float x1 = qh[idx + half];
-        qh[idx] = x0 * cos_a - x1 * sin_a;
-        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+        float x0 = qh[i0];
+        float x1 = qh[i1];
+        qh[i0] = x0 * cos_a - x1 * sin_a;
+        qh[i1] = x1 * cos_a + x0 * sin_a;
     } else {
         int kh = b - num_heads;
         if (kh >= num_kv_heads) return;
@@ -2999,14 +3051,14 @@ __global__ void kernel_rope_kv_append_q8_g(
         int kv_dim = num_kv_heads * head_dim;
         float* kp = k + (size_t)kh * head_dim;
         const float* vp = v + (size_t)kh * head_dim;
-        float x0 = kp[idx];
-        float x1 = kp[idx + half];
+        float x0 = kp[i0];
+        float x1 = kp[i1];
         float r0 = x0 * cos_a - x1 * sin_a;
         float r1 = x1 * cos_a + x0 * sin_a;
-        kp[idx] = r0;
-        kp[idx + half] = r1;
-        float v0 = vp[idx];
-        float v1 = vp[idx + half];
+        kp[i0] = r0;
+        kp[i1] = r1;
+        float v0 = vp[i0];
+        float v1 = vp[i1];
 
         float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
         float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
@@ -3016,10 +3068,10 @@ __global__ void kernel_rope_kv_append_q8_g(
         float ivs = (vm > 0.0f) ? (127.0f / vm) : 0.0f;
 
         size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
-        k_cache_q8[base + idx] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
-        k_cache_q8[base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
-        v_cache_q8[base + idx] = (int8_t)max(-127, min(127, __float2int_rn(v0 * ivs)));
-        v_cache_q8[base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(v1 * ivs)));
+        k_cache_q8[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+        k_cache_q8[base + i1] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+        v_cache_q8[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(v0 * ivs)));
+        v_cache_q8[base + i1] = (int8_t)max(-127, min(127, __float2int_rn(v1 * ivs)));
         if (idx == 0) {
             size_t s_idx = (size_t)pos * num_kv_heads + (size_t)kh;
             k_scales[s_idx] = ks;
@@ -3033,13 +3085,13 @@ int oktin_rope_kv_append_q8_g(
     int8_t* d_k_cache_q8, int8_t* d_v_cache_q8,
     float* d_k_scales, float* d_v_scales,
     const float* d_inv_freq,
-    int num_heads, int num_kv_heads, int head_dim, const int* d_params
+    int num_heads, int num_kv_heads, int head_dim, int rotary_dim, const int* d_params
 ) {
     int half = head_dim >> 1;
     if (half <= 0 || half > 256) return -1;
     kernel_rope_kv_append_q8_g<<<num_heads + num_kv_heads, half, 0, decode_stream()>>>(
         d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
-        d_inv_freq, num_heads, num_kv_heads, head_dim, d_params
+        d_inv_freq, num_heads, num_kv_heads, head_dim, rotary_dim, d_params
     );
     return (int)cudaGetLastError();
 }
@@ -3057,26 +3109,36 @@ __global__ void kernel_rope_kv_append_q8_batch(
     int start_pos,
     int num_heads,
     int num_kv_heads,
-    int head_dim
+    int head_dim,
+    int rotary_dim
 ) {
     int b = blockIdx.x;
     int m = blockIdx.y;
     int idx = threadIdx.x;
     int half = head_dim >> 1;
     if (m >= batch_m || idx >= half) return;
+    int rhalf = (rotary_dim > 0 && rotary_dim < head_dim) ? (rotary_dim >> 1) : half;
 
     int pos = start_pos + m;
-    float angle = (float)pos * __ldg(&inv_freq[idx]);
-    float sin_a, cos_a;
-    __sincosf(angle, &sin_a, &cos_a);
+    int i0, i1;
+    float sin_a = 0.0f, cos_a = 1.0f;
+    if (idx < rhalf) {
+        i0 = idx;
+        i1 = idx + rhalf;
+        float angle = (float)pos * __ldg(&inv_freq[idx]);
+        __sincosf(angle, &sin_a, &cos_a);
+    } else {
+        i0 = (rhalf << 1) + (idx - rhalf);
+        i1 = i0 + (half - rhalf);
+    }
 
     if (b < num_heads) {
         int q_dim = num_heads * head_dim;
         float* qh = q + (size_t)m * q_dim + (size_t)b * head_dim;
-        float x0 = qh[idx];
-        float x1 = qh[idx + half];
-        qh[idx] = x0 * cos_a - x1 * sin_a;
-        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+        float x0 = qh[i0];
+        float x1 = qh[i1];
+        qh[i0] = x0 * cos_a - x1 * sin_a;
+        qh[i1] = x1 * cos_a + x0 * sin_a;
     } else {
         int kh = b - num_heads;
         if (kh >= num_kv_heads) return;
@@ -3085,14 +3147,14 @@ __global__ void kernel_rope_kv_append_q8_batch(
         int kv_dim = num_kv_heads * head_dim;
         float* kp = k + (size_t)m * kv_dim + (size_t)kh * head_dim;
         const float* vp = v + (size_t)m * kv_dim + (size_t)kh * head_dim;
-        float x0 = kp[idx];
-        float x1 = kp[idx + half];
+        float x0 = kp[i0];
+        float x1 = kp[i1];
         float r0 = x0 * cos_a - x1 * sin_a;
         float r1 = x1 * cos_a + x0 * sin_a;
-        kp[idx] = r0;
-        kp[idx + half] = r1;
-        float v0 = vp[idx];
-        float v1 = vp[idx + half];
+        kp[i0] = r0;
+        kp[i1] = r1;
+        float v0 = vp[i0];
+        float v1 = vp[i1];
 
         float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
         float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
@@ -3102,10 +3164,10 @@ __global__ void kernel_rope_kv_append_q8_batch(
         float ivs = (vm > 0.0f) ? (127.0f / vm) : 0.0f;
 
         size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
-        k_cache_q8[base + idx] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
-        k_cache_q8[base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
-        v_cache_q8[base + idx] = (int8_t)max(-127, min(127, __float2int_rn(v0 * ivs)));
-        v_cache_q8[base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(v1 * ivs)));
+        k_cache_q8[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+        k_cache_q8[base + i1] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+        v_cache_q8[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(v0 * ivs)));
+        v_cache_q8[base + i1] = (int8_t)max(-127, min(127, __float2int_rn(v1 * ivs)));
         if (idx == 0) {
             size_t s_idx = (size_t)pos * num_kv_heads + (size_t)kh;
             k_scales[s_idx] = ks;
@@ -3120,7 +3182,7 @@ int oktin_rope_kv_append_q8_batch(
     float* d_k_scales, float* d_v_scales,
     const float* d_inv_freq,
     int batch_m, int start_pos,
-    int num_heads, int num_kv_heads, int head_dim
+    int num_heads, int num_kv_heads, int head_dim, int rotary_dim
 ) {
     int half = head_dim >> 1;
     if (batch_m <= 0) return 0;
@@ -3128,7 +3190,7 @@ int oktin_rope_kv_append_q8_batch(
     dim3 grid(num_heads + num_kv_heads, batch_m);
     kernel_rope_kv_append_q8_batch<<<grid, half, 0, decode_stream()>>>(
         d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
-        d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim
+        d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim, rotary_dim
     );
     return (int)cudaGetLastError();
 }
@@ -3510,6 +3572,7 @@ __global__ void kernel_rope_kv_append_k8v4_g(
     int num_heads,
     int num_kv_heads,
     int head_dim,
+    int rotary_dim,
     const int* __restrict__ d_params // [token_id, pos, seq_len]
 ) {
     int pos = d_params[1];
@@ -3517,17 +3580,26 @@ __global__ void kernel_rope_kv_append_k8v4_g(
     int idx = threadIdx.x;
     int half = head_dim >> 1;
     if (idx >= half) return;
+    int rhalf = (rotary_dim > 0 && rotary_dim < head_dim) ? (rotary_dim >> 1) : half;
 
-    float angle = (float)pos * __ldg(&inv_freq[idx]);
-    float sin_a, cos_a;
-    __sincosf(angle, &sin_a, &cos_a);
+    int i0, i1;
+    float sin_a = 0.0f, cos_a = 1.0f;
+    if (idx < rhalf) {
+        i0 = idx;
+        i1 = idx + rhalf;
+        float angle = (float)pos * __ldg(&inv_freq[idx]);
+        __sincosf(angle, &sin_a, &cos_a);
+    } else {
+        i0 = (rhalf << 1) + (idx - rhalf);
+        i1 = i0 + (half - rhalf);
+    }
 
     if (b < num_heads) {
         float* qh = q + (size_t)b * head_dim;
-        float x0 = qh[idx];
-        float x1 = qh[idx + half];
-        qh[idx] = x0 * cos_a - x1 * sin_a;
-        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+        float x0 = qh[i0];
+        float x1 = qh[i1];
+        qh[i0] = x0 * cos_a - x1 * sin_a;
+        qh[i1] = x1 * cos_a + x0 * sin_a;
     } else {
         int kh = b - num_heads;
         if (kh >= num_kv_heads) return;
@@ -3537,12 +3609,12 @@ __global__ void kernel_rope_kv_append_k8v4_g(
         int v_stride = num_kv_heads * half;
         float* kp = k + (size_t)kh * head_dim;
         const float* vp = v + (size_t)kh * head_dim;
-        float x0 = kp[idx];
-        float x1 = kp[idx + half];
+        float x0 = kp[i0];
+        float x1 = kp[i1];
         float r0 = x0 * cos_a - x1 * sin_a;
         float r1 = x1 * cos_a + x0 * sin_a;
-        kp[idx] = r0;
-        kp[idx + half] = r1;
+        kp[i0] = r0;
+        kp[i1] = r1;
         float v0 = vp[idx];
         float v1 = vp[idx + half];
 
@@ -3554,8 +3626,8 @@ __global__ void kernel_rope_kv_append_k8v4_g(
         float ivs = (vm > 0.0f) ? (7.0f / vm) : 0.0f;
 
         size_t k_base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
-        k_cache_q8[k_base + idx] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
-        k_cache_q8[k_base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+        k_cache_q8[k_base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+        k_cache_q8[k_base + i1] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
 
         int qv0 = max(-8, min(7, __float2int_rn(v0 * ivs))) + 8;
         int qv1 = max(-8, min(7, __float2int_rn(v1 * ivs))) + 8;
@@ -3575,13 +3647,13 @@ int oktin_rope_kv_append_k8v4_g(
     int8_t* d_k_cache_q8, uint8_t* d_v_cache_q4,
     float* d_k_scales, float* d_v_scales,
     const float* d_inv_freq,
-    int num_heads, int num_kv_heads, int head_dim, const int* d_params
+    int num_heads, int num_kv_heads, int head_dim, int rotary_dim, const int* d_params
 ) {
     int half = head_dim >> 1;
     if (half <= 0 || half > 256) return -1;
     kernel_rope_kv_append_k8v4_g<<<num_heads + num_kv_heads, half, 0, decode_stream()>>>(
         d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
-        d_inv_freq, num_heads, num_kv_heads, head_dim, d_params
+        d_inv_freq, num_heads, num_kv_heads, head_dim, rotary_dim, d_params
     );
     return (int)cudaGetLastError();
 }
@@ -3599,26 +3671,36 @@ __global__ void kernel_rope_kv_append_k8v4_batch(
     int start_pos,
     int num_heads,
     int num_kv_heads,
-    int head_dim
+    int head_dim,
+    int rotary_dim
 ) {
     int b = blockIdx.x;
     int m = blockIdx.y;
     int idx = threadIdx.x;
     int half = head_dim >> 1;
     if (m >= batch_m || idx >= half) return;
+    int rhalf = (rotary_dim > 0 && rotary_dim < head_dim) ? (rotary_dim >> 1) : half;
 
     int pos = start_pos + m;
-    float angle = (float)pos * __ldg(&inv_freq[idx]);
-    float sin_a, cos_a;
-    __sincosf(angle, &sin_a, &cos_a);
+    int i0, i1;
+    float sin_a = 0.0f, cos_a = 1.0f;
+    if (idx < rhalf) {
+        i0 = idx;
+        i1 = idx + rhalf;
+        float angle = (float)pos * __ldg(&inv_freq[idx]);
+        __sincosf(angle, &sin_a, &cos_a);
+    } else {
+        i0 = (rhalf << 1) + (idx - rhalf);
+        i1 = i0 + (half - rhalf);
+    }
 
     if (b < num_heads) {
         int q_dim = num_heads * head_dim;
         float* qh = q + (size_t)m * q_dim + (size_t)b * head_dim;
-        float x0 = qh[idx];
-        float x1 = qh[idx + half];
-        qh[idx] = x0 * cos_a - x1 * sin_a;
-        qh[idx + half] = x1 * cos_a + x0 * sin_a;
+        float x0 = qh[i0];
+        float x1 = qh[i1];
+        qh[i0] = x0 * cos_a - x1 * sin_a;
+        qh[i1] = x1 * cos_a + x0 * sin_a;
     } else {
         int kh = b - num_heads;
         if (kh >= num_kv_heads) return;
@@ -3628,12 +3710,12 @@ __global__ void kernel_rope_kv_append_k8v4_batch(
         int v_stride = num_kv_heads * half;
         float* kp = k + (size_t)m * kv_dim + (size_t)kh * head_dim;
         const float* vp = v + (size_t)m * kv_dim + (size_t)kh * head_dim;
-        float x0 = kp[idx];
-        float x1 = kp[idx + half];
+        float x0 = kp[i0];
+        float x1 = kp[i1];
         float r0 = x0 * cos_a - x1 * sin_a;
         float r1 = x1 * cos_a + x0 * sin_a;
-        kp[idx] = r0;
-        kp[idx + half] = r1;
+        kp[i0] = r0;
+        kp[i1] = r1;
         float v0 = vp[idx];
         float v1 = vp[idx + half];
 
@@ -3645,8 +3727,8 @@ __global__ void kernel_rope_kv_append_k8v4_batch(
         float ivs = (vm > 0.0f) ? (7.0f / vm) : 0.0f;
 
         size_t k_base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
-        k_cache_q8[k_base + idx] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
-        k_cache_q8[k_base + idx + half] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+        k_cache_q8[k_base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+        k_cache_q8[k_base + i1] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
 
         int qv0 = max(-8, min(7, __float2int_rn(v0 * ivs))) + 8;
         int qv1 = max(-8, min(7, __float2int_rn(v1 * ivs))) + 8;
@@ -3667,7 +3749,7 @@ int oktin_rope_kv_append_k8v4_batch(
     float* d_k_scales, float* d_v_scales,
     const float* d_inv_freq,
     int batch_m, int start_pos,
-    int num_heads, int num_kv_heads, int head_dim
+    int num_heads, int num_kv_heads, int head_dim, int rotary_dim
 ) {
     int half = head_dim >> 1;
     if (batch_m <= 0) return 0;
@@ -3675,7 +3757,7 @@ int oktin_rope_kv_append_k8v4_batch(
     dim3 grid(num_heads + num_kv_heads, batch_m);
     kernel_rope_kv_append_k8v4_batch<<<grid, half, 0, decode_stream()>>>(
         d_q, d_k, d_v, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
-        d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim
+        d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim, rotary_dim
     );
     return (int)cudaGetLastError();
 }
@@ -3967,6 +4049,13 @@ int oktin_cuda_l2_pin_window(void* d_ptr, size_t bytes, float hit_ratio) {
 }
 
 int oktin_cuda_l2_reset_window(void) {
+    int dev = 0;
+    int max_persist = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev);
+    if (max_persist <= 0) {
+        return 0; // Unsupported on pre-Ampere GPUs (sm_61, sm_75); graceful no-op.
+    }
     cudaStreamAttrValue attr;
     memset(&attr, 0, sizeof(attr));
     attr.accessPolicyWindow.num_bytes = 0;
@@ -4053,6 +4142,157 @@ int oktin_turbo_fwht_rotate_f32(
     }
     kernel_turbo_fwht_rotate_f32<<<num_heads, head_dim, 0, decode_stream()>>>(d_vec, head_dim, seed);
     return (int)cudaGetLastError();
+}
+
+// ============================================================================
+// Gemma 2/3 elementwise kernels (GeGLU, embedding scale, logit softcap)
+// ============================================================================
+
+__global__ void kernel_geglu_tanh_mul(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n
+) {
+    int idx = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float g = gate[idx];
+    const float k = 0.7978845608f; // sqrt(2 / pi)
+    float inner = k * (g + 0.044715f * g * g * g);
+    float gelu = 0.5f * g * (1.0f + tanhf(inner));
+    out[idx] = gelu * up[idx];
+}
+
+int oktin_geglu_tanh_mul(const float* d_gate, const float* d_up, float* d_out, int n) {
+    if (n <= 0) return 0;
+    if (!d_gate || !d_up || !d_out) return (int)cudaErrorInvalidValue;
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    kernel_geglu_tanh_mul<<<blocks, threads, 0, decode_stream()>>>(d_gate, d_up, d_out, n);
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_scale_inplace_f32(float* __restrict__ x, float scale, int n) {
+    int idx = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    x[idx] *= scale;
+}
+
+int oktin_scale_inplace_f32(float* d_x, float scale, int n) {
+    if (n <= 0) return 0;
+    if (!d_x) return (int)cudaErrorInvalidValue;
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    kernel_scale_inplace_f32<<<blocks, threads, 0, decode_stream()>>>(d_x, scale, n);
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_logit_softcap_f32(float* __restrict__ logits, float cap, int n) {
+    int idx = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    logits[idx] = cap * tanhf(logits[idx] / cap);
+}
+
+int oktin_logit_softcap_f32(float* d_logits, float cap, int n) {
+    if (n <= 0 || cap <= 0.0f) return 0;
+    if (!d_logits) return (int)cudaErrorInvalidValue;
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    kernel_logit_softcap_f32<<<blocks, threads, 0, decode_stream()>>>(d_logits, cap, n);
+    return (int)cudaGetLastError();
+}
+
+// ============================================================================
+// Multi-GPU zero-NCCL device management, P2P & pinned host staging helpers
+// ============================================================================
+
+int oktin_cuda_set_device(int dev) {
+    return (int)cudaSetDevice(dev);
+}
+
+int oktin_cuda_get_device(int* dev) {
+    if (!dev) return (int)cudaErrorInvalidValue;
+    return (int)cudaGetDevice(dev);
+}
+
+int oktin_cuda_mem_info_device(int dev, size_t* free_b, size_t* total_b) {
+    if (!free_b || !total_b) return (int)cudaErrorInvalidValue;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaError_t rc = cudaSetDevice(dev);
+    if (rc != cudaSuccess) return (int)rc;
+    rc = cudaMemGetInfo(free_b, total_b);
+    cudaSetDevice(prev);
+    return (int)rc;
+}
+
+int oktin_cuda_device_props(int dev, char* name_buf, size_t name_len, int* major, int* minor) {
+    cudaDeviceProp prop;
+    cudaError_t rc = cudaGetDeviceProperties(&prop, dev);
+    if (rc != cudaSuccess) return (int)rc;
+    if (name_buf && name_len > 0) {
+        strncpy(name_buf, prop.name, name_len - 1);
+        name_buf[name_len - 1] = '\0';
+    }
+    if (major) *major = prop.major;
+    if (minor) *minor = prop.minor;
+    return 0;
+}
+
+int oktin_cuda_can_access_peer(int dev, int peer, int* can_access) {
+    if (!can_access) return (int)cudaErrorInvalidValue;
+    return (int)cudaDeviceCanAccessPeer(can_access, dev, peer);
+}
+
+int oktin_cuda_enable_peer_access(int peer) {
+    cudaError_t rc = cudaDeviceEnablePeerAccess(peer, 0);
+    if (rc == cudaErrorPeerAccessAlreadyEnabled) {
+        cudaGetLastError();
+        return 0;
+    }
+    return (int)rc;
+}
+
+int oktin_cuda_memcpy_peer_async(
+    void* dst,
+    int dst_dev,
+    const void* src,
+    int src_dev,
+    size_t bytes,
+    void* stream
+) {
+    return (int)cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, (cudaStream_t)stream);
+}
+
+int oktin_cuda_event_create(void** out_event) {
+    if (!out_event) return (int)cudaErrorInvalidValue;
+    cudaEvent_t ev = nullptr;
+    cudaError_t rc = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    if (rc == cudaSuccess) *out_event = (void*)ev;
+    return (int)rc;
+}
+
+int oktin_cuda_event_record(void* event, void* stream) {
+    return (int)cudaEventRecord((cudaEvent_t)event, (cudaStream_t)stream);
+}
+
+int oktin_cuda_stream_wait_event(void* stream, void* event) {
+    return (int)cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)event, 0);
+}
+
+int oktin_cuda_event_destroy(void* event) {
+    if (!event) return 0;
+    return (int)cudaEventDestroy((cudaEvent_t)event);
+}
+
+int oktin_cuda_malloc_host(void** out_ptr, size_t bytes) {
+    if (!out_ptr) return (int)cudaErrorInvalidValue;
+    return (int)cudaMallocHost(out_ptr, bytes);
+}
+
+int oktin_cuda_free_host(void* ptr) {
+    if (!ptr) return 0;
+    return (int)cudaFreeHost(ptr);
 }
 
 } // extern "C"
