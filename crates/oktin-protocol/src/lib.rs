@@ -431,7 +431,15 @@ impl std::error::Error for EngineError {}
 /// Strips model-specific debug/thinking tags while preserving leading BPE spaces.
 pub fn clean_debug_tags(raw: &str) -> String {
     let mut out = raw.to_string();
-    for tag in ["<think>", "</think>", "<|im_end|>", "<|endoftext|>"] {
+    for tag in [
+        "<think>",
+        "</think>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<|eot_id|>",
+    ] {
         if out.contains(tag) {
             out = out.replace(tag, "");
         }
@@ -690,6 +698,9 @@ mod tests {
     #[test]
     fn test_clean_debug_tags_preserves_leading_spaces() {
         assert_eq!(clean_debug_tags(" world<|im_end|>"), " world");
+        assert_eq!(clean_debug_tags("4.<|end|>"), "4.");
+        assert_eq!(clean_debug_tags("ok<end_of_turn>"), "ok");
+        assert_eq!(clean_debug_tags("hi<|eot_id|>"), "hi");
     }
 
     #[test]

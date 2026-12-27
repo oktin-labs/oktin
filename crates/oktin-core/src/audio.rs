@@ -26,8 +26,9 @@ pub fn decode_wav_pcm_f32(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
             bytes[pos + 6],
             bytes[pos + 7],
         ]) as usize;
-        pos += 8;
-        if pos + size > bytes.len() {
+        pos = pos.checked_add(8).ok_or("WAV offset overflow")?;
+        let chunk_end = pos.checked_add(size).ok_or("WAV chunk overflow")?;
+        if chunk_end > bytes.len() {
             return Err("truncated WAV chunk".to_string());
         }
         match id {
@@ -43,16 +44,21 @@ pub fn decode_wav_pcm_f32(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
                 bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
             }
             b"data" => {
-                data_slice = Some(&bytes[pos..pos + size]);
+                data_slice = Some(&bytes[pos..chunk_end]);
                 break;
             }
             _ => {}
         }
-        pos += size + (size & 1);
+        pos = chunk_end
+            .checked_add(size & 1)
+            .ok_or("WAV padding overflow")?;
     }
 
     let data = data_slice.ok_or("WAV missing data chunk")?;
-    let ch = channels.max(1) as usize;
+    if channels == 0 || sample_rate == 0 {
+        return Err("invalid WAV channels or sample rate".to_string());
+    }
+    let ch = channels as usize;
     let samples = match (audio_format, bits_per_sample) {
         (1, 16) => {
             let frame_bytes = ch * 2;
@@ -268,5 +274,15 @@ mod tests {
         assert_eq!(sr, 16000);
         assert_eq!(samples.len(), 4);
         assert!((samples[1] - 0.5).abs() < 1e-3);
+
+        // Zero channels must be rejected cleanly.
+        let mut bad_ch = wav.clone();
+        bad_ch[22..24].copy_from_slice(&0u16.to_le_bytes());
+        assert!(decode_wav_pcm_f32(&bad_ch).is_err());
+
+        // Zero sample rate must be rejected cleanly.
+        let mut bad_sr = wav;
+        bad_sr[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_wav_pcm_f32(&bad_sr).is_err());
     }
 }

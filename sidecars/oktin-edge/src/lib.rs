@@ -1530,18 +1530,29 @@ fn handle_http_connection(
         let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
             "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
         });
-        let status = if resp_line.contains("\"ok\":false") {
-            502
+        let (status, status_text, resp_body) = if resp_line.contains("\"ok\":false") {
+            let code = extract_json_string(&resp_line, "code").unwrap_or_default();
+            if code.starts_with("missing_") || code == "invalid_request" {
+                (400, "Bad Request", resp_line)
+            } else if code.ends_with("_unsupported") || code == "feature_disabled" {
+                (501, "Not Implemented", resp_line)
+            } else {
+                (502, "Bad Gateway", resp_line)
+            }
         } else {
-            200
+            // Normalize daemon `"score"` field to Cohere/Jina `"relevance_score"`.
+            (
+                200,
+                "OK",
+                resp_line.replace("\"score\":", "\"relevance_score\":"),
+            )
         };
-        let status_text = if status == 200 { "OK" } else { "Bad Gateway" };
         write_http_response(
             &mut stream,
             status,
             status_text,
             "application/json",
-            resp_line.as_bytes(),
+            resp_body.as_bytes(),
         )?;
         return Ok(());
     }
@@ -1613,12 +1624,18 @@ fn handle_http_connection(
         let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
             "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
         });
-        let status = if resp_line.contains("\"ok\":false") {
-            502
+        let (status, status_text) = if resp_line.contains("\"ok\":false") {
+            let code = extract_json_string(&resp_line, "code").unwrap_or_default();
+            if code.starts_with("missing_") || code == "invalid_request" {
+                (400, "Bad Request")
+            } else if code.ends_with("_unsupported") || code == "feature_disabled" {
+                (501, "Not Implemented")
+            } else {
+                (502, "Bad Gateway")
+            }
         } else {
-            200
+            (200, "OK")
         };
-        let status_text = if status == 200 { "OK" } else { "Bad Gateway" };
         write_http_response(
             &mut stream,
             status,

@@ -2,40 +2,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use oktin_hw::power::{compute_efficiency, sample_power};
-use oktin_ipc::{IpcClient, Method, Request, default_socket_path, extract_json_f64};
+use oktin_ipc::{
+    IpcClient, Method, Request, default_socket_path, extract_json_f64, extract_json_string,
+};
 
 use super::parse_flag_value;
 
 const DEFAULT_BENCH_PROMPT: &str =
     "Explain why memory bandwidth limits LLM token decoding in two sentences.";
-
-fn extract_json_string(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = line.find(&needle)? + needle.len();
-    let rest = &line[start..];
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            match ch {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => out.push(other),
-            }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
 
 #[derive(Debug, Clone)]
 struct BenchRun {

@@ -259,7 +259,9 @@ impl BpeTokenizer {
         self.vocab_to_id.contains_key(a) && self.vocab_to_id.contains_key(b)
     }
 
-    /// Tokenizes prompt with special token recognition (e.g. `<|im_start|>`, `<|im_end|>`)
+    /// Tokenizes prompt with special token recognition (e.g. `<|im_start|>`, `<|user|>`,
+    /// `<start_of_turn>`, `<|start_header_id|>`). Only tokens present in the tokenizer
+    /// vocabulary are matched as special IDs.
     pub fn encode_with_special(&self, text: &str) -> Vec<u32> {
         if self.vocab_to_id.is_empty() {
             return self.encode(text);
@@ -268,11 +270,27 @@ impl BpeTokenizer {
         let mut out = Vec::new();
         let mut remaining = text;
 
-        let specials = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
+        const SPECIALS: &[&str] = &[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|system|>",
+            "<|user|>",
+            "<|assistant|>",
+            "<|end|>",
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eot_id|>",
+        ];
 
         while !remaining.is_empty() {
             let mut earliest = None;
-            for sp in specials {
+            for &sp in SPECIALS {
+                if !self.vocab_to_id.contains_key(sp) {
+                    continue;
+                }
                 if let Some(pos) = remaining.find(sp) {
                     match earliest {
                         None => earliest = Some((pos, sp)),

@@ -165,9 +165,9 @@ fn cmd_up(args: &[String]) {
             profile.budget.hot_ram_budget_mb
         };
         if pool_mb < 6144 {
-            kv_quant = oktin_protocol::KvMode::K8V4;
+            kv_quant = oktin_protocol::KvMode::Q8;
             println!(
-                "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant k8v4",
+                "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant q8",
                 pool_mb
             );
         }
@@ -1042,9 +1042,10 @@ fn cmd_run(args: &[String]) {
             existing_client = Some(c);
         } else {
             drop(c);
-            #[cfg(unix)]
-            let _ = Command::new("pkill").args(["-f", "oktin up"]).status();
-            let _ = fs::remove_file(&socket_path);
+            cmd_stop(&[
+                "--socket".to_string(),
+                socket_path.to_string_lossy().into_owned(),
+            ]);
             thread::sleep(Duration::from_millis(150));
         }
     }
@@ -1339,6 +1340,17 @@ fn main() {
                 && let Ok(Some(line)) = client.read_line()
             {
                 println!("{line}");
+                if line.contains("\"ok\":false") {
+                    process::exit(1);
+                }
+            } else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "embed_failed",
+                    "no reply from daemon for embed request"
+                );
+                process::exit(1);
             }
         }
         "rerank" => {
@@ -1401,6 +1413,17 @@ fn main() {
                 && let Ok(Some(line)) = client.read_line()
             {
                 println!("{line}");
+                if line.contains("\"ok\":false") {
+                    process::exit(1);
+                }
+            } else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "rerank_failed",
+                    "no reply from daemon for rerank request"
+                );
+                process::exit(1);
             }
         }
         "classify" => {
@@ -1445,6 +1468,17 @@ fn main() {
                 && let Ok(Some(line)) = client.read_line()
             {
                 println!("{line}");
+                if line.contains("\"ok\":false") {
+                    process::exit(1);
+                }
+            } else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "classify_failed",
+                    "no reply from daemon for classify request"
+                );
+                process::exit(1);
             }
         }
         "list" | "ls" => cmd_list(),

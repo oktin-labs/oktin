@@ -813,6 +813,48 @@ pub fn peak_process_rss_mb() -> u64 {
     }
 }
 
+/// Verifies that the executable name (or Linux `/proc/<pid>/cmdline`) of `pid` contains
+/// `expected_name_substr` (case-insensitive) to guard against stale PID reuse.
+pub fn process_matches_name(pid: u32, expected_name_substr: &str) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let expected_lower = expected_name_substr.to_ascii_lowercase();
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&cmdline)
+            .replace('\0', " ")
+            .to_ascii_lowercase();
+        text.contains(&expected_lower)
+    }
+    #[cfg(windows)]
+    {
+        let Some(handle) = win32_open_process_limited(pid) else {
+            return false;
+        };
+        let Some(image_name) = win32_process_image_basename(handle.0) else {
+            return false;
+        };
+        image_name.to_ascii_lowercase().contains(&expected_lower)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .to_ascii_lowercase()
+                        .contains(&expected_lower)
+            })
+            .unwrap_or(false)
+    }
+}
+
 /// Returns resident set size (RSS) in MiB for an arbitrary `pid`.
 /// When `expected_name_substr` is provided, verifies that the process executable name
 /// (or Linux `cmdline`) contains that substring (case-insensitive) to guard against stale PID reuse.
@@ -822,15 +864,10 @@ pub fn process_rss_mb_for_pid(pid: u32, expected_name_substr: Option<&str>) -> O
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(expected) = expected_name_substr {
-            let expected_lower = expected.to_ascii_lowercase();
-            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-            let text = String::from_utf8_lossy(&cmdline)
-                .replace('\0', " ")
-                .to_ascii_lowercase();
-            if !text.contains(&expected_lower) {
-                return None;
-            }
+        if let Some(expected) = expected_name_substr
+            && !process_matches_name(pid, expected)
+        {
+            return None;
         }
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         let kb = parse_proc_status_kb_in(&status, "VmRSS:")?;
@@ -838,16 +875,12 @@ pub fn process_rss_mb_for_pid(pid: u32, expected_name_substr: Option<&str>) -> O
     }
     #[cfg(windows)]
     {
-        let handle = win32_open_process_limited(pid)?;
-        if let Some(expected) = expected_name_substr {
-            let image_name = win32_process_image_basename(handle.0)?;
-            if !image_name
-                .to_ascii_lowercase()
-                .contains(&expected.to_ascii_lowercase())
-            {
-                return None;
-            }
+        if let Some(expected) = expected_name_substr
+            && !process_matches_name(pid, expected)
+        {
+            return None;
         }
+        let handle = win32_open_process_limited(pid)?;
         let counters = win32_query_memory_counters(handle.0)?;
         Some((counters.working_set_size as u64) / (1024 * 1024))
     }

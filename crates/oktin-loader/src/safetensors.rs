@@ -18,6 +18,8 @@ struct DetectedCapabilities {
     capabilities: Vec<String>,
     is_causal: bool,
     is_linear: bool,
+    has_vision: bool,
+    has_audio: bool,
     architectures: Vec<String>,
     layer_types: Vec<String>,
 }
@@ -32,6 +34,8 @@ fn detect_config_capabilities(cfg: &JsonValue) -> Result<DetectedCapabilities, L
             capabilities: Vec::new(),
             is_causal: true,
             is_linear: false,
+            has_vision: false,
+            has_audio: false,
             architectures: Vec::new(),
             layer_types: Vec::new(),
         });
@@ -144,6 +148,8 @@ fn detect_config_capabilities(cfg: &JsonValue) -> Result<DetectedCapabilities, L
         capabilities: caps,
         is_causal,
         is_linear,
+        has_vision,
+        has_audio,
         architectures,
         layer_types,
     })
@@ -349,18 +355,10 @@ impl SafeTensorsLoader {
                     metadata.capabilities = detected.capabilities;
                     metadata.is_causal = detected.is_causal;
                     metadata.has_linear_attention = detected.is_linear;
+                    metadata.has_vision = detected.has_vision;
+                    metadata.has_audio = detected.has_audio;
                     metadata.architectures = detected.architectures;
                     metadata.layer_types = detected.layer_types;
-                    metadata.has_vision = cfg
-                        .get("vision_config")
-                        .is_some_and(|v| !matches!(v, JsonValue::Null));
-                    metadata.has_audio = cfg
-                        .get("audio_config")
-                        .is_some_and(|v| !matches!(v, JsonValue::Null))
-                        || cfg
-                            .get("model_type")
-                            .and_then(JsonValue::as_str)
-                            .is_some_and(|mt| mt.eq_ignore_ascii_case("whisper"));
                     metadata.num_labels = get_val("num_labels")
                         .and_then(JsonValue::as_u64)
                         .map(|v| v as usize);

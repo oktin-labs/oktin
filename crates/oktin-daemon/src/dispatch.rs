@@ -252,6 +252,32 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         } else {
                             format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
                         }
+                    } else if tok.has_special_tokens("<|user|>", "<|end|>") {
+                        if let Some(s) = sys {
+                            format!("<|system|>{s}<|end|><|user|>{prompt}<|end|><|assistant|>")
+                        } else {
+                            format!("<|user|>{prompt}<|end|><|assistant|>")
+                        }
+                    } else if tok.has_special_tokens("<start_of_turn>", "<end_of_turn>") {
+                        if let Some(s) = sys {
+                            format!(
+                                "<start_of_turn>user\n{s}\n\n{prompt}<end_of_turn>\n<start_of_turn>model\n"
+                            )
+                        } else {
+                            format!(
+                                "<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n"
+                            )
+                        }
+                    } else if tok.has_special_tokens("<|start_header_id|>", "<|eot_id|>") {
+                        if let Some(s) = sys {
+                            format!(
+                                "<|start_header_id|>system<|end_header_id|>\n\n{s}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+                            )
+                        } else {
+                            format!(
+                                "<|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+                            )
+                        }
                     } else if let Some(s) = sys {
                         format!("{s}\n\n{prompt}")
                     } else {
@@ -292,10 +318,17 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     .json_mode
                     .swap(false, Ordering::SeqCst)
                     .then(oktin_core::grammar::JsonConstraint::object);
+                let role_end = state.arch_desc.chat_role_end;
                 let eos_id = state
                     .tokenizer
                     .as_ref()
-                    .and_then(|t| t.encode_special("<|im_end|>").or_else(|| t.eos_token_id()))
+                    .and_then(|t| {
+                        (!role_end.is_empty())
+                            .then(|| t.encode_special(role_end))
+                            .flatten()
+                            .or_else(|| t.encode_special("<|im_end|>"))
+                            .or_else(|| t.eos_token_id())
+                    })
                     .or_else(|| loader.metadata().eos_token_id);
 
                 #[cfg(feature = "cuda")]
@@ -843,12 +876,13 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     }
                 }
             }
-            let token_ids = if let Some(tok) = &state.tokenizer {
+            let mut token_ids = if let Some(tok) = &state.tokenizer {
                 tok.encode_with_special(input)
             } else {
                 tokenize_words(input)
             };
             let prompt_tokens = token_ids.len();
+            let zeroize = state.zdr.mode != ZdrMode::Standard;
             if let Ok(mut cq) = state.cpu_q4_engine.lock()
                 && let Some(ref mut ce) = *cq
             {
@@ -857,8 +891,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     writer,
                     &oktin_ipc::format_embedding(&req.id, &vec, prompt_tokens),
                 );
-                if state.zdr.mode != ZdrMode::Standard {
+                if zeroize {
                     oktin_protocol::zeroize_f32(&mut vec);
+                    oktin_protocol::zeroize_u32(&mut token_ids);
                 }
                 return;
             }
@@ -871,7 +906,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                             writer,
                             &oktin_ipc::format_embedding(&req.id, &vec, prompt_tokens),
                         );
-                        if state.zdr.mode != ZdrMode::Standard {
+                        if zeroize {
                             oktin_protocol::zeroize_f32(&mut vec);
                         }
                     }
@@ -882,14 +917,20 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         );
                     }
                 }
+                if zeroize {
+                    oktin_protocol::zeroize_u32(&mut token_ids);
+                }
                 return;
+            }
+            if zeroize {
+                oktin_protocol::zeroize_u32(&mut token_ids);
             }
             let _ = write_ndjson_line(
                 writer,
                 &format_error(
                     &req.id,
                     "embed_unavailable",
-                    "CPU or ComputeBackend engine must be loaded for embeddings",
+                    "Embeddings currently require a CPU or ComputeBackend engine; restart daemon with '--device cpu'.",
                 ),
             );
         }
@@ -917,6 +958,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 );
                 return;
             }
+            let zeroize = state.zdr.mode != ZdrMode::Standard;
             if let Ok(mut cq) = state.cpu_q4_engine.lock()
                 && let Some(ref mut ce) = *cq
             {
@@ -925,7 +967,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 if ce.has_score_head() {
                     for (idx, doc) in docs.iter().enumerate() {
                         let pair = format!("{query}\n\n{doc}");
-                        let toks = if let Some(tok) = &state.tokenizer {
+                        let mut toks = if let Some(tok) = &state.tokenizer {
                             tok.encode_with_special(&pair)
                         } else {
                             tokenize_words(&pair)
@@ -937,19 +979,25 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                             .and_then(|v| v.first().copied())
                             .map(oktin_backend::math::sigmoid_f32)
                             .unwrap_or(0.0);
+                        if zeroize {
+                            oktin_protocol::zeroize_u32(&mut toks);
+                        }
                         scored.push((idx, s));
                     }
                 } else {
                     // Fallback: cosine similarity between query and document embeddings.
-                    let q_toks = if let Some(tok) = &state.tokenizer {
+                    let mut q_toks = if let Some(tok) = &state.tokenizer {
                         tok.encode_with_special(query)
                     } else {
                         tokenize_words(query)
                     };
                     total_toks += q_toks.len();
                     let mut q_emb = ce.embed(&q_toks, oktin_protocol::PoolingMode::Mean, true);
+                    if zeroize {
+                        oktin_protocol::zeroize_u32(&mut q_toks);
+                    }
                     for (idx, doc) in docs.iter().enumerate() {
-                        let d_toks = if let Some(tok) = &state.tokenizer {
+                        let mut d_toks = if let Some(tok) = &state.tokenizer {
                             tok.encode_with_special(doc)
                         } else {
                             tokenize_words(doc)
@@ -957,12 +1005,13 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         total_toks += d_toks.len();
                         let mut d_emb = ce.embed(&d_toks, oktin_protocol::PoolingMode::Mean, true);
                         let sim = oktin_backend::math::cosine_similarity(&q_emb, &d_emb);
-                        if state.zdr.mode != ZdrMode::Standard {
+                        if zeroize {
+                            oktin_protocol::zeroize_u32(&mut d_toks);
                             oktin_protocol::zeroize_f32(&mut d_emb);
                         }
                         scored.push((idx, sim));
                     }
-                    if state.zdr.mode != ZdrMode::Standard {
+                    if zeroize {
                         oktin_protocol::zeroize_f32(&mut q_emb);
                     }
                 }
@@ -978,7 +1027,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 &format_error(
                     &req.id,
                     "rerank_unavailable",
-                    "CPU engine must be loaded for reranking",
+                    "Reranking currently requires a CPU engine; restart daemon with '--device cpu'.",
                 ),
             );
         }
@@ -991,11 +1040,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 );
                 return;
             }
-            let token_ids = if let Some(tok) = &state.tokenizer {
+            let mut token_ids = if let Some(tok) = &state.tokenizer {
                 tok.encode_with_special(input)
             } else {
                 tokenize_words(input)
             };
+            let zeroize = state.zdr.mode != ZdrMode::Standard;
             if let Ok(mut cq) = state.cpu_q4_engine.lock()
                 && let Some(ref mut ce) = *cq
             {
@@ -1013,6 +1063,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                             writer,
                             &oktin_ipc::format_classification(&req.id, &scores, token_ids.len()),
                         );
+                        if zeroize {
+                            oktin_protocol::zeroize_f32(&mut logits);
+                        }
                     }
                     Err(e) => {
                         let _ = write_ndjson_line(
@@ -1021,14 +1074,20 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         );
                     }
                 }
+                if zeroize {
+                    oktin_protocol::zeroize_u32(&mut token_ids);
+                }
                 return;
+            }
+            if zeroize {
+                oktin_protocol::zeroize_u32(&mut token_ids);
             }
             let _ = write_ndjson_line(
                 writer,
                 &format_error(
                     &req.id,
                     "classify_unavailable",
-                    "CPU engine with score.weight/classifier.weight must be loaded",
+                    "Classification currently requires a CPU engine with score.weight/classifier.weight; restart daemon with '--device cpu'.",
                 ),
             );
         }

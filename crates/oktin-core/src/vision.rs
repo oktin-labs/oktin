@@ -121,6 +121,9 @@ fn decode_bmp(bytes: &[u8]) -> Result<RgbImage, String> {
         return Err("truncated BMP header".to_string());
     }
     let data_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    if data_offset < 54 || data_offset > bytes.len() {
+        return Err("invalid BMP data offset".to_string());
+    }
     let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
     let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
     let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
@@ -130,15 +133,24 @@ fn decode_bmp(bytes: &[u8]) -> Result<RgbImage, String> {
     let w = width as usize;
     let top_down = height < 0;
     let h = height.unsigned_abs() as usize;
-    let row_bytes = (w * (bpp / 8)).div_ceil(4) * 4;
+    let ch = bpp / 8;
+    let raw_row = w.checked_mul(ch).ok_or("BMP row overflow")?;
+    let row_bytes = raw_row
+        .div_ceil(4)
+        .checked_mul(4)
+        .ok_or("BMP row overflow")?;
+    let pixel_bytes = row_bytes.checked_mul(h).ok_or("BMP size overflow")?;
     let need = data_offset
-        .checked_add(row_bytes.checked_mul(h).ok_or("BMP size overflow")?)
+        .checked_add(pixel_bytes)
         .ok_or("BMP offset overflow")?;
     if bytes.len() < need {
         return Err("truncated BMP pixel data".to_string());
     }
-    let ch = bpp / 8;
-    let mut pixels = vec![0u8; w * h * 3];
+    let out_len = w
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or("BMP output size overflow")?;
+    let mut pixels = vec![0u8; out_len];
     for y in 0..h {
         let src_y = if top_down { y } else { h - 1 - y };
         let src_row = &bytes[data_offset + src_y * row_bytes..];
@@ -251,5 +263,21 @@ mod tests {
         assert_eq!(n, 4);
         assert_eq!(pdim, 12);
         assert_eq!(patches.len(), 48);
+    }
+
+    #[test]
+    fn test_decode_bmp_rejects_bad_offset_and_overflow() {
+        let mut bmp = vec![0u8; 64];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&10u32.to_le_bytes()); // offset < 54
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&2i32.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        assert!(decode_image_rgb(&bmp).is_err());
+
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&i32::MAX.to_le_bytes());
+        bmp[22..26].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(decode_image_rgb(&bmp).is_err());
     }
 }

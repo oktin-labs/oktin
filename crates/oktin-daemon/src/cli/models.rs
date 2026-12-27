@@ -121,6 +121,15 @@ pub(crate) fn cmd_inspect(args: &[String]) {
     };
 
     if as_json {
+        let caps_j: Vec<String> = open_model_auto(Path::new(&info.path))
+            .map(|l| {
+                l.metadata()
+                    .capabilities
+                    .iter()
+                    .map(|c| format!("\"{}\"", oktin_ipc::escape_json(c)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let dtypes_j: Vec<String> = info
             .dtypes
             .iter()
@@ -147,12 +156,13 @@ pub(crate) fn cmd_inspect(args: &[String]) {
             })
             .collect();
         println!(
-            "{{\"schema\":\"oktin.inspect.v1\",\"model\":\"{}\",\"path\":\"{}\",\"format\":\"{:?}\",\"model_type\":\"{}\",\"arch\":\"{}\",\"supported\":{},\"reasons\":[{}],\"warnings\":[{}],\"tensor_count\":{},\"dtypes\":[{}],\"params_2d\":{},\"params_1d\":{},\"layers\":{},\"hidden\":{},\"heads\":{},\"kv_heads\":{},\"head_dim\":{},\"num_experts\":{},\"experts_per_tok\":{},\"has_tokenizer_json\":{},\"has_fused_qkv\":{},\"has_fused_gate_up\":{},\"has_moe_tensors\":{},\"ctx_len\":{},\"recommended_device\":\"{}\",\"estimates\":[{}]}}",
+            "{{\"schema\":\"oktin.inspect.v1\",\"model\":\"{}\",\"path\":\"{}\",\"format\":\"{:?}\",\"model_type\":\"{}\",\"arch\":\"{}\",\"capabilities\":[{}],\"supported\":{},\"reasons\":[{}],\"warnings\":[{}],\"tensor_count\":{},\"dtypes\":[{}],\"params_2d\":{},\"params_1d\":{},\"layers\":{},\"hidden\":{},\"heads\":{},\"kv_heads\":{},\"head_dim\":{},\"num_experts\":{},\"experts_per_tok\":{},\"has_tokenizer_json\":{},\"has_fused_qkv\":{},\"has_fused_gate_up\":{},\"has_moe_tensors\":{},\"ctx_len\":{},\"recommended_device\":\"{}\",\"estimates\":[{}]}}",
             oktin_ipc::escape_json(target),
             oktin_ipc::escape_json(&info.path),
             info.format,
             oktin_ipc::escape_json(&info.model_type),
             info.arch.as_str(),
+            caps_j.join(","),
             info.supported,
             reasons_j.join(","),
             warns_j.join(","),
@@ -374,6 +384,9 @@ pub(crate) fn cmd_ps(args: &[String]) {
 }
 
 fn terminate_daemon_by_pid(pid: u32) -> bool {
+    if !oktin_hw::process_matches_name(pid, "oktin") {
+        return false;
+    }
     #[cfg(windows)]
     {
         Command::new("taskkill")
@@ -529,6 +542,19 @@ fn is_safe_model_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
+fn is_safe_shard_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.ends_with(".safetensors")
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('?')
+        && !name.contains('#')
+        && !name.contains('@')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 pub(crate) fn is_safe_hf_repo(repo: &str) -> bool {
     if repo.is_empty() || repo.contains("..") || repo.contains('\\') || repo.contains('\0') {
         return false;
@@ -562,7 +588,7 @@ fn normalize_hf_endpoint(raw: &str) -> Option<String> {
         return None;
     }
     if rest.is_empty()
-        || rest.contains(char::is_whitespace)
+        || rest.contains(|c: char| c.is_whitespace() || c.is_control())
         || rest.contains('?')
         || rest.contains('#')
         || rest.contains("..")
@@ -807,6 +833,8 @@ pub(crate) fn cmd_pull(args: &[String]) {
         let status = Command::new("curl")
             .args([
                 "-fL",
+                "--connect-timeout",
+                "30",
                 "--proto",
                 proto,
                 "--max-redirs",
@@ -817,6 +845,7 @@ pub(crate) fn cmd_pull(args: &[String]) {
                 "-o",
             ])
             .arg(&part_dest)
+            .arg("--")
             .arg(&url)
             .status();
         match status {
@@ -867,11 +896,7 @@ pub(crate) fn cmd_pull(args: &[String]) {
         let mut shards: Vec<String> = Vec::new();
         // Extract unique safe shard filenames matching `model-*.safetensors`
         for token in index_text.split('"') {
-            if token.ends_with(".safetensors")
-                && !token.contains('/')
-                && !token.contains("..")
-                && !shards.iter().any(|s| s == token)
-            {
+            if is_safe_shard_filename(token) && !shards.iter().any(|s| s == token) {
                 shards.push(token.to_string());
             }
         }
@@ -1516,6 +1541,8 @@ mod tests {
             "https://user@hf-mirror.com",
             "https://hf-mirror.com/a b",
             "https://hf-mirror.com\\evil",
+            "https://hf-mirror.com/\x00evil",
+            "https://hf-mirror.com/\x7fevil",
         ] {
             assert_eq!(normalize_hf_endpoint(bad), None, "should reject: {bad}");
         }
@@ -1544,5 +1571,25 @@ mod tests {
             curl_proto_for_endpoint("http://127.0.0.1:8080"),
             "=http,https"
         );
+    }
+
+    #[test]
+    fn test_is_safe_shard_filename() {
+        assert!(is_safe_shard_filename("model-00001-of-00002.safetensors"));
+        for bad in [
+            "",
+            "-evil.safetensors",
+            "../model.safetensors",
+            "sub/model.safetensors",
+            "sub\\model.safetensors",
+            "model.safetensors?x=1",
+            "model.safetensors#frag",
+            "user@model.safetensors",
+            "model 1.safetensors",
+            "model\x00.safetensors",
+            "model.bin",
+        ] {
+            assert!(!is_safe_shard_filename(bad), "should reject: {bad}");
+        }
     }
 }
