@@ -881,6 +881,14 @@ pub(crate) fn cmd_pull(args: &[String]) {
                 "-fL",
                 "--connect-timeout",
                 "30",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--speed-time",
+                "30",
+                "--speed-limit",
+                "10240",
                 "--proto",
                 proto,
                 "--max-redirs",
@@ -908,15 +916,16 @@ pub(crate) fn cmd_pull(args: &[String]) {
                 true
             }
             _ => {
-                let _ = fs::remove_file(&part_dest);
                 if optional {
+                    let _ = fs::remove_file(&part_dest);
                     false
                 } else {
+                    // Keep `.part` for non-optional files so re-running `oktin pull` resumes via `-C -`.
                     oktin_log!(
                         LogLevel::Error,
                         "oktin-cli",
                         "download_failed",
-                        "Failed to download {file} from {url}"
+                        "Failed to download {file} from {url} (partial file kept for resume)"
                     );
                     process::exit(1);
                 }
@@ -926,7 +935,8 @@ pub(crate) fn cmd_pull(args: &[String]) {
 
     download_file("config.json", false);
     download_file("tokenizer.json", false);
-    if !download_file("model.safetensors", true) {
+    let has_index = dest_dir.join("model.safetensors.index.json").exists();
+    if has_index || !download_file("model.safetensors", true) {
         // Large models (3B/7B/8B+) use sharded SafeTensors via model.safetensors.index.json
         if !download_file("model.safetensors.index.json", true) {
             oktin_log!(

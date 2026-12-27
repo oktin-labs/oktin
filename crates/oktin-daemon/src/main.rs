@@ -854,27 +854,27 @@ fn stream_prompt(
     }
 
     let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
-    let mut first_delta = true;
     while let Ok(Some(line)) = client.read_line() {
         match extract_json_string(&line, "event").as_deref() {
             Some("delta") => {
                 if let Some(text) = extract_json_string(&line, "text") {
                     if opts.json_stream {
                         // Preserve <think>, </think>, <tool_call>, and [TOOL_CALLS] tags so
-                        // StructuredStreamParser separates reasoning and tool calls accurately.
-                        let cleaned = text.replace("<|im_end|>", "").replace("<|endoftext|>", "");
+                        // StructuredStreamParser separates reasoning and tool calls accurately,
+                        // while stripping model stop tags across all architectures.
+                        let cleaned = text
+                            .replace("<|im_end|>", "")
+                            .replace("<|endoftext|>", "")
+                            .replace("<|end|>", "")
+                            .replace("<end_of_turn>", "")
+                            .replace("<|eot_id|>", "");
                         for ev in parser.push(&cleaned) {
                             if !emit_parsed_event(ev, true) {
                                 return true;
                             }
                         }
                     } else {
-                        let cleaned = if first_delta {
-                            first_delta = false;
-                            clean_debug_tags(&text)
-                        } else {
-                            text
-                        };
+                        let cleaned = clean_debug_tags(&text);
                         if !write_stdout_or_broken_pipe(&cleaned) {
                             return true;
                         }
@@ -1360,7 +1360,7 @@ fn main() {
                 );
                 process::exit(1);
             };
-            let Some(text) = args.get(2) else {
+            let Some(text) = args.get(2).filter(|t| !t.starts_with("--")) else {
                 oktin_log!(
                     LogLevel::Error,
                     "oktin-cli",
@@ -1491,7 +1491,7 @@ fn main() {
                 );
                 process::exit(1);
             };
-            let Some(text) = args.get(2) else {
+            let Some(text) = args.get(2).filter(|t| !t.starts_with("--")) else {
                 oktin_log!(
                     LogLevel::Error,
                     "oktin-cli",

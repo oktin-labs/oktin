@@ -940,12 +940,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             let docs = if docs_raw.trim_start().starts_with('{')
                 || docs_raw.trim_start().starts_with('[')
             {
-                let parsed = oktin_ipc::extract_json_string_array(docs_raw, "documents");
-                if parsed.is_empty() && !docs_raw.is_empty() {
-                    vec![docs_raw.to_string()]
-                } else {
-                    parsed
-                }
+                oktin_ipc::extract_json_string_array(docs_raw, "documents")
             } else if docs_raw.is_empty() {
                 Vec::new()
             } else {

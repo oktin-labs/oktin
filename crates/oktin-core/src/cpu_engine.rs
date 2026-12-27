@@ -778,6 +778,11 @@ impl CpuModelConfig {
     pub fn from_loader(loader: &dyn ModelFormatLoader, max_seq: usize) -> Result<Self, String> {
         let meta = loader.metadata();
         let entries = loader.tensor_entries();
+        let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
+            "model.layers."
+        } else {
+            "layers."
+        };
         let arch_desc =
             oktin_loader::arch::ModelArch::from_model_type(&meta.model_type).descriptor();
         let shape0_opt = |name: &str| -> Option<usize> {
@@ -790,8 +795,8 @@ impl CpuModelConfig {
         let num_heads_raw = meta.num_attention_heads as usize;
         let num_kv_heads_raw = meta.num_key_value_heads as usize;
         let (q_dim, kv_dim, num_heads, num_kv_heads, head_dim) = if let (Some(qd), Some(kvd)) = (
-            shape0_opt("model.layers.0.self_attn.q_proj.weight"),
-            shape0_opt("model.layers.0.self_attn.k_proj.weight"),
+            shape0_opt(&format!("{layer_prefix}0.self_attn.q_proj.weight")),
+            shape0_opt(&format!("{layer_prefix}0.self_attn.k_proj.weight")),
         ) {
             let nh = if num_heads_raw > 0 {
                 num_heads_raw
@@ -805,7 +810,9 @@ impl CpuModelConfig {
                 (kvd / hd).max(1)
             };
             (qd, kvd, nh, nkv, hd)
-        } else if let Some(qkv_rows) = shape0_opt("model.layers.0.self_attn.qkv_proj.weight") {
+        } else if let Some(qkv_rows) =
+            shape0_opt(&format!("{layer_prefix}0.self_attn.qkv_proj.weight"))
+        {
             let nh = if num_heads_raw > 0 {
                 num_heads_raw
             } else {
@@ -827,29 +834,31 @@ impl CpuModelConfig {
             }
             (qd, kvd, nh, nkv, hd)
         } else {
-            return Err(
-                "missing tensor: model.layers.0.self_attn.q_proj.weight (or qkv_proj.weight)"
-                    .to_string(),
-            );
+            return Err(format!(
+                "missing tensor: {layer_prefix}0.self_attn.q_proj.weight (or qkv_proj.weight)"
+            ));
         };
         let (inter_dim, is_moe) = if let Some(id) =
-            shape0_opt("model.layers.0.mlp.gate_proj.weight")
+            shape0_opt(&format!("{layer_prefix}0.mlp.gate_proj.weight"))
         {
             (id, false)
-        } else if let Some(gu) = shape0_opt("model.layers.0.mlp.gate_up_proj.weight") {
+        } else if let Some(gu) = shape0_opt(&format!("{layer_prefix}0.mlp.gate_up_proj.weight")) {
             if !gu.is_multiple_of(2) {
                 return Err(format!("fused gate_up_proj has odd row count: {gu}"));
             }
             (gu / 2, false)
-        } else if let Some(id) = shape0_opt("model.layers.0.block_sparse_moe.experts.0.w1.weight") {
+        } else if let Some(id) = shape0_opt(&format!(
+            "{layer_prefix}0.block_sparse_moe.experts.0.w1.weight"
+        )) {
             (id, true)
-        } else if let Some(id) = shape0_opt("model.layers.0.mlp.experts.0.gate_proj.weight") {
+        } else if let Some(id) =
+            shape0_opt(&format!("{layer_prefix}0.mlp.experts.0.gate_proj.weight"))
+        {
             (id, true)
         } else {
-            return Err(
-                "missing tensor: model.layers.0.mlp.gate_proj.weight (or gate_up_proj / experts)"
-                    .to_string(),
-            );
+            return Err(format!(
+                "missing tensor: {layer_prefix}0.mlp.gate_proj.weight (or gate_up_proj / experts)"
+            ));
         };
         let use_gelu_tanh = arch_desc.activation == oktin_loader::arch::ActivationKind::GeluTanh
             || meta
@@ -1139,13 +1148,19 @@ impl CpuLayer {
             oktin_loader::arch::ModelArch::from_model_type(&meta.model_type).descriptor();
         let unit_offset = arch_desc.rmsnorm_unit_offset;
         let entries = loader.tensor_entries();
+        let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
+            "model.layers."
+        } else {
+            "layers."
+        };
+        let layer_base = format!("{layer_prefix}{l}.");
         let read = |name: &str| -> Result<&[u8], String> {
             loader
                 .weights_slice(name)
                 .map_err(|e| format!("read {name}: {e}"))
         };
         let mut weight = |suffix: &str| -> Result<HostWeight, String> {
-            let name = format!("model.layers.{l}.{suffix}");
+            let name = format!("{layer_base}{suffix}");
             let e = entries
                 .iter()
                 .find(|e| e.name == name)
@@ -1183,7 +1198,7 @@ impl CpuLayer {
             Ok(w)
         };
         let vec_opt = |suffix: &str| -> Result<Option<Vec<f32>>, String> {
-            let name = format!("model.layers.{l}.{suffix}");
+            let name = format!("{layer_base}{suffix}");
             if let Some(e) = entries.iter().find(|e| e.name == name) {
                 Ok(Some(decode_tensor_to_f32(&name, e.dtype, read(&name)?)?))
             } else {
@@ -1200,13 +1215,13 @@ impl CpuLayer {
             Ok(v)
         };
         let norm_req = |suffix: &str| -> Result<Vec<f32>, String> {
-            norm_opt(suffix)?.ok_or_else(|| format!("missing tensor: model.layers.{l}.{suffix}"))
+            norm_opt(suffix)?.ok_or_else(|| format!("missing tensor: {layer_base}{suffix}"))
         };
 
         // Load Q/K/V (supports both unfused q_proj/k_proj/v_proj and Phi-3/4 fused qkv_proj)
         let (q_w, q_b, k_w, k_b, v_w, v_b) = if entries
             .iter()
-            .any(|e| e.name == format!("model.layers.{l}.self_attn.q_proj.weight"))
+            .any(|e| e.name == format!("{layer_base}self_attn.q_proj.weight"))
         {
             (
                 weight("self_attn.q_proj.weight")?,
@@ -1217,7 +1232,7 @@ impl CpuLayer {
                 vec_opt("self_attn.v_proj.bias")?,
             )
         } else {
-            let name = format!("model.layers.{l}.self_attn.qkv_proj.weight");
+            let name = format!("{layer_base}self_attn.qkv_proj.weight");
             let e = entries
                 .iter()
                 .find(|e| e.name == name)
@@ -1238,15 +1253,15 @@ impl CpuLayer {
             let k_slice = &bf16[qd * row_b..(qd + kvd) * row_b];
             let v_slice = &bf16[(qd + kvd) * row_b..(qd + 2 * kvd) * row_b];
             let q_t = policy.resolve_tensor(
-                &format!("model.layers.{l}.self_attn.q_proj.weight"),
+                &format!("{layer_base}self_attn.q_proj.weight"),
                 total_layers,
             );
             let k_t = policy.resolve_tensor(
-                &format!("model.layers.{l}.self_attn.k_proj.weight"),
+                &format!("{layer_base}self_attn.k_proj.weight"),
                 total_layers,
             );
             let v_t = policy.resolve_tensor(
-                &format!("model.layers.{l}.self_attn.v_proj.weight"),
+                &format!("{layer_base}self_attn.v_proj.weight"),
                 total_layers,
             );
             let qkv_b = vec_opt("self_attn.qkv_proj.bias")?;
@@ -1271,11 +1286,11 @@ impl CpuLayer {
         };
 
         // Load MLP: Dense (gate/up/down), Phi-3/4 fused (gate_up_proj), or Sparse MoE (Mixtral/Qwen-MoE)
-        let mixtral_router = format!("model.layers.{l}.block_sparse_moe.gate.weight");
-        let qwen_router = format!("model.layers.{l}.mlp.gate.weight");
+        let mixtral_router = format!("{layer_base}block_sparse_moe.gate.weight");
+        let qwen_router = format!("{layer_base}mlp.gate.weight");
         let (gate_w, up_w, down_w, moe) = if entries
             .iter()
-            .any(|e| e.name == format!("model.layers.{l}.mlp.gate_proj.weight"))
+            .any(|e| e.name == format!("{layer_base}mlp.gate_proj.weight"))
         {
             (
                 weight("mlp.gate_proj.weight")?,
@@ -1285,9 +1300,9 @@ impl CpuLayer {
             )
         } else if entries
             .iter()
-            .any(|e| e.name == format!("model.layers.{l}.mlp.gate_up_proj.weight"))
+            .any(|e| e.name == format!("{layer_base}mlp.gate_up_proj.weight"))
         {
-            let name = format!("model.layers.{l}.mlp.gate_up_proj.weight");
+            let name = format!("{layer_base}mlp.gate_up_proj.weight");
             let e = entries
                 .iter()
                 .find(|e| e.name == name)
@@ -1299,14 +1314,10 @@ impl CpuLayer {
             };
             let id = total_rows / 2;
             let mid = id * in_dim * 2;
-            let gt = policy.resolve_tensor(
-                &format!("model.layers.{l}.mlp.gate_proj.weight"),
-                total_layers,
-            );
-            let ut = policy.resolve_tensor(
-                &format!("model.layers.{l}.mlp.up_proj.weight"),
-                total_layers,
-            );
+            let gt =
+                policy.resolve_tensor(&format!("{layer_base}mlp.gate_proj.weight"), total_layers);
+            let ut =
+                policy.resolve_tensor(&format!("{layer_base}mlp.up_proj.weight"), total_layers);
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             (
                 HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt),
@@ -1900,6 +1911,96 @@ mod v014_arch_tests {
         let sum_p: f32 = probs.iter().map(|(_, p)| *p).sum();
         assert!((sum_p - 1.0).abs() < 1e-5);
         assert!(out.iter().all(|v| v.is_finite() && *v > 0.0));
+    }
+
+    #[test]
+    fn supports_unprefixed_layers_tensor_names() {
+        use oktin_loader::{LoaderError, ModelFormat, ModelMetadata, TensorDtype, TensorEntry};
+
+        struct MockLoader {
+            meta: ModelMetadata,
+            entries: Vec<TensorEntry>,
+            data: Vec<u8>,
+        }
+        impl ModelFormatLoader for MockLoader {
+            fn format(&self) -> ModelFormat {
+                ModelFormat::SafeTensors
+            }
+            fn metadata(&self) -> &ModelMetadata {
+                &self.meta
+            }
+            fn tensor_entries(&self) -> &[TensorEntry] {
+                &self.entries
+            }
+            fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
+                let e = self
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+                let start = e.data_offset as usize;
+                Ok(&self.data[start..start + e.byte_len])
+            }
+            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> {
+                Ok(())
+            }
+        }
+
+        let hidden = 8usize;
+        let inter = 16usize;
+        let kv_dim = 4usize;
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        let mut push = |name: &str, shape: Vec<usize>| {
+            let n_elem: usize = shape.iter().product();
+            let byte_len = n_elem * 2;
+            let offset = data.len() as u64;
+            data.resize(data.len() + byte_len, 0u8);
+            entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: TensorDtype::BF16,
+                shape,
+                data_offset: offset,
+                byte_len,
+                quant_meta: None,
+            });
+        };
+        push("embed_tokens.weight", vec![32, hidden]);
+        push("layers.0.input_layernorm.weight", vec![hidden]);
+        push("layers.0.self_attn.q_proj.weight", vec![hidden, hidden]);
+        push("layers.0.self_attn.k_proj.weight", vec![kv_dim, hidden]);
+        push("layers.0.self_attn.v_proj.weight", vec![kv_dim, hidden]);
+        push("layers.0.self_attn.o_proj.weight", vec![hidden, hidden]);
+        push("layers.0.post_attention_layernorm.weight", vec![hidden]);
+        push("layers.0.mlp.gate_proj.weight", vec![inter, hidden]);
+        push("layers.0.mlp.up_proj.weight", vec![inter, hidden]);
+        push("layers.0.mlp.down_proj.weight", vec![hidden, inter]);
+        push("norm.weight", vec![hidden]);
+
+        let loader = MockLoader {
+            meta: ModelMetadata {
+                format: ModelFormat::SafeTensors,
+                model_type: "qwen3".to_string(),
+                hidden_size: hidden as u32,
+                layer_count: 1,
+                vocab_size: 32,
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+                intermediate_size: inter as u32,
+                ..ModelMetadata::default()
+            },
+            entries,
+            data,
+        };
+
+        let cfg = CpuModelConfig::from_loader(&loader, 16)
+            .expect("unprefixed layers.* config must parse");
+        assert_eq!(cfg.hidden, hidden);
+        assert_eq!(cfg.q_dim, hidden);
+        assert_eq!(cfg.kv_dim, kv_dim);
+        assert_eq!(cfg.inter_dim, inter);
+        let layer = CpuLayer::load(&loader, 0, false).expect("unprefixed layer 0 must load");
+        assert_eq!(layer.in_norm.len(), hidden);
     }
 }
 

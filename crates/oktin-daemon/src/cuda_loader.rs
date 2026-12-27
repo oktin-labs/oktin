@@ -263,6 +263,11 @@ pub fn load_resident_cuda_with_options(
         DeviceWeight::upload_bf16(bf16).map_err(|err| format!("upload bf16 {logical_name}: {err}"))
     };
 
+    let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
+        "model.layers."
+    } else {
+        "layers."
+    };
     let shape0_opt = |name: &str| -> Option<usize> {
         entries
             .iter()
@@ -270,8 +275,8 @@ pub fn load_resident_cuda_with_options(
             .and_then(|e| e.shape.first().copied())
     };
     let (q_dim, kv_dim, num_heads, num_kv_heads, head_dim) = if let (Some(qd), Some(kvd)) = (
-        shape0_opt("model.layers.0.self_attn.q_proj.weight"),
-        shape0_opt("model.layers.0.self_attn.k_proj.weight"),
+        shape0_opt(&format!("{layer_prefix}0.self_attn.q_proj.weight")),
+        shape0_opt(&format!("{layer_prefix}0.self_attn.k_proj.weight")),
     ) {
         let nh = if meta.num_attention_heads > 0 {
             meta.num_attention_heads as usize
@@ -285,7 +290,8 @@ pub fn load_resident_cuda_with_options(
             (kvd / hd).max(1)
         };
         (qd, kvd, nh, nkv, hd)
-    } else if let Some(qkv_rows) = shape0_opt("model.layers.0.self_attn.qkv_proj.weight") {
+    } else if let Some(qkv_rows) = shape0_opt(&format!("{layer_prefix}0.self_attn.qkv_proj.weight"))
+    {
         let nh = meta.num_attention_heads as usize;
         if nh == 0 {
             return Err("missing num_attention_heads for fused qkv_proj".to_string());
@@ -306,23 +312,21 @@ pub fn load_resident_cuda_with_options(
         }
         (qd, kvd, nh, nkv, hd)
     } else {
-        return Err(
-            "missing tensor: model.layers.0.self_attn.q_proj.weight (or qkv_proj.weight)"
-                .to_string(),
-        );
+        return Err(format!(
+            "missing tensor: {layer_prefix}0.self_attn.q_proj.weight (or qkv_proj.weight)"
+        ));
     };
-    let inter_dim = if let Some(id) = shape0_opt("model.layers.0.mlp.gate_proj.weight") {
+    let inter_dim = if let Some(id) = shape0_opt(&format!("{layer_prefix}0.mlp.gate_proj.weight")) {
         id
-    } else if let Some(gu) = shape0_opt("model.layers.0.mlp.gate_up_proj.weight") {
+    } else if let Some(gu) = shape0_opt(&format!("{layer_prefix}0.mlp.gate_up_proj.weight")) {
         if !gu.is_multiple_of(2) {
             return Err(format!("fused gate_up_proj has odd row count: {gu}"));
         }
         gu / 2
     } else {
-        return Err(
-            "missing tensor: model.layers.0.mlp.gate_proj.weight (or gate_up_proj.weight)"
-                .to_string(),
-        );
+        return Err(format!(
+            "missing tensor: {layer_prefix}0.mlp.gate_proj.weight (or gate_up_proj.weight)"
+        ));
     };
 
     let embed_w = upload_weight(&["model.embed_tokens.weight", "embed_tokens.weight"])?;
@@ -335,19 +339,20 @@ pub fn load_resident_cuda_with_options(
 
     let mut layers = Vec::with_capacity(gpu_layers);
     for l in 0..gpu_layers {
-        let q_name = format!("model.layers.{l}.self_attn.q_proj.weight");
+        let lp = format!("{layer_prefix}{l}.");
+        let q_name = format!("{lp}self_attn.q_proj.weight");
         let (q_w, q_b, k_w, k_b, v_w, v_b) = if entries.iter().any(|e| e.name == q_name) {
             (
                 upload_weight(&[&q_name])?,
-                upload_opt_buf(&format!("model.layers.{l}.self_attn.q_proj.bias"))?,
-                upload_weight(&[&format!("model.layers.{l}.self_attn.k_proj.weight")])?,
-                upload_opt_buf(&format!("model.layers.{l}.self_attn.k_proj.bias"))?,
-                upload_weight(&[&format!("model.layers.{l}.self_attn.v_proj.weight")])?,
-                upload_opt_buf(&format!("model.layers.{l}.self_attn.v_proj.bias"))?,
+                upload_opt_buf(&format!("{lp}self_attn.q_proj.bias"))?,
+                upload_weight(&[&format!("{lp}self_attn.k_proj.weight")])?,
+                upload_opt_buf(&format!("{lp}self_attn.k_proj.bias"))?,
+                upload_weight(&[&format!("{lp}self_attn.v_proj.weight")])?,
+                upload_opt_buf(&format!("{lp}self_attn.v_proj.bias"))?,
             )
         } else {
             // Phi-3 / Phi-4-mini fused `qkv_proj` split-on-load into canonical logical Q/K/V weights.
-            let fused_name = format!("model.layers.{l}.self_attn.qkv_proj.weight");
+            let fused_name = format!("{lp}self_attn.qkv_proj.weight");
             let fe = find(&[&fused_name])?;
             let raw = loader
                 .weights_slice(&fe.name)
@@ -359,20 +364,20 @@ pub fn load_resident_cuda_with_options(
             let v_slice = &bf16[(q_dim + kv_dim) * row_b..(q_dim + 2 * kv_dim) * row_b];
             let qw = upload_weight_slice(&q_name, q_slice, q_dim, hidden)?;
             let kw = upload_weight_slice(
-                &format!("model.layers.{l}.self_attn.k_proj.weight"),
+                &format!("{lp}self_attn.k_proj.weight"),
                 k_slice,
                 kv_dim,
                 hidden,
             )?;
             let vw = upload_weight_slice(
-                &format!("model.layers.{l}.self_attn.v_proj.weight"),
+                &format!("{lp}self_attn.v_proj.weight"),
                 v_slice,
                 kv_dim,
                 hidden,
             )?;
             let (qb, kb, vb) = if let Some(be) = entries
                 .iter()
-                .find(|e| e.name == format!("model.layers.{l}.self_attn.qkv_proj.bias"))
+                .find(|e| e.name == format!("{lp}self_attn.qkv_proj.bias"))
             {
                 let braw = loader
                     .weights_slice(&be.name)
@@ -394,15 +399,15 @@ pub fn load_resident_cuda_with_options(
             (qw, qb, kw, kb, vw, vb)
         };
 
-        let gate_name = format!("model.layers.{l}.mlp.gate_proj.weight");
+        let gate_name = format!("{lp}mlp.gate_proj.weight");
         let (gate_w, up_w) = if entries.iter().any(|e| e.name == gate_name) {
             (
                 upload_weight(&[&gate_name])?,
-                upload_weight(&[&format!("model.layers.{l}.mlp.up_proj.weight")])?,
+                upload_weight(&[&format!("{lp}mlp.up_proj.weight")])?,
             )
         } else {
             // Phi-3 / Phi-4-mini fused `gate_up_proj` split-on-load into canonical logical gate/up.
-            let fused_name = format!("model.layers.{l}.mlp.gate_up_proj.weight");
+            let fused_name = format!("{lp}mlp.gate_up_proj.weight");
             let fe = find(&[&fused_name])?;
             let raw = loader
                 .weights_slice(&fe.name)
@@ -411,7 +416,7 @@ pub fn load_resident_cuda_with_options(
             let mid = inter_dim * hidden * 2;
             let gw = upload_weight_slice(&gate_name, &bf16[..mid], inter_dim, hidden)?;
             let uw = upload_weight_slice(
-                &format!("model.layers.{l}.mlp.up_proj.weight"),
+                &format!("{lp}mlp.up_proj.weight"),
                 &bf16[mid..],
                 inter_dim,
                 hidden,
@@ -421,20 +426,20 @@ pub fn load_resident_cuda_with_options(
         };
 
         layers.push(ResidentLayerWeights {
-            in_norm: upload_buf(&[&format!("model.layers.{l}.input_layernorm.weight")])?,
+            in_norm: upload_buf(&[&format!("{lp}input_layernorm.weight")])?,
             q_w,
             q_b,
-            q_norm: upload_opt_buf(&format!("model.layers.{l}.self_attn.q_norm.weight"))?,
+            q_norm: upload_opt_buf(&format!("{lp}self_attn.q_norm.weight"))?,
             k_w,
             k_b,
-            k_norm: upload_opt_buf(&format!("model.layers.{l}.self_attn.k_norm.weight"))?,
+            k_norm: upload_opt_buf(&format!("{lp}self_attn.k_norm.weight"))?,
             v_w,
             v_b,
-            o_w: upload_weight(&[&format!("model.layers.{l}.self_attn.o_proj.weight")])?,
-            post_norm: upload_buf(&[&format!("model.layers.{l}.post_attention_layernorm.weight")])?,
+            o_w: upload_weight(&[&format!("{lp}self_attn.o_proj.weight")])?,
+            post_norm: upload_buf(&[&format!("{lp}post_attention_layernorm.weight")])?,
             gate_w,
             up_w,
-            down_w: upload_weight(&[&format!("model.layers.{l}.mlp.down_proj.weight")])?,
+            down_w: upload_weight(&[&format!("{lp}mlp.down_proj.weight")])?,
         });
     }
 
