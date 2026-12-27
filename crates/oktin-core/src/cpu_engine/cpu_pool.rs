@@ -123,8 +123,8 @@ pub use oktin_backend::math::{SamplingConfig, sample_logits};
 
 /// Returns the number of worker threads used for CPU inference.
 ///
-/// Decode is memory-bandwidth bound, so one thread per *physical* core is the sweet spot;
-/// hyper-threads only add contention. Override with `OKTIN_THREADS=<n>`.
+/// Reserves 1 physical core for OS/desktop responsiveness on 4+ core machines (`cores - 1`)
+/// to avoid compositor stutter without giving up decode bandwidth. Override with `OKTIN_THREADS=<n>`.
 pub fn cpu_threads() -> usize {
     cpu_pool()
         .map(|p| p.current_num_threads())
@@ -138,7 +138,10 @@ pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or_else(physical_cores);
+            .unwrap_or_else(|| {
+                let cores = physical_cores();
+                if cores >= 4 { cores - 1 } else { cores.max(1) }
+            });
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
             .thread_name(|i| format!("oktin-cpu-{i}"))
@@ -205,17 +208,10 @@ pub(crate) fn physical_cores() -> usize {
     logical
 }
 
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn has_avx2_fma() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
     })
 }

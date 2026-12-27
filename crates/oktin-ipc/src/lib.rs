@@ -25,6 +25,7 @@ pub enum Method {
     Trim,
     ModeSet,
     GovernorStatus,
+    MemoryStats,
     Unknown(String),
 }
 
@@ -40,6 +41,7 @@ impl Method {
             "trim" => Method::Trim,
             "mode.set" => Method::ModeSet,
             "governor.status" => Method::GovernorStatus,
+            "memory.stats" => Method::MemoryStats,
             other => Method::Unknown(other.to_string()),
         }
     }
@@ -55,6 +57,7 @@ impl Method {
             Method::Trim => "trim",
             Method::ModeSet => "mode.set",
             Method::GovernorStatus => "governor.status",
+            Method::MemoryStats => "memory.stats",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -66,6 +69,7 @@ pub struct Request {
     pub method: Method,
     pub model: Option<String>,
     pub prompt: Option<String>,
+    pub system: Option<String>,
     pub target_id: Option<String>,
 }
 
@@ -84,6 +88,7 @@ impl Request {
         let model = extract_json_string(trimmed, "model");
         let prompt = extract_json_string(trimmed, "prompt")
             .or_else(|| extract_json_string(trimmed, "content"));
+        let system = extract_json_string(trimmed, "system");
         let target_id = extract_json_string(trimmed, "target_id");
 
         Ok(Self {
@@ -91,6 +96,7 @@ impl Request {
             method: Method::parse(&method_str),
             model,
             prompt,
+            system,
             target_id,
         })
     }
@@ -102,6 +108,9 @@ impl Request {
         }
         if let Some(p) = &self.prompt {
             params.push(format!("\"prompt\":\"{}\"", escape_json(p)));
+        }
+        if let Some(s) = &self.system {
+            params.push(format!("\"system\":\"{}\"", escape_json(s)));
         }
         if let Some(t) = &self.target_id {
             params.push(format!("\"target_id\":\"{}\"", escape_json(t)));
@@ -241,6 +250,38 @@ pub fn format_governor_status(
         psi_mem_some,
         thermal
     )
+}
+
+pub fn format_memory_stats(
+    id: &str,
+    load_ms: f64,
+    weights_mb: f64,
+    kv_cache_mb: f64,
+    scratch_mb: f64,
+    peak_rss_mb: u64,
+    vram_mb: u64,
+) -> String {
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"memory\",\"load_ms\":{:.2},\"weights_mb\":{:.2},\"kv_cache_mb\":{:.2},\"scratch_mb\":{:.2},\"peak_rss_mb\":{},\"vram_mb\":{}}}",
+        escape_json(id),
+        load_ms,
+        weights_mb,
+        kv_cache_mb,
+        scratch_mb,
+        peak_rss_mb,
+        vram_mb
+    )
+}
+
+/// Extracts a numeric JSON field (integer or floating point) from a compact JSON object string.
+pub fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f64>().ok()
 }
 
 #[cfg(unix)]
@@ -692,6 +733,7 @@ mod tests {
             method: Method::InferStream,
             model: Some("oktin-demo-0.1".to_string()),
             prompt: Some("Halo \"Oktin\"\nBaris 2".to_string()),
+            system: Some("Be concise.".to_string()),
             target_id: None,
         };
         let line = req.to_ndjson_line();
@@ -703,6 +745,7 @@ mod tests {
             method: Method::Trim,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         };
         let trim_line = trim_req.to_ndjson_line();
@@ -743,6 +786,7 @@ mod tests {
                 method: Method::Ping,
                 model: None,
                 prompt: None,
+                system: None,
                 target_id: None,
             })
             .expect("send");

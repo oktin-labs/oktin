@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use oktin_hw::power::{compute_efficiency, sample_power};
-use oktin_ipc::{IpcClient, Method, Request, default_socket_path};
+use oktin_ipc::{IpcClient, Method, Request, default_socket_path, extract_json_f64};
 
 use super::parse_flag_value;
 
@@ -59,6 +59,7 @@ fn run_once(
             method: Method::InferStream,
             model: Some(model.to_string()),
             prompt: Some(prompt.to_string()),
+            system: None,
             target_id: None,
         })
         .map_err(|e| format!("send_request failed: {e}"))?;
@@ -181,6 +182,35 @@ pub fn cmd_bench(
     }
     let p_after = sample_power();
 
+    // Query live memory breakdown while KV cache and scratch buffers are warm.
+    let (
+        mut load_ms,
+        mut weights_mb,
+        mut kv_cache_mb,
+        mut scratch_mb,
+        mut peak_rss_mb,
+        mut vram_mb,
+    ) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    if client
+        .send_request(&Request {
+            id: "bench-mem".to_string(),
+            method: Method::MemoryStats,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        })
+        .is_ok()
+        && let Ok(Some(line)) = client.read_line()
+    {
+        load_ms = extract_json_f64(&line, "load_ms").unwrap_or(0.0);
+        weights_mb = extract_json_f64(&line, "weights_mb").unwrap_or(0.0);
+        kv_cache_mb = extract_json_f64(&line, "kv_cache_mb").unwrap_or(0.0);
+        scratch_mb = extract_json_f64(&line, "scratch_mb").unwrap_or(0.0);
+        peak_rss_mb = extract_json_f64(&line, "peak_rss_mb").unwrap_or(0.0);
+        vram_mb = extract_json_f64(&line, "vram_mb").unwrap_or(0.0);
+    }
+
     let n = results.len() as f64;
     let avg_ttft_ms = results.iter().map(|r| r.ttft_ms).sum::<f64>() / n;
     let avg_decode_ms = results.iter().map(|r| r.decode_ms).sum::<f64>() / n;
@@ -204,7 +234,7 @@ pub fn cmd_bench(
 
     if as_json {
         println!(
-            "{{\"schema\":\"oktin.bench.v1\",\"model\":\"{model}\",\"device\":\"{device}\",\"quant\":\"{quant}\",\"runs\":{runs},\"avg_ttft_ms\":{avg_ttft_ms:.2},\"p50_ttft_ms\":{p50_ttft:.2},\"p99_ttft_ms\":{p99_ttft:.2},\"avg_decode_ms\":{avg_decode_ms:.2},\"avg_total_ms\":{avg_total_ms:.2},\"avg_tokens\":{avg_tokens:.1},\"avg_decode_tps\":{avg_decode_tps:.2},\"median_decode_tps\":{median_tps:.2},\"power_w\":{power_w:.2},\"tok_per_s_per_w\":{tps_per_w:.2},\"mj_per_mtok\":{mj_per_mtok:.0},\"gpu_temp_c\":{gpu_temp_c:.1},\"cpu_temp_c\":{cpu_temp_c:.1}}}"
+            "{{\"schema\":\"oktin.bench.v1\",\"model\":\"{model}\",\"device\":\"{device}\",\"quant\":\"{quant}\",\"runs\":{runs},\"avg_ttft_ms\":{avg_ttft_ms:.2},\"p50_ttft_ms\":{p50_ttft:.2},\"p99_ttft_ms\":{p99_ttft:.2},\"avg_decode_ms\":{avg_decode_ms:.2},\"avg_total_ms\":{avg_total_ms:.2},\"avg_tokens\":{avg_tokens:.1},\"avg_decode_tps\":{avg_decode_tps:.2},\"median_decode_tps\":{median_tps:.2},\"power_w\":{power_w:.2},\"tok_per_s_per_w\":{tps_per_w:.2},\"mj_per_mtok\":{mj_per_mtok:.0},\"gpu_temp_c\":{gpu_temp_c:.1},\"cpu_temp_c\":{cpu_temp_c:.1},\"load_ms\":{load_ms:.2},\"weights_mb\":{weights_mb:.2},\"kv_cache_mb\":{kv_cache_mb:.2},\"scratch_mb\":{scratch_mb:.2},\"peak_rss_mb\":{peak_rss_mb:.2},\"vram_mb\":{vram_mb:.2}}}"
         );
         return;
     }
@@ -218,6 +248,11 @@ pub fn cmd_bench(
     println!(
         "Decode TPS   : {median_tps:.2} tok/s median ({avg_decode_tps:.2} avg, TTFT excluded)"
     );
+    if weights_mb > 0.0 || peak_rss_mb > 0.0 {
+        println!(
+            "Memory       : weights {weights_mb:.1} MiB | kv {kv_cache_mb:.1} MiB | scratch {scratch_mb:.1} MiB | peak RSS {peak_rss_mb:.0} MiB | VRAM {vram_mb:.0} MiB"
+        );
+    }
     if power_w > 0.0 {
         println!(
             "Power / Eff  : {power_w:.1} W | {tps_per_w:.2} tok/s/W | {mj_per_mtok:.0} mJ/Mtok"

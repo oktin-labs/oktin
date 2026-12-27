@@ -86,6 +86,7 @@ pub struct TensorEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelMetadata {
     pub format: ModelFormat,
+    pub model_type: String,
     pub tensor_count: u32,
     pub hidden_size: u32,
     pub layer_count: u32,
@@ -93,12 +94,60 @@ pub struct ModelMetadata {
     pub num_attention_heads: u32,
     pub num_key_value_heads: u32,
     pub intermediate_size: u32,
+    pub head_dim: Option<usize>,
+    pub hidden_act: Option<String>,
+    pub tie_word_embeddings: bool,
+    pub query_pre_attn_scalar: Option<f32>,
+    pub attn_logit_softcapping: Option<f32>,
+    pub final_logit_softcapping: Option<f32>,
+    pub sliding_window: Option<usize>,
+    pub rope_local_base_freq: Option<f32>,
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub norm_topk_prob: bool,
+    pub moe_intermediate_size: Option<usize>,
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
+    pub partial_rotary_factor: f32,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<u32>,
     pub max_position_embeddings: Option<u32>,
     pub quantization_method: Option<String>,
+}
+
+impl Default for ModelMetadata {
+    fn default() -> Self {
+        Self {
+            format: ModelFormat::Unknown,
+            model_type: String::new(),
+            tensor_count: 0,
+            hidden_size: 0,
+            layer_count: 0,
+            vocab_size: 0,
+            num_attention_heads: 0,
+            num_key_value_heads: 0,
+            intermediate_size: 0,
+            head_dim: None,
+            hidden_act: None,
+            tie_word_embeddings: false,
+            query_pre_attn_scalar: None,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            sliding_window: None,
+            rope_local_base_freq: None,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            norm_topk_prob: true,
+            moe_intermediate_size: None,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            partial_rotary_factor: 1.0,
+            bos_token_id: None,
+            eos_token_id: None,
+            max_position_embeddings: None,
+            quantization_method: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,10 +173,24 @@ pub(crate) fn apply_mmap_advice(
             AdviceHint::Sequential => mmap.advise_range(Advice::Sequential, offset, clamped_len),
             AdviceHint::WillNeed => mmap.advise_range(Advice::WillNeed, offset, clamped_len),
             AdviceHint::DontNeed => {
+                // Linux madvise(MADV_DONTNEED) requires a page-aligned address; align start UP
+                // and end DOWN so we only drop pages strictly contained within this tensor slice
+                // (never silently failing with EINVAL or dropping adjacent tensor bytes).
+                const PAGE_SIZE: usize = 4096;
+                let end = offset.saturating_add(clamped_len);
+                let aligned_start = offset.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
+                let aligned_end = (end / PAGE_SIZE).saturating_mul(PAGE_SIZE);
+                if aligned_end <= aligned_start {
+                    return Ok(());
+                }
                 // SAFETY: The mapping is strictly read-only and file-backed; MADV_DONTNEED only hints
                 // the kernel to reclaim page cache pages for already-processed layers.
                 unsafe {
-                    mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, offset, clamped_len)
+                    mmap.unchecked_advise_range(
+                        UncheckedAdvice::DontNeed,
+                        aligned_start,
+                        aligned_end - aligned_start,
+                    )
                 }
             }
         }
@@ -332,6 +395,11 @@ pub enum LoaderError {
     },
     InvalidFormat(String),
     TensorNotFound(String),
+    UnsupportedArchitecture {
+        model_type: Option<String>,
+        architectures: Vec<String>,
+        reason: String,
+    },
 }
 
 impl fmt::Display for LoaderError {
@@ -364,6 +432,20 @@ impl fmt::Display for LoaderError {
             ),
             LoaderError::InvalidFormat(msg) => write!(f, "invalid format: {msg}"),
             LoaderError::TensorNotFound(name) => write!(f, "tensor not found: {name}"),
+            LoaderError::UnsupportedArchitecture {
+                model_type,
+                architectures,
+                reason,
+            } => write!(
+                f,
+                "unsupported model architecture: model_type={}, architectures={}; {reason}",
+                model_type.as_deref().unwrap_or("<none>"),
+                if architectures.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    architectures.join(", ")
+                }
+            ),
         }
     }
 }
@@ -419,15 +501,7 @@ impl MappedModel {
             hidden_size: header.hidden_size,
             layer_count: header.layer_count,
             vocab_size: header.vocab_size,
-            num_attention_heads: 0,
-            num_key_value_heads: 0,
-            intermediate_size: 0,
-            rms_norm_eps: 1e-5,
-            rope_theta: 10000.0,
-            bos_token_id: None,
-            eos_token_id: None,
-            max_position_embeddings: None,
-            quantization_method: None,
+            ..ModelMetadata::default()
         };
 
         Ok(Self {
@@ -703,4 +777,7 @@ struct ShardMap {
 }
 
 mod safetensors;
-pub use safetensors::{SafeTensorsLoader, detect_format, open_model_auto};
+pub use safetensors::{
+    ModelInspection, SafeTensorsLoader, TierMemoryEstimate, detect_format, inspect_model_headers,
+    open_model_auto,
+};

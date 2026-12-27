@@ -156,6 +156,33 @@ impl ResidentCudaEngine {
             .sum()
     }
 
+    pub fn weights_bytes(&self) -> usize {
+        self.total_vram_bytes()
+            .saturating_sub(self.kv_cache_bytes())
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        self.d_hidden.bytes()
+            + self.d_normed.bytes()
+            + self.d_q.bytes()
+            + self.d_k.bytes()
+            + self.d_v.bytes()
+            + self.d_attn.bytes()
+            + self.d_proj.bytes()
+            + self.d_gate.bytes()
+            + self.d_up.bytes()
+            + self.d_logits.bytes()
+            + self.d_recent_tokens.bytes()
+            + self.d_params.bytes()
+            + self.d_tok_out.bytes()
+            + self.d_inv_freq.bytes()
+            + self.d_x_pairs.bytes()
+            + self.d_x_scales.bytes()
+            + self.d_x_bias.bytes()
+            + self.d_argmax_vals.bytes()
+            + self.d_argmax_idxs.bytes()
+    }
+
     pub fn truncate_kv(&mut self, new_len: usize) {
         self.cached_tokens.truncate(new_len);
         let kvd = self.cfg.kv_dim;

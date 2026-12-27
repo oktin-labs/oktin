@@ -258,6 +258,123 @@ impl Q4CacheMmap {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Advises the OS to drop mmap backing pages for a single cached tensor after copy/upload.
+    pub fn advise_dont_need(&self, name: &str) {
+        if let Some(s) = self.entries.get(name) {
+            let end = s.scales_offset.saturating_add(s.scales_len);
+            let len = end.saturating_sub(s.q4_offset);
+            let _ =
+                crate::apply_mmap_advice(&self.mmap, s.q4_offset, len, crate::AdviceHint::DontNeed);
+        }
+    }
+
+    /// Advises the OS to drop all mmap backing pages for this cache file.
+    pub fn evict_all(&self) {
+        let _ =
+            crate::apply_mmap_advice(&self.mmap, 0, self.mmap.len(), crate::AdviceHint::DontNeed);
+    }
+}
+
+/// Streaming on-disk `.oktin` v2 cache writer that flushes each quantized tensor straight
+/// to a temporary file and atomically renames it on [`Self::finish`].
+/// Keeps peak heap usage constant (~4 MiB buffer) instead of buffering an entire model in RAM.
+pub struct Q4CacheWriter {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    fingerprint: u64,
+    metadata: Q4CacheMetadata,
+    writer: Option<BufWriter<File>>,
+    payload_hash: u64,
+    entry_count: u32,
+    finished: bool,
+}
+
+impl Q4CacheWriter {
+    pub fn create(path: &Path, fingerprint: u64, metadata: Q4CacheMetadata) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = path.with_extension(format!("oktin.{}.tmp", std::process::id()));
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        writer.write_all(&[0u8; Q4_CACHE_HEADER_SIZE])?;
+        Ok(Self {
+            tmp_path,
+            final_path: path.to_path_buf(),
+            fingerprint,
+            metadata,
+            writer: Some(writer),
+            payload_hash: 0xcbf2_9ce4_8422_2325,
+            entry_count: 0,
+            finished: false,
+        })
+    }
+
+    pub fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()> {
+        let w = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Q4CacheWriter already closed"))?;
+        let name_bytes = e.name.as_bytes();
+        let nb_len = (name_bytes.len() as u32).to_le_bytes();
+        let out_b = (e.out_dim as u64).to_le_bytes();
+        let in_b = (e.in_dim as u64).to_le_bytes();
+        let q4_l = (e.q4_data.len() as u64).to_le_bytes();
+        let sc_l = (e.scales_bf16.len() as u64).to_le_bytes();
+
+        for chunk in [
+            &nb_len[..],
+            name_bytes,
+            &out_b[..],
+            &in_b[..],
+            &q4_l[..],
+            &sc_l[..],
+            e.q4_data,
+            e.scales_bf16,
+        ] {
+            fnv1a_64_update(&mut self.payload_hash, chunk);
+            w.write_all(chunk)?;
+        }
+        self.entry_count = self.entry_count.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        if let Some(mut w) = self.writer.take() {
+            w.flush()?;
+            drop(w);
+        }
+        let mut file = fs::OpenOptions::new().write(true).open(&self.tmp_path)?;
+        let mut header = [0u8; Q4_CACHE_HEADER_SIZE];
+        header[0..8].copy_from_slice(&Q4_CACHE_MAGIC);
+        header[8..12].copy_from_slice(&Q4_CACHE_VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&self.entry_count.to_le_bytes());
+        header[16..24].copy_from_slice(&self.fingerprint.to_le_bytes());
+        header[24..32].copy_from_slice(&self.payload_hash.to_le_bytes());
+        header[32..34].copy_from_slice(&self.metadata.hadamard_block.to_le_bytes());
+        header[34] = u8::from(self.metadata.inverse_folded);
+        header[36..38].copy_from_slice(&self.metadata.quant_recipe_version.to_le_bytes());
+        header[40..44].copy_from_slice(&self.metadata.kl_mean.to_le_bytes());
+        header[44..48].copy_from_slice(&self.metadata.ppl_delta.to_le_bytes());
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&self.tmp_path, &self.final_path)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for Q4CacheWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.writer.take());
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 pub fn save_q4_cache(
@@ -274,65 +391,11 @@ pub fn save_q4_cache_with_metadata(
     entries: &[Q4CacheEntry<'_>],
     metadata: Q4CacheMetadata,
 ) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let mut writer = Q4CacheWriter::create(path, fingerprint, metadata)?;
+    for e in entries {
+        writer.write_entry(e)?;
     }
-    let tmp_path = path.with_extension(format!("oktin.{}.tmp", std::process::id()));
-    let mut payload_hash: u64 = 0xcbf2_9ce4_8422_2325;
-
-    {
-        let file = File::create(&tmp_path)?;
-        let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
-        // Reserve header space; overwritten after payload checksum is computed.
-        w.write_all(&[0u8; Q4_CACHE_HEADER_SIZE])?;
-
-        for e in entries {
-            let name_bytes = e.name.as_bytes();
-            let nb_len = (name_bytes.len() as u32).to_le_bytes();
-            let out_b = (e.out_dim as u64).to_le_bytes();
-            let in_b = (e.in_dim as u64).to_le_bytes();
-            let q4_l = (e.q4_data.len() as u64).to_le_bytes();
-            let sc_l = (e.scales_bf16.len() as u64).to_le_bytes();
-
-            for chunk in [
-                &nb_len[..],
-                name_bytes,
-                &out_b[..],
-                &in_b[..],
-                &q4_l[..],
-                &sc_l[..],
-                e.q4_data,
-                e.scales_bf16,
-            ] {
-                fnv1a_64_update(&mut payload_hash, chunk);
-                w.write_all(chunk)?;
-            }
-        }
-        w.flush()?;
-    }
-
-    // Patch final v2 header with magic, version, count, fingerprint, checksum, and metadata
-    {
-        let mut file = fs::OpenOptions::new().write(true).open(&tmp_path)?;
-        let mut header = [0u8; Q4_CACHE_HEADER_SIZE];
-        header[0..8].copy_from_slice(&Q4_CACHE_MAGIC);
-        header[8..12].copy_from_slice(&Q4_CACHE_VERSION.to_le_bytes());
-        header[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-        header[16..24].copy_from_slice(&fingerprint.to_le_bytes());
-        header[24..32].copy_from_slice(&payload_hash.to_le_bytes());
-        header[32..34].copy_from_slice(&metadata.hadamard_block.to_le_bytes());
-        header[34] = u8::from(metadata.inverse_folded);
-        header[36..38].copy_from_slice(&metadata.quant_recipe_version.to_le_bytes());
-        header[40..44].copy_from_slice(&metadata.kl_mean.to_le_bytes());
-        header[44..48].copy_from_slice(&metadata.ppl_delta.to_le_bytes());
-        use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&header)?;
-        file.sync_all()?;
-    }
-
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    writer.finish()
 }
 
 pub fn default_q4_cache_dir() -> PathBuf {
@@ -518,6 +581,18 @@ mod tests {
         evil[16..24].copy_from_slice(&fp.to_le_bytes());
         evil[24..32].copy_from_slice(&fnv1a_64(&[]).to_le_bytes());
         assert!(parse_q4_cache_bytes(&evil, fp).is_err());
+
+        // Unfinished streaming writer removes its temp file on drop
+        let aborted_path = dir.join("aborted.oktin");
+        let tmp_path = aborted_path.with_extension(format!("oktin.{}.tmp", std::process::id()));
+        {
+            let mut w = Q4CacheWriter::create(&aborted_path, fp, Q4CacheMetadata::default())
+                .expect("create streaming writer");
+            w.write_entry(&entries[0]).expect("write streaming entry");
+            assert!(tmp_path.exists());
+        }
+        assert!(!tmp_path.exists());
+        assert!(!aborted_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

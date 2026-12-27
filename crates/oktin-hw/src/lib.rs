@@ -526,7 +526,42 @@ pub fn available_ram_mb() -> u64 {
     u64::MAX
 }
 
-fn read_memory_info() -> MemoryInfo {
+/// Checks whether the host has safe `MemAvailable` headroom before allocating the next
+/// transformer layer, aborting cleanly before the OS OOM killer can freeze or kill other apps.
+pub fn check_load_headroom(layer_idx: usize, total_layers: usize) -> Result<(), String> {
+    let mem = read_memory_info();
+    check_load_headroom_with_mem(&mem, layer_idx, total_layers)
+}
+
+/// Pure, unit-testable implementation of [`check_load_headroom`].
+pub fn check_load_headroom_with_mem(
+    mem: &MemoryInfo,
+    layer_idx: usize,
+    total_layers: usize,
+) -> Result<(), String> {
+    if mem.available_mb == 0 {
+        return Ok(());
+    }
+    let floor_mb = if mem.total_mb >= 4096 {
+        512
+    } else if mem.total_mb >= 2048 {
+        256
+    } else {
+        128
+    };
+    let hard_floor_mb = (floor_mb / 2).max(64);
+    let critically_low =
+        mem.available_mb < hard_floor_mb || (mem.available_mb < floor_mb && mem.swap_free_mb < 512);
+    if critically_low {
+        return Err(format!(
+            "load aborted safely at layer {layer_idx}/{total_layers}: available RAM dropped to {} MiB (safe floor {floor_mb} MiB, swap free {} MiB). Close heavy apps or use a smaller model/quant to prevent system freeze or OOM.",
+            mem.available_mb, mem.swap_free_mb
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_memory_info() -> MemoryInfo {
     #[cfg(target_os = "linux")]
     {
         if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
@@ -691,7 +726,10 @@ fn read_windows_memory_info() -> Option<MemoryInfo> {
 }
 
 fn detect_simd_features() -> Vec<&'static str> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let mut features = Vec::new();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let features = Vec::new();
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -735,6 +773,43 @@ fn detect_simd_features() -> Vec<&'static str> {
     }
 
     features
+}
+
+/// Current process resident set size (RSS) in MiB (Linux `/proc/self/status` `VmRSS:`, `0` elsewhere).
+pub fn process_rss_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_status_kb("VmRSS:") / 1024
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Peak process resident set size (high-water mark) in MiB (Linux `/proc/self/status` `VmHWM:`, `0` elsewhere).
+pub fn peak_process_rss_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_status_kb("VmHWM:") / 1024
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_status_kb(key: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|txt| {
+            txt.lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -952,5 +1027,40 @@ Pages purgeable:                           2048.
         assert!(profile.logical_cores >= 1);
         assert!(profile.budget.thread_budget >= 1);
         assert!(!profile.format_report().is_empty());
+    }
+
+    #[test]
+    fn test_check_load_headroom_with_mem() {
+        let healthy = MemoryInfo {
+            total_mb: 16_000,
+            available_mb: 4_000,
+            swap_total_mb: 4_000,
+            swap_free_mb: 4_000,
+        };
+        assert!(check_load_headroom_with_mem(&healthy, 5, 32).is_ok());
+
+        let low_no_swap = MemoryInfo {
+            total_mb: 16_000,
+            available_mb: 400,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        };
+        assert!(check_load_headroom_with_mem(&low_no_swap, 12, 32).is_err());
+
+        let imminent_oom_even_with_swap = MemoryInfo {
+            total_mb: 16_000,
+            available_mb: 180,
+            swap_total_mb: 8_000,
+            swap_free_mb: 4_000,
+        };
+        assert!(check_load_headroom_with_mem(&imminent_oom_even_with_swap, 20, 32).is_err());
+
+        let unknown_probe = MemoryInfo {
+            total_mb: 0,
+            available_mb: 0,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        };
+        assert!(check_load_headroom_with_mem(&unknown_probe, 0, 16).is_ok());
     }
 }

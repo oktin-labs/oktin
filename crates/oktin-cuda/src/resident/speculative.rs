@@ -220,6 +220,7 @@ impl ResidentCudaEngine {
                         cfg.num_heads as i32,
                         cfg.num_kv_heads as i32,
                         cfg.head_dim as i32,
+                        cfg.rotary_dim as i32,
                     ))?;
                     chk(oktin_gqa_attention_kv_k8v4_batch(
                         sc.b_q.as_f32_ptr(),
@@ -250,6 +251,7 @@ impl ResidentCudaEngine {
                         cfg.num_heads as i32,
                         cfg.num_kv_heads as i32,
                         cfg.head_dim as i32,
+                        cfg.rotary_dim as i32,
                     ))?;
                     chk(oktin_gqa_attention_kv_q8_batch(
                         sc.b_q.as_f32_ptr(),
@@ -278,6 +280,7 @@ impl ResidentCudaEngine {
                         cfg.num_heads as i32,
                         cfg.num_kv_heads as i32,
                         cfg.head_dim as i32,
+                        cfg.rotary_dim as i32,
                     ))?;
                     if start_pos + m >= 128 && cfg.head_dim <= 256 {
                         chk(oktin_gqa_attention_kv_bf16_flash_batch(

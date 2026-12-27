@@ -28,7 +28,7 @@ impl ResidentCudaEngine {
         start_pos: usize,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<u32>, CudaError> {
-        const PREFILL_CHUNK: usize = 128;
+        const PREFILL_CHUNK: usize = 256;
         let chk = |rc: i32| {
             if rc == 0 {
                 Ok(())
@@ -50,19 +50,26 @@ impl ResidentCudaEngine {
         if total == 0 {
             return Ok(Some(0));
         }
-        let max_m = total.min(PREFILL_CHUNK);
+        let desired_m = total.min(PREFILL_CHUNK);
         let needs_alloc = match self.prefill_scratch {
-            Some(ref s) => s.max_m < max_m,
+            Some(ref s) => s.max_m < desired_m,
             None => true,
         };
         if needs_alloc {
-            let cap_m = max_m;
-            self.prefill_scratch = Some(PrefillScratch::alloc(cfg, cap_m)?);
+            match PrefillScratch::alloc(cfg, desired_m) {
+                Ok(s) => self.prefill_scratch = Some(s),
+                Err(_) if desired_m > 128 => {
+                    // Graceful low-VRAM fallback: stay safe at 128-token chunks.
+                    self.prefill_scratch = Some(PrefillScratch::alloc(cfg, 128)?);
+                }
+                Err(e) => return Err(e),
+            }
         }
         let sc = self
             .prefill_scratch
             .as_ref()
             .ok_or(CudaError::KernelError(-1))?;
+        let alloc_m = sc.max_m;
         let b_tokens = &sc.b_tokens;
         let b_hidden = &sc.b_hidden;
         let b_normed = &sc.b_normed;
@@ -80,9 +87,13 @@ impl ResidentCudaEngine {
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);
         let can_dp4a_inter = cfg.inter_dim.is_multiple_of(64);
 
-        let default_chunk = if total <= 128 { total.max(1) } else { 128 };
+        let default_chunk = if total <= alloc_m {
+            total.max(1)
+        } else {
+            alloc_m
+        };
         let chunk_size = if self.governor_prefill_chunk > 0 {
-            self.governor_prefill_chunk.clamp(8, PREFILL_CHUNK)
+            self.governor_prefill_chunk.clamp(8, alloc_m)
         } else {
             default_chunk
         };
@@ -262,6 +273,7 @@ impl ResidentCudaEngine {
                             cfg.num_heads as i32,
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
                         ))?;
                         chk(oktin_gqa_attention_kv_k8v4_batch(
                             b_q.as_f32_ptr(),
@@ -292,6 +304,7 @@ impl ResidentCudaEngine {
                             cfg.num_heads as i32,
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
                         ))?;
                         chk(oktin_gqa_attention_kv_q8_batch(
                             b_q.as_f32_ptr(),
@@ -320,6 +333,7 @@ impl ResidentCudaEngine {
                             cfg.num_heads as i32,
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
                         ))?;
                         if cur_pos + m >= 128 && cfg.head_dim <= 256 {
                             chk(oktin_gqa_attention_kv_bf16_flash_batch(

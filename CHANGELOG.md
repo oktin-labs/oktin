@@ -2,6 +2,34 @@
 
 All notable changes to Oktin are documented here, separated into **Added** (new features) and **Fixed** (bug fixes, security hardening, thermal/stability fixes, and cleanup).
 
+## [0.1.4] - 2026-12-26
+
+### Added
+
+- **CUDA `sm_61` (Pascal) & `TU116/TU117` non-HMMA hardening (`oktin-cuda`):** Added `classify_gpu_caps()` to distinguish Turing non-HMMA cards (`GTX 16*`, `MX450/550`, `T400..T2000`) and Pascal (`sm_61`) as `has_dp4a: true, has_tensor_cores: false`; lowered minimum CUDA check to `sm_61+`; added `nvcc --list-gpu-arch` filtering, `OKTIN_CUDA_ARCH=all`, multi-GPU compute cap deduplication, and PTX forward-compat (`+compute_XX`) in `crates/oktin-cuda/build.rs`.
+- **Zero-NCCL Multi-GPU pipeline primitives (`oktin-cuda`, `oktin-engine`):** Added `CudaDeviceInfo::detect_all()`, `plan_multi_gpu_layer_split()` (VRAM-proportional with heterogeneous GPU support and CPU overflow), device-aware `DeviceBuf::alloc_on`/`upload_bytes_on` with safe cross-device `Drop`, `InterGpuBridge` (`cudaMemcpyPeerAsync` + events with pinned host staging fallback), `DevicePolicy::MultiGpu`, and CLI flags `--devices <0,1>` / `--gpu-split <auto|50,50>`. Surfaces `gpus` array + `has_tensor_cores`/`has_dp4a` in `oktin doctor --json` (*unit- and topology-tested; awaiting 2+ GPU hardware receipt*).
+- **Model Compatibility v2 (`oktin-loader`, `oktin-core`, `oktin-cuda`):**
+  - Added `ModelArch::Gemma2`, `ModelArch::Mixtral`, `ModelArch::Qwen2Moe`, `ActivationKind`, and extended `ArchDescriptor` (`rmsnorm_unit_offset`, `scale_embeddings`, `has_sandwich_norm`).
+  - Added `Phi-3/4` fused `self_attn.qkv_proj` and `mlp.gate_up_proj` load-time row slicing (and optional bias slicing) in `oktin-core`.
+  - Added `Gemma 2/3` parity on CPU (unit-offset RMSNorm pre-add, post-embedding `* sqrt(hidden)` scaling, `GeGLU`/`gelu_tanh`, `query_pre_attn_scalar`, attention/final logit softcapping, 4-norm sandwich layout) and CUDA helper kernels (`oktin_geglu_tanh_mul`, `oktin_scale_inplace_f32`, `oktin_logit_softcap_f32`).
+  - Added `text_config` fallback for Gemma 3 multimodal `config.json`.
+  - Wired Sparse MoE CPU execution (`CpuMoeBlock` for Mixtral `block_sparse_moe.gate` + `w1/w2/w3` and Qwen2/3-MoE `mlp.gate` + `gate_proj/up_proj/down_proj`) with `f32` router softmax, top-k, and optional renormalization.
+- **Header-only `oktin inspect <model> [--json] [--ctx N]`:** New `inspect_model_headers()` in `oktin-loader` reads only `config.json` and SafeTensors JSON headers (zero weight payload mmap), tolerates unsupported dtypes (`F8_E4M3`, `F8_E5M2`, `I32`, `BOOL`) and 0-D scalars, detects AWQ/GPTQ/FP8/vision/`auto_map`/missing `tokenizer.json`, and estimates RAM/VRAM across all tiers (`q2`–`bf16`). Live verified on `qwen2.5-coder-1.5b` (`782.3 MiB` estimated vs `782.31 MiB` actual).
+- **Streaming memory accounting & `docs/MEMORY_MODEL.md`:** Added reusable `Q4UploadStaging` + `quantize_bf16_to_q4_g64_into`, `process_rss_mb()` / `peak_process_rss_mb()` (`VmHWM:` on Linux), `Method::MemoryStats`, additive `weights_mb`/`kv_cache_mb`/`scratch_mb`/`peak_rss_mb` fields on `RunReceipt`, and 6 additive memory fields (`load_ms`, `weights_mb`, `kv_cache_mb`, `scratch_mb`, `peak_rss_mb`, `vram_mb`) on `oktin bench --json`.
+- **Bot/pipe CLI ergonomics & static `musl` CI:** Added `-q`/`--quiet`, `--json-stream` (NDJSON events per line), and `--system <prompt>` to `oktin run` and piped stdin mode (`echo "..." | oktin -q`); routed leading-dash piped flags to `cmd_default` with full `read_to_string`; added `x86_64-unknown-linux-musl` & `aarch64-unknown-linux-musl` release builds and `armv7`/`riscv64` cross-checks in `.github/workflows/ci-matrix.yml` and `release-assets.yml`.
+- **Pure-engine structured token-stream parsing (`oktin-protocol::structured`, `oktin-edge`, `--json-stream`):** Zero-dependency stateful `StructuredStreamParser` separates `<think>...</think>` into `reasoning_content` (OpenAI SSE/JSON), `thinking_delta` (Anthropic SSE), or `{"event":"reasoning"}` (`--json-stream`), and parses `<tool_call>...</tool_call>` / Mistral `[TOOL_CALLS][...]` into OpenAI `tool_calls` (setting `finish_reason: "tool_calls"`) — strictly wire-format parsing only, **zero tool execution and zero agent loop**.
+- **Verified local benchmarks (`RTX 3050 Laptop GPU` 4 GiB, Q4, 3-run median):** `qwen2.5-coder-1.5b` `load_ms` **`240.99 ms`**, `p50 TTFT` **`35.43 ms`**, decode **`170.91 tok/s`** (`170.40 avg`), `weights_mb` **`782.31 MiB`**, `kv_cache_mb` **`21.88 MiB`**, `scratch_mb` **`0.69 MiB`**, `peak_rss_mb` **`1,071 MiB`**, `vram_mb` **`804 MiB`**, `76.0 °C CPU / 73.2 °C GPU`.
+- **Release binaries:** `oktin` **1,290,728 B** (`1.23 MiB`, CPU-only, gate `<= 1.4 MiB`) / **1,706,312 B** (`1.63 MiB`, CUDA+NVRTC, gate `<= 1.8 MiB`), `oktin-edge` **496,840 B** (`485 KiB`).
+
+### Fixed
+
+- **`MADV_DONTNEED` page-alignment bug (`oktin-loader`):** Aligned `start` up and `end` down to `4096 B` pages in `apply_mmap_advice` so Linux `madvise(MADV_DONTNEED)` no longer silently fails with `EINVAL` on unaligned SafeTensors tensor offsets.
+- **CUDA BF16 prefill stream ordering (`mini_blas_gemm.cu`):** Passed explicit `stream` to `oktin_mini_blas_bf16_prefill_gemm` (fixing default stream `0` ordering), replaced unconditional `<cuda_bf16.h>` in `mini_blas_gemm.cu` with `mini_bf16_t` for `sm_61+` portability, removed unused `DP4A_BK`, hardened `oktin_f32_to_bf16` NaN/Inf handling, guarded `oktin_cuda_l2_reset_window` on pre-Ampere GPUs, and added 48 KiB opt-in SMEM fallback in `oktin_residual_add_rmsnorm_q8` for Pascal.
+- **`ModelArch::Mixtral` misclassification:** Fixed `"mixtral"` mapping to `ModelArch::Mistral` (`is_moe: false`) -> `ModelArch::Mixtral` (`is_moe: true`); updated `DaemonState::detect_arch` to prefer `config.json` `model_type` over filename heuristics.
+- **Cross-arch `armv7` / `riscv64` compiler warnings:** Gated `x86_64`-only SIMD feature checks and `PreparedInput` SIMD fields with clean `#[cfg]` attributes (zero new `#[allow]` pragmas).
+- **Live `load_ms` & clean piped `BrokenPipe` handling (`oktin-daemon`):** Recorded real cold-load latency in `DaemonState::load_ms` (both CPU & CUDA paths) so `oktin bench --json` and `RunReceipt` report true `load_ms`; handled `io::ErrorKind::BrokenPipe` gracefully when piped into `head` or consumers that close stdout early (`EXIT=0`, zero panic).
+- **Honesty note:** Multi-GPU layer-split, Pascal `sm_61`, Turing `TU116/117`, non-NVIDIA backends (Vulkan 1.3, ROCm/HIP, Metal), and physical ARM64 remain *CI/unit-tested, awaiting physical hardware receipts*. Note that models such as Qwen4 or Muse-Glimmer-1.5 are not yet hardware-validated; structured token-stream parsing only separates reasoning/tool-call envelopes and does not execute tools or run an agent loop.
+
 ## [0.1.3] - 2026-12-25
 
 ### Added

@@ -43,6 +43,197 @@ pub(crate) fn cmd_list() {
     }
 }
 
+pub(crate) fn cmd_inspect(args: &[String]) {
+    let as_json = args.iter().any(|a| a == "--json");
+    let ctx_len: usize = parse_flag_value(args, "--ctx")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2048);
+    let mut target: Option<&str> = None;
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        match arg.as_str() {
+            "--ctx" => {
+                skip_next = true;
+            }
+            "--json" => {}
+            other if !other.starts_with('-') && target.is_none() => target = Some(other),
+            _ => {}
+        }
+    }
+    let Some(target) = target else {
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_model_arg",
+            "model name or path is required. Example: oktin inspect qwen2.5-coder-1.5b [--json] [--ctx 2048]"
+        );
+        process::exit(1);
+    };
+    let Some(path) = resolve_model_file(target) else {
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "model_not_found",
+            "Model '{target}' was not found on disk or ~/.local/share/oktin/models/"
+        );
+        process::exit(1);
+    };
+    let info = match oktin_loader::inspect_model_headers(&path, ctx_len) {
+        Ok(i) => i,
+        Err(err) => {
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "inspect_failed",
+                "Failed to inspect model headers: {err}"
+            );
+            process::exit(1);
+        }
+    };
+    let hw = oktin_hw::HardwareProfile::detect();
+    let hot_ram_mb = hw.budget.hot_ram_budget_mb as f64;
+    let gpu = oktin_cuda::CudaDeviceInfo::detect();
+    let usable_vram_mb = if gpu.available {
+        oktin_cuda::VramBudget::from_info(&gpu, 256).usable_vram_mb as f64
+    } else {
+        0.0
+    };
+    let q4_total = info
+        .estimates
+        .iter()
+        .find(|e| e.tier == "q4")
+        .map(|e| e.total_mb)
+        .unwrap_or(0.0);
+    let fit = if usable_vram_mb > 0.0 && q4_total <= usable_vram_mb {
+        "gpu"
+    } else if q4_total <= hot_ram_mb {
+        if usable_vram_mb > 0.0 {
+            "hybrid"
+        } else {
+            "cpu"
+        }
+    } else {
+        "tight"
+    };
+
+    if as_json {
+        let dtypes_j: Vec<String> = info
+            .dtypes
+            .iter()
+            .map(|d| format!("\"{}\"", oktin_ipc::escape_json(d)))
+            .collect();
+        let reasons_j: Vec<String> = info
+            .reasons
+            .iter()
+            .map(|r| format!("\"{}\"", oktin_ipc::escape_json(r)))
+            .collect();
+        let warns_j: Vec<String> = info
+            .warnings
+            .iter()
+            .map(|w| format!("\"{}\"", oktin_ipc::escape_json(w)))
+            .collect();
+        let est_j: Vec<String> = info
+            .estimates
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"tier\":\"{}\",\"bpw\":{:.2},\"weights_mb\":{:.1},\"kv_k8v4_mb\":{:.1},\"total_mb\":{:.1}}}",
+                    e.tier, e.bpw, e.weights_mb, e.kv_k8v4_mb, e.total_mb
+                )
+            })
+            .collect();
+        println!(
+            "{{\"schema\":\"oktin.inspect.v1\",\"model\":\"{}\",\"path\":\"{}\",\"format\":\"{:?}\",\"model_type\":\"{}\",\"arch\":\"{}\",\"supported\":{},\"reasons\":[{}],\"warnings\":[{}],\"tensor_count\":{},\"dtypes\":[{}],\"params_2d\":{},\"params_1d\":{},\"layers\":{},\"hidden\":{},\"heads\":{},\"kv_heads\":{},\"head_dim\":{},\"num_experts\":{},\"experts_per_tok\":{},\"has_tokenizer_json\":{},\"has_fused_qkv\":{},\"has_fused_gate_up\":{},\"has_moe_tensors\":{},\"ctx_len\":{},\"recommended_device\":\"{}\",\"estimates\":[{}]}}",
+            oktin_ipc::escape_json(target),
+            oktin_ipc::escape_json(&info.path),
+            info.format,
+            oktin_ipc::escape_json(&info.model_type),
+            info.arch.as_str(),
+            info.supported,
+            reasons_j.join(","),
+            warns_j.join(","),
+            info.tensor_count,
+            dtypes_j.join(","),
+            info.param_count_2d,
+            info.param_count_1d,
+            info.layer_count,
+            info.hidden_size,
+            info.num_heads,
+            info.num_kv_heads,
+            info.head_dim,
+            info.num_experts,
+            info.num_experts_per_tok,
+            info.has_tokenizer_json,
+            info.has_fused_qkv,
+            info.has_fused_gate_up,
+            info.has_moe_tensors,
+            ctx_len,
+            fit,
+            est_j.join(","),
+        );
+        return;
+    }
+
+    println!("=== Oktin Model Inspect (header-only) ===");
+    println!("Model       : {target}");
+    println!("Path        : {}", info.path);
+    println!("Arch        : {} ({})", info.arch.as_str(), info.model_type);
+    println!(
+        "Status      : {}",
+        if info.supported {
+            "SUPPORTED"
+        } else {
+            "UNSUPPORTED"
+        }
+    );
+    println!(
+        "Params      : {:.2} B (2D: {}, 1D: {}) | Tensors: {} | Dtypes: {}",
+        (info.param_count_2d + info.param_count_1d) as f64 / 1e9,
+        info.param_count_2d,
+        info.param_count_1d,
+        info.tensor_count,
+        info.dtypes.join(", ")
+    );
+    println!(
+        "Shape       : {} layers, hidden={}, heads={}/{} (head_dim={})",
+        info.layer_count, info.hidden_size, info.num_heads, info.num_kv_heads, info.head_dim
+    );
+    if info.has_fused_qkv || info.has_fused_gate_up || info.has_moe_tensors {
+        println!(
+            "Layout      : fused_qkv={} fused_gate_up={} moe={} ({} experts, top-{})",
+            info.has_fused_qkv,
+            info.has_fused_gate_up,
+            info.has_moe_tensors,
+            info.num_experts,
+            info.num_experts_per_tok
+        );
+    }
+    for r in &info.reasons {
+        println!("[BLOCK] {r}");
+    }
+    for w in &info.warnings {
+        println!("[WARN]  {w}");
+    }
+    println!("\nEstimated Memory (ctx={ctx_len}, k8v4 KV):");
+    for e in &info.estimates {
+        println!(
+            "  {:<4} ({:>5.2} bpw): {:>7.1} MiB weights + {:>5.1} MiB KV = {:>7.1} MiB",
+            e.tier.to_uppercase(),
+            e.bpw,
+            e.weights_mb,
+            e.kv_k8v4_mb,
+            e.total_mb
+        );
+    }
+    if info.supported {
+        println!("\nRecommended: oktin run {target} --device {fit} --quant q4");
+    }
+}
+
 pub(crate) fn cmd_show(args: &[String]) {
     let Some(target) = args.first() else {
         oktin_log!(
@@ -136,6 +327,7 @@ pub(crate) fn cmd_ps(args: &[String]) {
         method: Method::ModelsList,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     });
     if let Ok(Some(line)) = client.read_line() {
@@ -169,7 +361,41 @@ pub(crate) fn cmd_stop(args: &[String]) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
-    let _ = Command::new("pkill").args(["-f", "oktin up"]).status();
+    let _ = Command::new("pkill")
+        .args(["-TERM", "-f", "oktin up"])
+        .status();
+    // Wait until old daemon processes actually exit so CUDA VRAM and mmap pages are fully
+    // released before the next command probes free VRAM (prevents false low-VRAM fallback).
+    let my_pid = std::process::id();
+    let has_other_daemon = || -> bool {
+        let Ok(out) = Command::new("pgrep").args(["-f", "oktin up"]).output() else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .any(|pid| pid != my_pid)
+    };
+    for _ in 0..50 {
+        if !has_other_daemon() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if has_other_daemon() {
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-f", "oktin up"])
+            .status();
+        for _ in 0..20 {
+            if !has_other_daemon() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
     if socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
     }
@@ -503,6 +729,7 @@ pub(crate) fn cmd_trim(args: &[String]) {
         method: Method::Trim,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     }) {
         oktin_log!(

@@ -9,14 +9,14 @@
 No chat UI. No agent bloat. No Python. No Docker. No wrappers.
 
 Think of Oktin as the **quiet engine under the hood**. It does one job well: open a Hugging Face AI model file (`SafeTensors`) and turn your prompt into text on your laptop, desktop, or server. You can use Oktin as:
-- a **tiny command-line app** (`oktin` — **1.50 MiB** with NVIDIA GPU support, **1.13 MiB** CPU-only),
+- a **tiny command-line app** (`oktin` — **1.63 MiB** with NVIDIA GPU support, **1.23 MiB** CPU-only),
 - a **Rust library** (`oktin-engine`) inside your own app,
 - a **C library** (`oktin-ffi`) for Python, Go, Node, Swift, Zig, or C#, or
 - a **local API server** (`oktin-edge`) that works with OpenAI/Anthropic-compatible tools (like OpenCode or Claude Code).
 
 <p>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.101%2B-black?style=flat-square" alt="Rust" height="20" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.3-black?style=flat-square" alt="Release v0.1.3" height="20" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4-black?style=flat-square" alt="Release v0.1.4" height="20" /></a>
   <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/License-Apache--2.0%20OR%20MIT-black?style=flat-square" alt="License" height="20" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-black?style=flat-square" alt="Security Audit" height="20" /></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Dependencies-30%20crates-black?style=flat-square" alt="Dependencies" height="20" /></a>
@@ -91,10 +91,12 @@ To build from source instead, run `./install.sh --from-source` (add `--cpu` or `
 oktin doctor --reprobe --json          # check hardware + CPU speed (JSON output)
 oktin parity --all-backends            # verify math accuracy across backends (18 ops)
 oktin zdr --check --json               # confirm zero data is being saved to disk
+oktin inspect Qwen/Qwen2.5-3B-Instruct --json # header-only compatibility & RAM/VRAM check
 oktin bench --model qwen2.5-coder-1.5b --device gpu --runs 3 --json
 oktin pull Qwen/Qwen2.5-3B-Instruct    # download a SafeTensors model
 oktin run Qwen/Qwen2.5-3B-Instruct "Explain Rust ownership."
-echo "Explain Rust ownership." | oktin # pipe text directly from another command
+echo "Explain Rust ownership." | oktin -q      # quiet piped text for scripts/bots
+echo "Explain Rust ownership." | oktin --json-stream # NDJSON token stream for bots
 oktin runs --limit 20                  # view opt-in timing receipts (no prompts stored)
 oktin help serve                       # see options for any command
 ```
@@ -103,7 +105,7 @@ Other commands: `serve`/`up`, `list`/`ls`, `ps`, `show`, `stop`/`unload`, `rm [-
 
 **Private by default (Zero Data Retention):** Local inference already keeps prompts off external servers; Oktin's `--zdr-mode strict` default governs local disk, RAM, and `oktin-edge` HTTP gateway retention (no `.kv` disk files, no `runs.jsonl` log, no shared cache between requests, memory wiped after use). Set `OKTIN_OFFLINE=1` to block all downloads.
 
-Learn more: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/ZDR_POLICY.md`](docs/ZDR_POLICY.md) · [`docs/REPRODUCIBILITY.md`](docs/REPRODUCIBILITY.md) · [`docs/EMBEDDER_GUIDE.md`](docs/EMBEDDER_GUIDE.md) · [`docs/HF_LOCAL_APPS.md`](docs/HF_LOCAL_APPS.md) · [`examples/wrappers/`](examples/wrappers/)
+Learn more: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MEMORY_MODEL.md`](docs/MEMORY_MODEL.md) · [`docs/ZDR_POLICY.md`](docs/ZDR_POLICY.md) · [`docs/REPRODUCIBILITY.md`](docs/REPRODUCIBILITY.md) · [`docs/EMBEDDER_GUIDE.md`](docs/EMBEDDER_GUIDE.md) · [`docs/HF_LOCAL_APPS.md`](docs/HF_LOCAL_APPS.md) · [`examples/wrappers/`](examples/wrappers/)
 
 ### Run a Local OpenAI / Anthropic-Compatible API (`oktin-edge`)
 
@@ -116,6 +118,8 @@ oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 ```
 
 Endpoints: `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/mode`, `POST /v1/trim`, `GET /health`, `GET /metrics` (localhost-only).
+
+*Structured output note:* `oktin-edge` and `oktin --json-stream` perform pure wire-format token-stream parsing (`<think>` → `reasoning_content` / `thinking_delta`, `<tool_call>` / `[TOOL_CALLS]` → `tool_calls` with `finish_reason: "tool_calls"`). Oktin **never** executes tools or runs an agent loop — your client app owns tool execution.
 
 ---
 

@@ -32,66 +32,256 @@ impl DeviceMode {
 
 #[derive(Debug, Clone)]
 pub struct CudaDeviceInfo {
+    pub device_id: i32,
     pub available: bool,
     pub name: String,
     pub total_vram_mb: u64,
     pub free_vram_mb: u64,
     pub driver_version: String,
     pub compute_cap: String,
+    pub has_tensor_cores: bool,
+    pub has_dp4a: bool,
+}
+
+/// Classifies NVIDIA GPU compute capabilities (`sm_61+`) for `__dp4a` and Tensor Core (HMMA)
+/// availability. Turing non-HMMA cards (`GTX 16*`, `MX450/550`, `T400..T2000`) report `sm_75`
+/// just like RTX 20xx (`TU10x`), so we inspect the model name to distinguish them accurately.
+pub fn classify_gpu_caps(
+    name: &str,
+    compute_cap: &str,
+) -> (bool /* has_tensor_cores */, bool /* has_dp4a */) {
+    let sm = compute_cap
+        .trim()
+        .strip_prefix("sm_")
+        .or_else(|| compute_cap.trim().strip_prefix("compute_"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let has_dp4a = sm >= 61;
+    if sm < 70 {
+        return (false, has_dp4a);
+    }
+    if sm == 75 {
+        let upper = name.to_ascii_uppercase();
+        let is_non_hmma_turing = upper.contains("GTX 16")
+            || upper.contains("GTX16")
+            || upper.contains("MX450")
+            || upper.contains("MX550")
+            || upper.contains("QUADRO T400")
+            || upper.contains("QUADRO T500")
+            || upper.contains("QUADRO T600")
+            || upper.contains("QUADRO T1000")
+            || upper.contains("QUADRO T1200")
+            || upper.contains("QUADRO T2000")
+            || upper.contains("NVIDIA T400")
+            || upper.contains("NVIDIA T500")
+            || upper.contains("NVIDIA T600")
+            || upper.contains("NVIDIA T1000")
+            || upper.contains("NVIDIA T1200")
+            || upper.contains("NVIDIA T2000");
+        return (!is_non_hmma_turing, true);
+    }
+    (true, has_dp4a)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuStagePlan {
+    pub device_id: i32,
+    pub start_layer: usize,
+    pub end_layer: usize,
+    pub usable_vram_mb: u64,
+}
+
+/// Plans zero-NCCL layer-split pipeline parallelism across 1+ CUDA GPUs.
+/// Reserves `embed_reserve_mb` on GPU 0 and `lm_head_reserve_mb` on the last GPU.
+/// Returns `(stages, cpu_overflow_layers)`.
+pub fn plan_multi_gpu_layer_split(
+    devices: &[CudaDeviceInfo],
+    total_layers: usize,
+    mb_per_layer: u64,
+    embed_reserve_mb: u64,
+    lm_head_reserve_mb: u64,
+    explicit_split: Option<&[f32]>,
+) -> (Vec<GpuStagePlan>, usize) {
+    let available: Vec<&CudaDeviceInfo> = devices.iter().filter(|d| d.available).collect();
+    if available.is_empty() || total_layers == 0 {
+        return (Vec::new(), total_layers);
+    }
+    let layer_mb = mb_per_layer.max(1);
+    let mut caps: Vec<usize> = Vec::with_capacity(available.len());
+    for (idx, d) in available.iter().enumerate() {
+        let mut reserve = CUDA_CONTEXT_OVERHEAD_MB;
+        if idx == 0 {
+            reserve += embed_reserve_mb;
+        }
+        if idx + 1 == available.len() {
+            reserve += lm_head_reserve_mb;
+        }
+        let usable = d
+            .free_vram_mb
+            .saturating_sub(reserve)
+            .saturating_mul(100 - DRIVER_ALLOC_ROUNDING_PCT)
+            / 100;
+        caps.push((usable / layer_mb) as usize);
+    }
+
+    let mut targets = if let Some(weights) = explicit_split
+        && weights.len() == available.len()
+    {
+        let sum: f32 = weights.iter().copied().filter(|w| *w > 0.0).sum();
+        if sum > 0.0 {
+            let mut rem = total_layers;
+            let mut t = Vec::with_capacity(available.len());
+            for (idx, &w) in weights.iter().enumerate() {
+                let want = if idx + 1 == available.len() {
+                    rem
+                } else {
+                    ((total_layers as f32) * (w.max(0.0) / sum)).round() as usize
+                };
+                let assigned = want.min(caps[idx]).min(rem);
+                t.push(assigned);
+                rem = rem.saturating_sub(assigned);
+            }
+            t
+        } else {
+            caps.clone()
+        }
+    } else {
+        // Auto proportional to free layer capacity across all GPUs.
+        let total_cap: usize = caps.iter().sum();
+        if total_cap == 0 {
+            vec![0; available.len()]
+        } else if total_cap <= total_layers {
+            caps.clone()
+        } else {
+            let mut rem = total_layers;
+            let mut t = Vec::with_capacity(available.len());
+            for (idx, &c) in caps.iter().enumerate() {
+                let want = if idx + 1 == available.len() {
+                    rem
+                } else {
+                    ((total_layers as f64) * (c as f64 / total_cap as f64)).round() as usize
+                };
+                let assigned = want.min(c).min(rem);
+                t.push(assigned);
+                rem = rem.saturating_sub(assigned);
+            }
+            t
+        }
+    };
+
+    // Redistribute any rounding remainder to GPUs with spare capacity.
+    let mut assigned_sum: usize = targets.iter().sum();
+    if assigned_sum < total_layers {
+        for idx in 0..available.len() {
+            let spare = caps[idx].saturating_sub(targets[idx]);
+            let add = spare.min(total_layers - assigned_sum);
+            targets[idx] += add;
+            assigned_sum += add;
+            if assigned_sum >= total_layers {
+                break;
+            }
+        }
+    }
+
+    let mut stages = Vec::new();
+    let mut cursor = 0usize;
+    for (idx, &count) in targets.iter().enumerate() {
+        if count > 0 {
+            stages.push(GpuStagePlan {
+                device_id: available[idx].device_id,
+                start_layer: cursor,
+                end_layer: cursor + count,
+                usable_vram_mb: available[idx]
+                    .free_vram_mb
+                    .saturating_sub(CUDA_CONTEXT_OVERHEAD_MB),
+            });
+            cursor += count;
+        }
+    }
+    let overflow = total_layers.saturating_sub(cursor);
+    (stages, overflow)
 }
 
 impl CudaDeviceInfo {
     pub fn detect() -> Self {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var("OKTIN_CUDA_SPIN").as_deref() != Ok("1") {
-                // SAFETY: Configures CUDA host sync schedule before context creation; benign no-op if already active.
-                let _ = unsafe { ffi::oktin_cuda_enable_blocking_sync() };
-            }
-            if unsafe { ffi::oktin_cuda_device_count() } > 0 {
-                let mut free_b: usize = 0;
-                let mut total_b: usize = 0;
-                let _ = unsafe { ffi::oktin_cuda_mem_info(&mut free_b, &mut total_b) };
-                let smi = query_nvidia_smi();
-                return Self {
-                    available: true,
-                    name: smi
-                        .as_ref()
-                        .map(|s| s.0.clone())
-                        .unwrap_or_else(|| "NVIDIA CUDA GPU".to_string()),
-                    total_vram_mb: (total_b / (1024 * 1024)) as u64,
-                    free_vram_mb: (free_b / (1024 * 1024)) as u64,
-                    driver_version: smi
-                        .as_ref()
-                        .map(|s| s.3.clone())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    compute_cap: smi
-                        .as_ref()
-                        .map(|s| s.4.clone())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                };
-            }
-        }
-
-        if let Some((name, total_mb, free_mb, driver, compute_cap)) = query_nvidia_smi() {
-            Self {
-                available: true,
-                name,
-                total_vram_mb: total_mb,
-                free_vram_mb: free_mb,
-                driver_version: driver,
-                compute_cap,
-            }
-        } else {
-            Self {
+        Self::detect_all()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Self {
+                device_id: 0,
                 available: false,
                 name: "None".to_string(),
                 total_vram_mb: 0,
                 free_vram_mb: 0,
                 driver_version: "none".to_string(),
                 compute_cap: "none".to_string(),
+                has_tensor_cores: false,
+                has_dp4a: false,
+            })
+    }
+
+    pub fn detect_all() -> Vec<Self> {
+        let smi_list = query_nvidia_smi_all();
+        #[cfg(feature = "cuda")]
+        {
+            if std::env::var("OKTIN_CUDA_SPIN").as_deref() != Ok("1") {
+                // SAFETY: Configures CUDA host sync schedule before context creation; benign no-op if already active.
+                let _ = unsafe { ffi::oktin_cuda_enable_blocking_sync() };
+            }
+            let count = unsafe { ffi::oktin_cuda_device_count() };
+            if count > 0 {
+                let mut out = Vec::with_capacity(count as usize);
+                for dev in 0..count {
+                    let mut free_b: usize = 0;
+                    let mut total_b: usize = 0;
+                    let _ = unsafe { ffi::oktin_cuda_mem_info(&mut free_b, &mut total_b) };
+                    let smi = smi_list.get(dev as usize);
+                    let name = smi
+                        .map(|s| s.0.clone())
+                        .unwrap_or_else(|| format!("NVIDIA CUDA GPU {dev}"));
+                    let compute_cap = smi
+                        .map(|s| s.4.clone())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let (has_tensor_cores, has_dp4a) = classify_gpu_caps(&name, &compute_cap);
+                    out.push(Self {
+                        device_id: dev,
+                        available: true,
+                        name,
+                        total_vram_mb: smi.map(|s| s.1).unwrap_or((total_b / (1024 * 1024)) as u64),
+                        free_vram_mb: smi.map(|s| s.2).unwrap_or((free_b / (1024 * 1024)) as u64),
+                        driver_version: smi
+                            .map(|s| s.3.clone())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        compute_cap,
+                        has_tensor_cores,
+                        has_dp4a,
+                    });
+                }
+                return out;
             }
         }
+
+        if !smi_list.is_empty() {
+            return smi_list
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (name, total_mb, free_mb, driver, compute_cap))| {
+                    let (has_tensor_cores, has_dp4a) = classify_gpu_caps(&name, &compute_cap);
+                    Self {
+                        device_id: idx as i32,
+                        available: true,
+                        name,
+                        total_vram_mb: total_mb,
+                        free_vram_mb: free_mb,
+                        driver_version: driver,
+                        compute_cap,
+                        has_tensor_cores,
+                        has_dp4a,
+                    }
+                })
+                .collect();
+        }
+        Vec::new()
     }
 }
 
@@ -111,32 +301,41 @@ fn format_compute_cap(raw: &str) -> String {
     "unknown".to_string()
 }
 
-fn query_nvidia_smi() -> Option<(String, u64, u64, String, String)> {
-    let out = Command::new("nvidia-smi")
+fn query_nvidia_smi_all() -> Vec<(String, u64, u64, String, String)> {
+    let Ok(out) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap",
             "--format=csv,noheader,nounits",
         ])
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next()?.trim();
-    let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-    if cols.len() < 4 {
-        return None;
-    }
-    let name = cols[0].to_string();
-    let total_mb = cols[1].parse::<u64>().unwrap_or(0);
-    let free_mb = cols[2].parse::<u64>().unwrap_or(0);
-    let driver = cols[3].to_string();
-    let compute_cap = cols
-        .get(4)
-        .map(|s| format_compute_cap(s))
-        .unwrap_or_else(|| "unknown".to_string());
-    Some((name, total_mb, free_mb, driver, compute_cap))
+    text.lines()
+        .filter_map(|raw| {
+            let line = raw.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+            if cols.len() < 4 {
+                return None;
+            }
+            let name = cols[0].to_string();
+            let total_mb = cols[1].parse::<u64>().unwrap_or(0);
+            let free_mb = cols[2].parse::<u64>().unwrap_or(0);
+            let driver = cols[3].to_string();
+            let compute_cap = cols
+                .get(4)
+                .map(|s| format_compute_cap(s))
+                .unwrap_or_else(|| "unknown".to_string());
+            Some((name, total_mb, free_mb, driver, compute_cap))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -684,12 +883,15 @@ mod tests {
     #[test]
     fn test_vram_budget_and_hybrid_offload_planning() {
         let info = CudaDeviceInfo {
+            device_id: 0,
             available: true,
             name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
             total_vram_mb: 4096,
             free_vram_mb: 3769,
             driver_version: "595.104.02".to_string(),
             compute_cap: "sm_86".to_string(),
+            has_tensor_cores: true,
+            has_dp4a: true,
         };
         let budget = VramBudget::from_info(&info, 512);
         assert_eq!(budget.usable_vram_mb, 3257);
@@ -703,6 +905,67 @@ mod tests {
         let (gpu_hybrid, cpu_hybrid) = budget.plan_layer_offload(32, 180);
         assert_eq!(gpu_hybrid, 18);
         assert_eq!(cpu_hybrid, 14);
+    }
+
+    #[test]
+    fn test_classify_gpu_caps_and_multi_gpu_split() {
+        // Pascal sm_61: dp4a yes, Tensor Cores no
+        assert_eq!(
+            classify_gpu_caps("NVIDIA GeForce GTX 1080", "sm_61"),
+            (false, true)
+        );
+        // Turing TU116 non-HMMA: dp4a yes, Tensor Cores no
+        assert_eq!(
+            classify_gpu_caps("NVIDIA GeForce GTX 1660 SUPER", "sm_75"),
+            (false, true)
+        );
+        assert_eq!(classify_gpu_caps("NVIDIA T1000", "sm_75"), (false, true));
+        // Turing TU10x RTX 2060: dp4a yes, Tensor Cores yes
+        assert_eq!(
+            classify_gpu_caps("NVIDIA GeForce RTX 2060", "sm_75"),
+            (true, true)
+        );
+        // Ampere RTX 3050: dp4a yes, Tensor Cores yes
+        assert_eq!(
+            classify_gpu_caps("NVIDIA GeForce RTX 3050 Laptop GPU", "sm_86"),
+            (true, true)
+        );
+
+        // Heterogeneous 12 GiB + 6 GiB multi-GPU layer split (36 layers, 180 MB/layer)
+        let gpus = vec![
+            CudaDeviceInfo {
+                device_id: 0,
+                available: true,
+                name: "GPU 0".to_string(),
+                total_vram_mb: 12288,
+                free_vram_mb: 11800,
+                driver_version: "580".to_string(),
+                compute_cap: "sm_86".to_string(),
+                has_tensor_cores: true,
+                has_dp4a: true,
+            },
+            CudaDeviceInfo {
+                device_id: 1,
+                available: true,
+                name: "GPU 1".to_string(),
+                total_vram_mb: 6144,
+                free_vram_mb: 5800,
+                driver_version: "580".to_string(),
+                compute_cap: "sm_75".to_string(),
+                has_tensor_cores: false,
+                has_dp4a: true,
+            },
+        ];
+        let (stages, overflow) = plan_multi_gpu_layer_split(&gpus, 36, 180, 300, 300, None);
+        assert_eq!(overflow, 0);
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].start_layer, 0);
+        assert_eq!(stages[0].end_layer, stages[1].start_layer);
+        assert_eq!(stages[1].end_layer, 36);
+        assert!(
+            stages[0].end_layer > (stages[1].end_layer - stages[1].start_layer),
+            "larger GPU should receive more layers"
+        );
     }
 
     #[cfg(feature = "cuda")]
@@ -753,12 +1016,15 @@ mod tests {
     #[test]
     fn test_vram_budget_rounding_guard_3b_and_7b() {
         let info_4gb = CudaDeviceInfo {
+            device_id: 0,
             available: true,
             name: "RTX 3050 Laptop GPU".to_string(),
-            compute_cap: "8.6".to_string(),
+            compute_cap: "sm_86".to_string(),
             driver_version: "580".to_string(),
             total_vram_mb: 4096,
             free_vram_mb: 3769,
+            has_tensor_cores: true,
+            has_dp4a: true,
         };
         // Qwen2.5-3B Q4_G64 (tied embed, ~41 MB/layer including KV at ctx=2048): must fit 36/0!
         let b_3b = VramBudget::from_info_with_rounding(&info_4gb, 160 + 128);
@@ -828,7 +1094,7 @@ mod tests {
     #[test]
     fn test_rem07_sm_version_l2_reset_and_multi_seq_pool() {
         let (maj, min) = resident::cuda_sm_version().expect("cuda_sm_version");
-        assert!(maj >= 7, "expected sm_7x+, got sm_{maj}{min}");
+        assert!(maj >= 6, "expected sm_6x+, got sm_{maj}{min}");
         assert_eq!(resident::cuda_supports_tma_wgmma(), maj >= 9);
         resident::cuda_l2_reset_window().expect("cuda_l2_reset_window");
 

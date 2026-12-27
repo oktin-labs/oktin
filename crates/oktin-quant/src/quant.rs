@@ -76,6 +76,46 @@ impl Q4Matrix {
         })
     }
 
+    /// Reconstructs a `Q4Matrix` directly from cached `Q4_G64` packed bytes and BF16 scale bytes.
+    pub fn from_raw_bf16_scales(
+        packed: &[u8],
+        scales_bf16: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Option<Self> {
+        if !in_dim.is_multiple_of(Q4_GROUP_SIZE) {
+            return None;
+        }
+        let expected_packed = out_dim.checked_mul(in_dim / 2)?;
+        let expected_groups = out_dim.checked_mul(in_dim / Q4_GROUP_SIZE)?;
+        if packed.len() != expected_packed || scales_bf16.len() != expected_groups.checked_mul(2)? {
+            return None;
+        }
+        let mut scales = Vec::with_capacity(expected_groups);
+        for chunk in scales_bf16.as_chunks::<2>().0 {
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            scales.push(f32::from_bits((bits as u32) << 16));
+        }
+        Some(Self {
+            out_dim,
+            in_dim,
+            packed: packed.to_vec(),
+            scales,
+        })
+    }
+
+    /// Encodes `f32` group scales into compact BF16 little-endian bytes for `.oktin` cache storage.
+    pub fn scales_to_bf16_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.scales.len() * 2);
+        for &s in &self.scales {
+            let bits = s.to_bits();
+            let rounding = 0x7FFF + ((bits >> 16) & 1);
+            let bf = (bits.wrapping_add(rounding) >> 16) as u16;
+            out.extend_from_slice(&bf.to_le_bytes());
+        }
+        out
+    }
+
     /// Computes `out = self @ x` using scalar/auto-vectorized grouped dot product.
     pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
         let mut out = vec![0.0f32; self.out_dim];
@@ -524,5 +564,31 @@ mod tests {
             assert!((y4[r] - expected).abs() < 0.25);
             assert!((y8[r] - expected).abs() < 0.05);
         }
+    }
+
+    #[test]
+    fn test_q4_raw_bf16_scales_roundtrip() {
+        let out_dim = 3;
+        let in_dim = 128;
+        let mut raw_bf16 = Vec::with_capacity(out_dim * in_dim * 2);
+        for i in 0..(out_dim * in_dim) {
+            let val = (((i * 19 + 3) % 100) as f32 - 50.0) * 0.03;
+            let bf16 = (val.to_bits() >> 16) as u16;
+            raw_bf16.extend_from_slice(&bf16.to_le_bytes());
+        }
+        let orig = Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim).expect("orig q4");
+        let scales_bf16 = orig.scales_to_bf16_bytes();
+        let restored = Q4Matrix::from_raw_bf16_scales(&orig.packed, &scales_bf16, out_dim, in_dim)
+            .expect("restore q4");
+        assert_eq!(restored.packed, orig.packed);
+        assert_eq!(restored.scales.len(), orig.scales.len());
+        for (a, b) in restored.scales.iter().zip(orig.scales.iter()) {
+            assert!((a - b).abs() <= b.abs() * 0.01 + 1e-6);
+        }
+        // Reject mismatched lengths
+        assert!(
+            Q4Matrix::from_raw_bf16_scales(&orig.packed[..10], &scales_bf16, out_dim, in_dim)
+                .is_none()
+        );
     }
 }
