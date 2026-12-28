@@ -1011,6 +1011,30 @@ impl CpuModelConfig {
                 ));
             }
             (qd, kvd, nh, nkv, hd)
+        } else if entries
+            .iter()
+            .any(|e| e.name == format!("{layer_prefix}0.linear_attn.in_proj_qkv.weight"))
+        {
+            let q_entry = entries.iter().find(|e| {
+                e.name.starts_with(layer_prefix) && e.name.ends_with(".self_attn.q_proj.weight")
+            });
+            let k_entry = entries.iter().find(|e| {
+                e.name.starts_with(layer_prefix) && e.name.ends_with(".self_attn.k_proj.weight")
+            });
+            let nh = num_heads_raw.max(1);
+            let nkv = if num_kv_heads_raw > 0 {
+                num_kv_heads_raw
+            } else {
+                nh
+            };
+            let hd = meta.head_dim.unwrap_or_else(|| (hidden / nh).max(1));
+            let qd = q_entry
+                .and_then(|e| e.shape.first().copied())
+                .unwrap_or(nh * hd);
+            let kvd = k_entry
+                .and_then(|e| e.shape.first().copied())
+                .unwrap_or(nkv * hd);
+            (qd, kvd, nh, nkv, hd)
         } else {
             return Err(format!(
                 "missing tensor: {layer_prefix}0.self_attn.q_proj.weight (or qkv_proj.weight)"
@@ -1301,21 +1325,28 @@ impl CpuLinearAttn {
         self.snapshot = None;
     }
 
-    pub fn forward_tokens(&mut self, hidden: &mut [f32], t: usize, hidden_dim: usize) {
+    pub fn forward_tokens_residual(
+        &mut self,
+        normed: &[f32],
+        hidden: &mut [f32],
+        t: usize,
+        hidden_dim: usize,
+        zdr_strict: bool,
+    ) {
         let cfg = self.state.cfg;
         let qkv_dim = cfg.qkv_dim();
         let conv_dim = cfg.conv_dim();
         let nh = cfg.num_heads;
+        let mut qkv = vec![0.0f32; conv_dim];
         let mut conv_out = vec![0.0f32; conv_dim];
         let mut attn_out = vec![0.0f32; qkv_dim];
+        let mut proj = vec![0.0f32; hidden_dim];
         let zeros_nh = vec![0.0f32; nh];
+        let need_qkv_prep = self.in_proj_qkv.needs_q4_prep();
+        let need_o_prep = self.out_proj.needs_q4_prep();
         for j in 0..t {
-            let row = &mut hidden[j * hidden_dim..(j + 1) * hidden_dim];
-            let inp = [PreparedInput::new_for(
-                row.to_vec(),
-                self.in_proj_qkv.needs_q4_prep(),
-            )];
-            let mut qkv = vec![0.0f32; conv_dim];
+            let n_row = &normed[j * hidden_dim..(j + 1) * hidden_dim];
+            let inp = [PreparedInput::new_for(n_row.to_vec(), need_qkv_prep)];
             self.in_proj_qkv.matmul(&inp, &mut qkv);
             crate::linear_attn::causal_conv1d_silu_step(
                 &qkv,
@@ -1340,15 +1371,18 @@ impl CpuLinearAttn {
                 &self.dt_bias,
                 &mut attn_out,
             );
-            let o_inp = [PreparedInput::new_for(
-                attn_out.clone(),
-                self.out_proj.needs_q4_prep(),
-            )];
-            let mut proj = vec![0.0f32; hidden_dim];
+            let o_inp = [PreparedInput::new_for(attn_out.clone(), need_o_prep)];
             self.out_proj.matmul(&o_inp, &mut proj);
-            for (dst, &pv) in row.iter_mut().zip(&proj) {
+            let dst_row = &mut hidden[j * hidden_dim..(j + 1) * hidden_dim];
+            for (dst, &pv) in dst_row.iter_mut().zip(&proj) {
                 *dst += pv;
             }
+        }
+        if zdr_strict {
+            oktin_protocol::zeroize_f32(&mut qkv);
+            oktin_protocol::zeroize_f32(&mut conv_out);
+            oktin_protocol::zeroize_f32(&mut attn_out);
+            oktin_protocol::zeroize_f32(&mut proj);
         }
     }
 }
@@ -1560,8 +1594,60 @@ impl CpuLayer {
             });
         }
 
-        // Load Q/K/V (supports both unfused q_proj/k_proj/v_proj and Phi-3/4 fused qkv_proj)
-        let (q_w, q_b, k_w, k_b, v_w, v_b) = if entries
+        let has_gdn = entries
+            .iter()
+            .any(|e| e.name == format!("{layer_base}linear_attn.in_proj_qkv.weight"))
+            && entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.conv1d.weight"))
+            && entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.out_proj.weight"));
+        let linear_attn = if has_gdn {
+            let in_proj_qkv = weight("linear_attn.in_proj_qkv.weight")?;
+            let out_proj = weight("linear_attn.out_proj.weight")?;
+            let c_name = format!("{layer_base}linear_attn.conv1d.weight");
+            let c_entry = entries
+                .iter()
+                .find(|e| e.name == c_name)
+                .ok_or_else(|| format!("missing tensor: {c_name}"))?;
+            let conv1d_w = decode_tensor_to_f32(&c_name, c_entry.dtype, read(&c_name)?)?;
+            let conv1d_b = vec_opt("linear_attn.conv1d.bias")?;
+            let conv_dim = in_proj_qkv.out_dim();
+            let conv_kernel = c_entry.shape.last().copied().unwrap_or(1).max(1);
+            let qkv_dim = conv_dim / 3;
+            let head_dim = out_proj.in_dim().min(qkv_dim).max(1);
+            let num_heads = (qkv_dim / head_dim).max(1);
+            let a_log = vec_opt("linear_attn.A_log")?.unwrap_or_else(|| vec![0.0; num_heads]);
+            let dt_bias = vec_opt("linear_attn.dt_bias")?.unwrap_or_else(|| vec![0.0; num_heads]);
+            Some(CpuLinearAttn {
+                in_proj_qkv,
+                conv1d_w,
+                conv1d_b,
+                out_proj,
+                a_log,
+                dt_bias,
+                state: crate::linear_attn::GatedDeltaNetState::new(
+                    crate::linear_attn::GatedDeltaNetConfig {
+                        num_heads,
+                        head_dim,
+                        conv_kernel,
+                        rms_eps: loader.metadata().rms_norm_eps.max(1e-12),
+                    },
+                ),
+                snapshot: None,
+            })
+        } else {
+            None
+        };
+        let empty_w = || HostWeight::Bf16 {
+            data: Vec::new(),
+            out_dim: 0,
+            in_dim: 0,
+        };
+        let (q_w, q_b, k_w, k_b, v_w, v_b) = if has_gdn {
+            (empty_w(), None, empty_w(), None, empty_w(), None)
+        } else if entries
             .iter()
             .any(|e| e.name == format!("{layer_base}self_attn.q_proj.weight"))
         {
@@ -1790,7 +1876,11 @@ impl CpuLayer {
             k_norm: norm_opt("self_attn.k_norm.weight")?,
             v_w,
             v_b,
-            o_w: weight("self_attn.o_proj.weight")?,
+            o_w: if has_gdn {
+                empty_w()
+            } else {
+                weight("self_attn.o_proj.weight")?
+            },
             o_b: None,
             post_norm: norm_req("post_attention_layernorm.weight")?,
             post_norm_b: None,
@@ -1803,53 +1893,7 @@ impl CpuLayer {
             down_b: None,
             has_gate: true,
             moe,
-            linear_attn: if entries
-                .iter()
-                .any(|e| e.name == format!("{layer_base}linear_attn.in_proj_qkv.weight"))
-                && entries
-                    .iter()
-                    .any(|e| e.name == format!("{layer_base}linear_attn.conv1d.weight"))
-                && entries
-                    .iter()
-                    .any(|e| e.name == format!("{layer_base}linear_attn.out_proj.weight"))
-            {
-                let in_proj_qkv = weight("linear_attn.in_proj_qkv.weight")?;
-                let out_proj = weight("linear_attn.out_proj.weight")?;
-                let c_name = format!("{layer_base}linear_attn.conv1d.weight");
-                let c_entry = entries
-                    .iter()
-                    .find(|e| e.name == c_name)
-                    .ok_or_else(|| format!("missing tensor: {c_name}"))?;
-                let conv1d_w = decode_tensor_to_f32(&c_name, c_entry.dtype, read(&c_name)?)?;
-                let conv1d_b = vec_opt("linear_attn.conv1d.bias")?;
-                let conv_dim = in_proj_qkv.out_dim();
-                let conv_kernel = c_entry.shape.last().copied().unwrap_or(1).max(1);
-                let qkv_dim = conv_dim / 3;
-                let head_dim = out_proj.in_dim().min(qkv_dim).max(1);
-                let num_heads = (qkv_dim / head_dim).max(1);
-                let a_log = vec_opt("linear_attn.A_log")?.unwrap_or_else(|| vec![0.0; num_heads]);
-                let dt_bias =
-                    vec_opt("linear_attn.dt_bias")?.unwrap_or_else(|| vec![0.0; num_heads]);
-                Some(CpuLinearAttn {
-                    in_proj_qkv,
-                    conv1d_w,
-                    conv1d_b,
-                    out_proj,
-                    a_log,
-                    dt_bias,
-                    state: crate::linear_attn::GatedDeltaNetState::new(
-                        crate::linear_attn::GatedDeltaNetConfig {
-                            num_heads,
-                            head_dim,
-                            conv_kernel,
-                            rms_eps: loader.metadata().rms_norm_eps.max(1e-12),
-                        },
-                    ),
-                    snapshot: None,
-                })
-            } else {
-                None
-            },
+            linear_attn,
             k_cache: Vec::new(),
             v_cache: Vec::new(),
             turbo_seed: 0,
@@ -2017,9 +2061,69 @@ impl CpuLayer {
             for row in normed.chunks_exact_mut(h) {
                 rmsnorm_inplace(row, &self.in_norm, cfg.rms_eps);
             }
-            gdn.forward_tokens(&mut normed, t, h);
-            for (dst, &v) in hidden.iter_mut().zip(&normed) {
-                *dst = v;
+            gdn.forward_tokens_residual(&normed, hidden, t, h, self.zdr_strict);
+            if self.zdr_strict {
+                oktin_protocol::zeroize_f32(&mut normed);
+            }
+            let mlp_norm = self.pre_ffn_norm.as_deref().unwrap_or(&self.post_norm);
+            if let Some(ref moe_block) = self.moe {
+                for row in hidden.chunks_exact_mut(h) {
+                    let normed_row = rmsnorm(row, mlp_norm, cfg.rms_eps);
+                    let (mut e_out, active) =
+                        moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
+                    if let Some((ref mut cache, layer_idx, trim_level)) = moe_ctx {
+                        for (expert_id, gate_weight) in active {
+                            cache.record_activation(layer_idx, expert_id, gate_weight, trim_level);
+                        }
+                    }
+                    if let Some(ref pfn) = self.post_ffn_norm {
+                        rmsnorm_inplace(&mut e_out, pfn, cfg.rms_eps);
+                    }
+                    for (x, p) in row.iter_mut().zip(&e_out) {
+                        *x += p;
+                    }
+                }
+                return;
+            }
+            let need_ffn_prep = self.gate_w.needs_q4_prep() || self.up_w.needs_q4_prep();
+            let need_down_prep = self.down_w.needs_q4_prep();
+            let id = cfg.inter_dim;
+            let post: Vec<PreparedInput> = hidden
+                .chunks_exact(h)
+                .map(|x| PreparedInput::new_for(rmsnorm(x, mlp_norm, cfg.rms_eps), need_ffn_prep))
+                .collect();
+            let mut gate = vec![0.0f32; t * id];
+            let mut up = vec![0.0f32; t * id];
+            self.gate_w.matmul(&post, &mut gate);
+            self.up_w.matmul(&post, &mut up);
+            let act: Vec<PreparedInput> = gate
+                .chunks_exact(id)
+                .zip(up.chunks_exact(id))
+                .map(|(g, u)| {
+                    let v: Vec<f32> = g
+                        .iter()
+                        .zip(u)
+                        .map(|(&gv, &uv)| {
+                            let a = if cfg.use_gelu_tanh {
+                                gelu_tanh(gv)
+                            } else {
+                                gv / (1.0 + (-gv).exp())
+                            };
+                            a * uv
+                        })
+                        .collect();
+                    PreparedInput::new_for(v, need_down_prep)
+                })
+                .collect();
+            let mut out = vec![0.0f32; t * h];
+            self.down_w.matmul(&act, &mut out);
+            if let Some(ref pfn) = self.post_ffn_norm {
+                for row in out.chunks_exact_mut(h) {
+                    rmsnorm_inplace(row, pfn, cfg.rms_eps);
+                }
+            }
+            for (x, p) in hidden.iter_mut().zip(&out) {
+                *x += p;
             }
             return;
         }
@@ -2758,8 +2862,9 @@ mod v014_arch_tests {
             snapshot: None,
         };
         let b0 = gdn.memory_bytes();
-        let mut hidden = vec![1.0, 2.0, 3.0, 4.0, 0.5, -0.5, 1.5, -1.5];
-        gdn.forward_tokens(&mut hidden, 2, 4);
+        let normed = vec![1.0, 2.0, 3.0, 4.0, 0.5, -0.5, 1.5, -1.5];
+        let mut hidden = normed.clone();
+        gdn.forward_tokens_residual(&normed, &mut hidden, 2, 4, true);
         assert_eq!(gdn.memory_bytes(), b0);
         gdn.save_snapshot();
         assert!(gdn.restore_snapshot());
@@ -2767,6 +2872,103 @@ mod v014_arch_tests {
         assert!(gdn.state.state.iter().all(|&v| v == 0.0));
         assert!(gdn.state.conv_state.iter().all(|&v| v == 0.0));
         assert!(gdn.snapshot.is_none());
+    }
+
+    #[test]
+    fn test_gdn_layer_loads_without_self_attn_and_runs_mlp() {
+        use oktin_loader::{LoaderError, ModelFormat, ModelMetadata, TensorDtype, TensorEntry};
+        struct MockGdn {
+            meta: ModelMetadata,
+            entries: Vec<TensorEntry>,
+            data: Vec<u8>,
+        }
+        impl ModelFormatLoader for MockGdn {
+            fn format(&self) -> ModelFormat {
+                ModelFormat::SafeTensors
+            }
+            fn metadata(&self) -> &ModelMetadata {
+                &self.meta
+            }
+            fn tensor_entries(&self) -> &[TensorEntry] {
+                &self.entries
+            }
+            fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
+                let e = self
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+                let s = e.data_offset as usize;
+                Ok(&self.data[s..s + e.byte_len])
+            }
+            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> {
+                Ok(())
+            }
+        }
+        let (h, id) = (4usize, 4usize);
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        let mut push = |name: &str, shape: Vec<usize>, val: f32| {
+            let n: usize = shape.iter().product();
+            let offset = data.len() as u64;
+            for _ in 0..n {
+                data.extend_from_slice(&val.to_le_bytes());
+            }
+            entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: TensorDtype::F32,
+                shape,
+                data_offset: offset,
+                byte_len: n * 4,
+                quant_meta: None,
+            });
+        };
+        push("model.layers.0.input_layernorm.weight", vec![h], 1.0);
+        push(
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![h],
+            1.0,
+        );
+        push(
+            "model.layers.0.linear_attn.in_proj_qkv.weight",
+            vec![12, h],
+            0.1,
+        );
+        push("model.layers.0.linear_attn.conv1d.weight", vec![12, 2], 0.2);
+        push(
+            "model.layers.0.linear_attn.out_proj.weight",
+            vec![h, 4],
+            0.1,
+        );
+        push("model.layers.0.mlp.gate_proj.weight", vec![id, h], 0.2);
+        push("model.layers.0.mlp.up_proj.weight", vec![id, h], 0.2);
+        push("model.layers.0.mlp.down_proj.weight", vec![h, id], 0.2);
+        let loader = MockGdn {
+            meta: ModelMetadata {
+                format: ModelFormat::SafeTensors,
+                model_type: "qwen3_5".to_string(),
+                hidden_size: h as u32,
+                layer_count: 1,
+                num_attention_heads: 1,
+                num_key_value_heads: 1,
+                intermediate_size: id as u32,
+                rms_norm_eps: 1e-5,
+                ..ModelMetadata::default()
+            },
+            entries,
+            data,
+        };
+        let mut layer = CpuLayer::load(&loader, 0, false).expect("GDN layer without self_attn");
+        assert!(layer.linear_attn.is_some());
+        let b0 = layer.memory_bytes();
+        let cfg = CpuModelConfig::from_loader(&loader, 16).expect("cfg");
+        let rope = Rope::new_partial(h, h, 10000.0);
+        let orig = vec![1.0, -0.5, 0.25, 0.75, -1.0, 0.5, 0.0, 1.0];
+        let mut hidden = orig.clone();
+        layer.forward(&mut hidden, 0, &cfg, &rope);
+        assert_eq!(layer.memory_bytes(), b0);
+        assert!(hidden.iter().all(|v| v.is_finite()));
+        assert!(hidden.iter().zip(&orig).any(|(a, b)| (a - b).abs() > 1e-4));
     }
 }
 
