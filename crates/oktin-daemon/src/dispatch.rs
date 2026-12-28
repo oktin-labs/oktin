@@ -516,6 +516,8 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 {
                     let mut output_tokens: usize = 0;
                     let mut cancelled = false;
+                    // Reset backend KV state per request for ZDR isolation and clean seq_pos.
+                    be.trim();
                     match be.prefill(token_ids) {
                         Ok(mut logits) => {
                             let ttft_ms = started.elapsed().as_millis() as u64;

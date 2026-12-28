@@ -32,6 +32,22 @@ use cli::models::{
     cmd_stop, cmd_trim, cmd_tune, is_safe_hf_repo, stop_daemon_at_socket,
 };
 
+fn detect_active_gpu_banner() -> (bool, String, u64) {
+    #[cfg(feature = "cuda")]
+    {
+        let gpu = CudaDeviceInfo::detect();
+        if gpu.available {
+            return (true, gpu.name, gpu.free_vram_mb);
+        }
+    }
+    #[cfg(feature = "rocm")]
+    if let Ok(info) = oktin_rocm::device_info() {
+        let free_mb = (info.free_vram_bytes / (1024 * 1024)) as u64;
+        return (true, info.name, free_mb);
+    }
+    (false, "None".to_string(), 0)
+}
+
 fn cmd_up(args: &[String]) {
     let zdr = parse_zdr_policy(args);
     let socket_path = parse_flag_value(args, "--socket")
@@ -158,12 +174,6 @@ fn cmd_up(args: &[String]) {
                     "Backend Probe      : {}",
                     oktin_rocm::backend_status_report()
                 );
-                oktin_log!(
-                    LogLevel::Warn,
-                    "oktin-daemon",
-                    "rocm_dispatch_unwired",
-                    "ROCm daemon dispatch is not yet wired to GPU kernels; running on CPU fallback."
-                );
             }
             "metal" => {
                 println!(
@@ -222,12 +232,18 @@ fn cmd_up(args: &[String]) {
     }
     println!("{}", profile.format_report());
     if device_mode != DeviceMode::Cpu {
-        let gpu = CudaDeviceInfo::detect();
-        let vram = VramBudget::from_info(&gpu, 512);
-        println!(
-            "Execution Device   : {:?} (GPU: {}, usable VRAM: {} MB)",
-            device_mode, gpu.name, vram.usable_vram_mb
-        );
+        let (gpu_avail, gpu_name, usable_vram_mb) = detect_active_gpu_banner();
+        if gpu_avail {
+            println!(
+                "Execution Device   : {:?} (GPU: {}, usable VRAM: {} MB)",
+                device_mode, gpu_name, usable_vram_mb
+            );
+        } else {
+            println!(
+                "Execution Device   : {:?} (no GPU detected — falling back to CPU)",
+                device_mode
+            );
+        }
     } else {
         println!("Execution Device   : Cpu");
     }
@@ -557,6 +573,69 @@ fn cmd_up(args: &[String]) {
                     "CUDA upload failed ({err}); falling back to CPU execution."
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "rocm")]
+    if device_mode != DeviceMode::Cpu
+        && let Some(ref loader) = state.model
+        && state
+            .backend_engine
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_none())
+        && oktin_rocm::device_count() > 0
+    {
+        #[cfg(feature = "cuda")]
+        let cuda_active = state.cuda.engine.lock().ok().is_some_and(|g| g.is_some());
+        #[cfg(not(feature = "cuda"))]
+        let cuda_active = false;
+        if !cuda_active {
+            let t_rocm = std::time::Instant::now();
+            match oktin_daemon::rocm_loader::load_rocm_model(loader.as_ref()) {
+                Ok(model_gpu) => {
+                    let load_ms_f = t_rocm.elapsed().as_secs_f64() * 1000.0;
+                    state
+                        .load_ms
+                        .store(load_ms_f.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    println!(
+                        "ROCm engine ready in {:.0} ms ({} GPU layers)",
+                        load_ms_f,
+                        model_gpu.layers.len()
+                    );
+                    if let Ok(mut bg) = state.backend_engine.lock() {
+                        *bg = Some(Box::new(model_gpu));
+                    }
+                }
+                Err(err) => {
+                    oktin_log!(
+                        LogLevel::Warn,
+                        "oktin-daemon",
+                        "rocm_upload_fallback",
+                        "ROCm load failed ({err}); falling back to CPU execution."
+                    );
+                }
+            }
+        }
+    }
+
+    if device_mode == DeviceMode::Gpu {
+        #[cfg(feature = "cuda")]
+        let cuda_ready = state.cuda.engine.lock().ok().is_some_and(|g| g.is_some());
+        #[cfg(not(feature = "cuda"))]
+        let cuda_ready = false;
+        let backend_ready = state
+            .backend_engine
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
+        if !cuda_ready && !backend_ready {
+            oktin_log!(
+                LogLevel::Warn,
+                "oktin-daemon",
+                "gpu_fallback_to_cpu",
+                "Requested GPU execution, but no compiled GPU runtime loaded the model; running on CPU fallback."
+            );
         }
     }
 
@@ -1318,20 +1397,11 @@ fn cmd_run(args: &[String]) {
     let mut client = if let Some(c) = existing_client {
         c
     } else {
-        let gpu_info = CudaDeviceInfo::detect();
-        let chosen_device = normalized_requested_device.unwrap_or(
-            if gpu_info.available && cfg!(feature = "cuda") {
-                "gpu"
-            } else {
-                "cpu"
-            },
-        );
+        let (gpu_avail, gpu_name, gpu_free_mb) = detect_active_gpu_banner();
+        let chosen_device =
+            normalized_requested_device.unwrap_or(if gpu_avail { "gpu" } else { "cpu" });
         let effective_device = if chosen_device == "auto" {
-            if gpu_info.available && cfg!(feature = "cuda") {
-                "gpu"
-            } else {
-                "cpu"
-            }
+            if gpu_avail { "gpu" } else { "cpu" }
         } else {
             chosen_device
         };
@@ -1357,10 +1427,10 @@ fn cmd_run(args: &[String]) {
                     "run_banner",
                     "v{} {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
                     env!("CARGO_PKG_VERSION"),
-                    gpu_info.name,
+                    gpu_name,
                     effective_device.to_uppercase(),
                     chosen_quant.to_uppercase(),
-                    gpu_info.free_vram_mb,
+                    gpu_free_mb,
                     profile.governor_mode
                 );
             } else {

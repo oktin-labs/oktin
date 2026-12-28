@@ -68,6 +68,21 @@ mod ffi {
             hidden: i32,
             eps: f32,
         ) -> i32;
+        pub fn oktin_hip_swiglu_silu_mul(
+            d_gate: *const f32,
+            d_up: *const f32,
+            d_out: *mut f32,
+            n: i32,
+        ) -> i32;
+        pub fn oktin_hip_add_inplace_f32(d_a: *mut f32, d_b: *const f32, n: i32) -> i32;
+        pub fn oktin_hip_argmax_sample(d_logits: *const f32, n: i32, d_out_idx: *mut u32) -> i32;
+        pub fn oktin_hip_rep_penalty(
+            d_logits: *mut f32,
+            d_recent: *const u32,
+            window_len: i32,
+            vocab_size: i32,
+            penalty: f32,
+        ) -> i32;
     }
 }
 
@@ -558,6 +573,211 @@ impl oktin_backend::ComputeBackend for RocmTransformerModel {
             gpu_layers: self.layers.len(),
             cpu_layers: 0,
         }
+    }
+}
+
+/// Executes live HIP compute kernels against exact CPU reference math.
+///
+/// Returns per-op `(op_name, max_abs_err)` on success, or an explicit [`RocmError`] if
+/// ROCm is not compiled, no AMD device is visible, or any kernel exceeds tolerance (`1e-4`).
+pub fn run_live_hip_parity() -> Result<Vec<(&'static str, f32)>, RocmError> {
+    #[cfg(not(feature = "rocm"))]
+    {
+        Err(RocmError::NotCompiledWithRocm)
+    }
+    #[cfg(feature = "rocm")]
+    {
+        if device_count() == 0 {
+            return Err(RocmError::NoDeviceFound);
+        }
+        let mut results: Vec<(&'static str, f32)> = Vec::new();
+        let max_err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).fold(0.0f32, |acc, (&x, &y)| {
+                if !x.is_finite() || !y.is_finite() {
+                    f32::INFINITY
+                } else {
+                    acc.max((x - y).abs())
+                }
+            })
+        };
+
+        // 1. q4_g64_gemv (out=4, in=64)
+        let out_dim = 4usize;
+        let in_dim = 64usize;
+        let packed = vec![0x98u8; out_dim * (in_dim / 2)];
+        let scales = vec![0.25f32; out_dim];
+        let x: Vec<f32> = (0..in_dim).map(|i| (i as f32) * 0.05 - 1.5).collect();
+        let gpu_gemv = q4_g64_gemv(&packed, &scales, &x, out_dim, in_dim)?;
+        let cpu_gemv: Vec<f32> = (0..out_dim)
+            .map(|row| {
+                let mut gsum = 0.0f32;
+                for p in 0..32 {
+                    let b = packed[row * 32 + p];
+                    let q0 = ((b & 0x0F) as i32 - 8) as f32;
+                    let q1 = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                    gsum += q0 * x[p * 2] + q1 * x[p * 2 + 1];
+                }
+                gsum * scales[row]
+            })
+            .collect();
+        let gemv_err = max_err(&gpu_gemv, &cpu_gemv);
+        if gemv_err > 1e-4 {
+            return Err(RocmError::LoadError(format!(
+                "q4_g64_gemv parity failed: max_abs_err={gemv_err:.3e}"
+            )));
+        }
+        results.push(("q4_g64_gemv", gemv_err));
+
+        // 2. rmsnorm
+        let w: Vec<f32> = (0..in_dim).map(|i| 0.75 + (i % 5) as f32 * 0.1).collect();
+        let eps = 1e-5f32;
+        let gpu_rms = rmsnorm_f32(&x, &w, eps)?;
+        let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / (in_dim as f32);
+        let inv = 1.0f32 / (mean_sq + eps).sqrt();
+        let cpu_rms: Vec<f32> = x.iter().zip(w.iter()).map(|(&a, &b)| a * inv * b).collect();
+        let rms_err = max_err(&gpu_rms, &cpu_rms);
+        if rms_err > 1e-4 {
+            return Err(RocmError::LoadError(format!(
+                "rmsnorm parity failed: max_abs_err={rms_err:.3e}"
+            )));
+        }
+        results.push(("rmsnorm", rms_err));
+
+        let as_bytes = |s: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+        };
+
+        // 3. swiglu_silu_mul
+        let n = 64usize;
+        let gate: Vec<f32> = (0..n).map(|i| (i as f32) * 0.1 - 3.0).collect();
+        let up: Vec<f32> = (0..n).map(|i| 1.0 - (i as f32) * 0.03).collect();
+        let d_g = HipBuf::upload_bytes(as_bytes(&gate))?;
+        let d_u = HipBuf::upload_bytes(as_bytes(&up))?;
+        let d_out = HipBuf::alloc(n * 4)?;
+        let rc = unsafe {
+            ffi::oktin_hip_swiglu_silu_mul(
+                d_g.as_ptr() as *const f32,
+                d_u.as_ptr() as *const f32,
+                d_out.as_ptr() as *mut f32,
+                n as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let sync = unsafe { ffi::oktin_hip_synchronize() };
+        if sync != 0 {
+            return Err(RocmError::KernelError(sync));
+        }
+        let mut gpu_swi = vec![0.0f32; n];
+        d_out.download_f32(&mut gpu_swi)?;
+        let cpu_swi = oktin_backend::math::swiglu_mul(&gate, &up);
+        let swi_err = max_err(&gpu_swi, &cpu_swi);
+        if swi_err > 1e-4 {
+            return Err(RocmError::LoadError(format!(
+                "swiglu_silu_mul parity failed: max_abs_err={swi_err:.3e}"
+            )));
+        }
+        results.push(("swiglu_silu_mul", swi_err));
+
+        // 4. add_inplace_f32
+        let d_a = HipBuf::upload_bytes(as_bytes(&gate))?;
+        let rc = unsafe {
+            ffi::oktin_hip_add_inplace_f32(
+                d_a.as_ptr() as *mut f32,
+                d_u.as_ptr() as *const f32,
+                n as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let sync = unsafe { ffi::oktin_hip_synchronize() };
+        if sync != 0 {
+            return Err(RocmError::KernelError(sync));
+        }
+        let mut gpu_add = vec![0.0f32; n];
+        d_a.download_f32(&mut gpu_add)?;
+        let cpu_add: Vec<f32> = gate.iter().zip(up.iter()).map(|(&a, &b)| a + b).collect();
+        let add_err = max_err(&gpu_add, &cpu_add);
+        if add_err > 1e-4 {
+            return Err(RocmError::LoadError(format!(
+                "add_inplace_f32 parity failed: max_abs_err={add_err:.3e}"
+            )));
+        }
+        results.push(("add_inplace_f32", add_err));
+
+        // 5. argmax_sample
+        let mut logits = vec![-1.0f32; 64];
+        logits[37] = 9.5;
+        let d_l = HipBuf::upload_bytes(as_bytes(&logits))?;
+        let d_idx = HipBuf::alloc(4)?;
+        let rc = unsafe {
+            ffi::oktin_hip_argmax_sample(
+                d_l.as_ptr() as *const f32,
+                logits.len() as i32,
+                d_idx.as_ptr() as *mut u32,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let sync = unsafe { ffi::oktin_hip_synchronize() };
+        if sync != 0 {
+            return Err(RocmError::KernelError(sync));
+        }
+        let mut out_idx = [0u32; 1];
+        let rc = unsafe {
+            ffi::oktin_hip_memcpy_d2h(
+                out_idx.as_mut_ptr() as *mut std::ffi::c_void,
+                d_idx.as_ptr(),
+                4,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        if out_idx[0] != 37 {
+            return Err(RocmError::LoadError(format!(
+                "argmax_sample parity failed: got {}, expected 37",
+                out_idx[0]
+            )));
+        }
+        results.push(("argmax_sample", 0.0));
+
+        // 6. rep_penalty
+        let recent = [37u32];
+        let d_recent = HipBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(recent.as_ptr() as *const u8, 4)
+        })?;
+        let rc = unsafe {
+            ffi::oktin_hip_rep_penalty(
+                d_l.as_ptr() as *mut f32,
+                d_recent.as_ptr() as *const u32,
+                1,
+                logits.len() as i32,
+                1.5,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let sync = unsafe { ffi::oktin_hip_synchronize() };
+        if sync != 0 {
+            return Err(RocmError::KernelError(sync));
+        }
+        let mut gpu_rep = vec![0.0f32; logits.len()];
+        d_l.download_f32(&mut gpu_rep)?;
+        let expected_pen = 9.5f32 / 1.5;
+        let rep_err = (gpu_rep[37] - expected_pen).abs();
+        if !gpu_rep[37].is_finite() || rep_err > 1e-4 {
+            return Err(RocmError::LoadError(format!(
+                "rep_penalty parity failed: max_abs_err={rep_err:.3e}"
+            )));
+        }
+        results.push(("rep_penalty", rep_err));
+
+        Ok(results)
     }
 }
 
