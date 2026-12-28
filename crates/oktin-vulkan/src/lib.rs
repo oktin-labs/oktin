@@ -127,8 +127,12 @@ mod runtime {
         let kv_dim = num_kv_heads * head_dim;
         let per_layer = match mode {
             oktin_protocol::KvMode::Bf16 => seq_len * kv_dim * 4,
-            oktin_protocol::KvMode::Q8 => seq_len * kv_dim * 2 + seq_len * num_kv_heads * 8,
-            oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
+            oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => {
+                seq_len * kv_dim * 2 + seq_len * num_kv_heads * 8
+            }
+            oktin_protocol::KvMode::K8V4
+            | oktin_protocol::KvMode::Turbo
+            | oktin_protocol::KvMode::Affine4 => {
                 seq_len * kv_dim + seq_len * (kv_dim / 2) + seq_len * num_kv_heads * 8
             }
         };

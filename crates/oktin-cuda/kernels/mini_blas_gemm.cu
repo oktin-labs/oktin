@@ -1,14 +1,36 @@
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #include <cuda_bf16.h>
+typedef __nv_bfloat16 mini_bf16_t;
+#else
+#include <cuda_runtime.h>
+#include <stdint.h>
+typedef uint16_t mini_bf16_t;
+#endif
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-// Portable BF16 -> FP32 conversion matching oktin_kernels.cu.
-static __device__ __forceinline__ float mini_blas_bf16_to_f32(__nv_bfloat16 v) {
+// Portable BF16 -> FP32 conversion matching oktin_kernels.cu (sm_61+ safe).
+static __device__ __forceinline__ float mini_blas_bf16_to_f32(mini_bf16_t v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __bfloat162float(v);
 #else
-    uint16_t raw = *reinterpret_cast<const uint16_t*>(&v);
-    return __uint_as_float((uint32_t)raw << 16);
+    return __uint_as_float((uint32_t)v << 16);
+#endif
+}
+
+// Portable signed INT8x4 dot-product helper: hardware __dp4a on Pascal+ (sm_61+),
+// exact software fallback on Maxwell (sm_50/sm_52) and Pascal GP100 (sm_60).
+static __device__ __forceinline__ int mini_blas_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    uint32_t ua = (uint32_t)a;
+    uint32_t ub = (uint32_t)b;
+    int p0 = (int)(int8_t)ua * (int)(int8_t)ub;
+    int p1 = (int)(int8_t)(ua >> 8) * (int)(int8_t)(ub >> 8);
+    int p2 = (int)(int8_t)(ua >> 16) * (int)(int8_t)(ub >> 16);
+    int p3 = (int)(int8_t)(ua >> 24) * (int)(int8_t)(ub >> 24);
+    return (int)((uint32_t)c + (uint32_t)p0 + (uint32_t)p1 + (uint32_t)p2 + (uint32_t)p3);
 #endif
 }
 
@@ -54,7 +76,7 @@ __device__ __forceinline__ void load_x_tile_prefill(
 
 __device__ __forceinline__ void load_w_bf16_tile_prefill(
     float (&w_tile)[PREFILL_BK][PREFILL_BN],
-    const __nv_bfloat16* __restrict__ w_bf16,
+    const mini_bf16_t* __restrict__ w_bf16,
     int n0,
     int k0,
     int N,
@@ -73,7 +95,7 @@ __device__ __forceinline__ void load_w_bf16_tile_prefill(
 }
 
 __global__ void kernel_mini_blas_bf16_prefill_gemm(
-    const __nv_bfloat16* __restrict__ w_bf16,
+    const mini_bf16_t* __restrict__ w_bf16,
     const float* __restrict__ x,
     float* __restrict__ out,
     int M,
@@ -171,7 +193,6 @@ __global__ void kernel_mini_blas_bf16_prefill_gemm(
 // ----------------------------------------------------------------------------
 static constexpr int DP4A_BM = 64;
 static constexpr int DP4A_BN = 64;
-static constexpr int DP4A_BK = 64;
 static constexpr int DP4A_C = 4; // 64 weights / 16 weights per uint2 = 4
 
 __device__ __forceinline__ void load_dp4a_x_tile(
@@ -213,7 +234,7 @@ __device__ __forceinline__ void load_dp4a_w_tile(
     uint2 (&s_w)[DP4A_C][DP4A_BN],
     float (&s_ws)[DP4A_BN],
     const uint2* __restrict__ w_u64,
-    const __nv_bfloat16* __restrict__ w_scales,
+    const mini_bf16_t* __restrict__ w_scales,
     int n0,
     int g,
     int N,
@@ -239,7 +260,7 @@ __device__ __forceinline__ void load_dp4a_w_tile(
 
 __global__ void kernel_mini_blas_q4_dp4a_prefill(
     const uint8_t* __restrict__ w_q4,
-    const __nv_bfloat16* __restrict__ w_scales,
+    const mini_bf16_t* __restrict__ w_scales,
     const int2* __restrict__ x_pairs,
     const float* __restrict__ x_scales,
     const float* __restrict__ x_bias,
@@ -316,10 +337,10 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
                 int w_hi1 = (int)((pw.y >> 4) & 0x0F0F0F0Fu);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    int d = __dp4a(w_lo0, xv[i].x, idot[i][j]);
-                    d = __dp4a(w_hi0, xv[i].y, d);
-                    d = __dp4a(w_lo1, xv[i].z, d);
-                    d = __dp4a(w_hi1, xv[i].w, d);
+                    int d = mini_blas_dp4a(w_lo0, xv[i].x, idot[i][j]);
+                    d = mini_blas_dp4a(w_hi0, xv[i].y, d);
+                    d = mini_blas_dp4a(w_lo1, xv[i].z, d);
+                    d = mini_blas_dp4a(w_hi1, xv[i].w, d);
                     idot[i][j] = d;
                 }
             }
@@ -373,7 +394,8 @@ int oktin_mini_blas_bf16_prefill_gemm(
     float* out,
     int M,
     int N,
-    int K
+    int K,
+    void* stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (!w_bf16 || !x || !out) return (int)cudaErrorInvalidValue;
@@ -381,8 +403,9 @@ int oktin_mini_blas_bf16_prefill_gemm(
         ((unsigned int)N + (unsigned int)PREFILL_BN - 1u) / (unsigned int)PREFILL_BN,
         ((unsigned int)M + (unsigned int)PREFILL_BM - 1u) / (unsigned int)PREFILL_BM
     );
-    kernel_mini_blas_bf16_prefill_gemm<<<grid, 256>>>(
-        (const __nv_bfloat16*)w_bf16,
+    cudaStream_t s = (cudaStream_t)stream;
+    kernel_mini_blas_bf16_prefill_gemm<<<grid, 256, 0, s>>>(
+        (const mini_bf16_t*)w_bf16,
         x,
         out,
         M,
@@ -415,7 +438,7 @@ int oktin_mini_blas_q4_dp4a_prefill(
     );
     kernel_mini_blas_q4_dp4a_prefill<<<grid, 256, 0, (cudaStream_t)stream>>>(
         w_q4,
-        (const __nv_bfloat16*)w_scales_bf16,
+        (const mini_bf16_t*)w_scales_bf16,
         (const int2*)x_pairs,
         x_scales,
         x_bias,

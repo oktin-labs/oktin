@@ -62,7 +62,11 @@ fn test_zdr_canary_zeroize_and_no_disk_leak() {
         decode_tps: 333.3,
         kv_hit_pct: 0.0,
         rss_mb: 16,
+        peak_rss_mb: 18,
         vram_mb: 0,
+        weights_mb: 12.0,
+        kv_cache_mb: 2.0,
+        scratch_mb: 2.0,
         stop_reason: "completed".to_string(),
     };
     oktin_engine::append_run_receipt(&receipt_path, &receipt).expect("append");

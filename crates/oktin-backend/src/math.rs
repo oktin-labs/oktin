@@ -251,9 +251,193 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
     probs[0].0 as u32
 }
 
+/// Normalizes `vec` in-place to unit L2 norm (leaves zero/tiny vectors untouched to avoid NaN).
+pub fn l2_normalize_inplace(vec: &mut [f32]) {
+    let mut sum_sq = 0.0f64;
+    for &v in vec.iter() {
+        if v.is_finite() {
+            let d = v as f64;
+            sum_sq += d * d;
+        }
+    }
+    let norm = sum_sq.sqrt();
+    if norm > 1e-12 && norm.is_finite() {
+        let inv = (1.0 / norm) as f32;
+        for v in vec.iter_mut() {
+            *v = if v.is_finite() { *v * inv } else { 0.0 };
+        }
+    }
+}
+
+/// Applies sigmoid activation stably for binary/reranker logits.
+#[inline]
+pub fn sigmoid_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return if x.is_sign_positive() { 1.0 } else { 0.0 };
+    }
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+/// Computes numerically stable softmax over `logits` in-place.
+pub fn softmax_inplace(logits: &mut [f32]) {
+    if logits.is_empty() {
+        return;
+    }
+    let max_v = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_v.is_finite() {
+        let u = 1.0 / logits.len() as f32;
+        logits.fill(u);
+        return;
+    }
+    let mut sum = 0.0f32;
+    for v in logits.iter_mut() {
+        let e = if v.is_finite() {
+            (*v - max_v).exp()
+        } else {
+            0.0
+        };
+        *v = e;
+        sum += e;
+    }
+    let inv = if sum > 0.0 && sum.is_finite() {
+        1.0 / sum
+    } else {
+        0.0
+    };
+    for v in logits.iter_mut() {
+        *v *= inv;
+    }
+}
+
+/// Pools flat row-major hidden states `[seq_len, hidden]` into a single `[hidden]` vector.
+pub fn pool_hidden_states(
+    hidden: &[f32],
+    seq_len: usize,
+    hidden_dim: usize,
+    pooling: oktin_protocol::PoolingMode,
+    normalize: bool,
+) -> Vec<f32> {
+    if seq_len == 0 || hidden_dim == 0 || hidden.len() < seq_len.saturating_mul(hidden_dim) {
+        return vec![0.0f32; hidden_dim];
+    }
+    let mut out = vec![0.0f32; hidden_dim];
+    match pooling {
+        oktin_protocol::PoolingMode::Cls => {
+            out.copy_from_slice(&hidden[..hidden_dim]);
+        }
+        oktin_protocol::PoolingMode::Last => {
+            let start = (seq_len - 1) * hidden_dim;
+            out.copy_from_slice(&hidden[start..start + hidden_dim]);
+        }
+        oktin_protocol::PoolingMode::Mean => {
+            let inv = 1.0 / (seq_len as f32);
+            for t in 0..seq_len {
+                let row = &hidden[t * hidden_dim..(t + 1) * hidden_dim];
+                for (o, &v) in out.iter_mut().zip(row.iter()) {
+                    *o += v;
+                }
+            }
+            for o in &mut out {
+                *o *= inv;
+            }
+        }
+        oktin_protocol::PoolingMode::WeightedMean => {
+            let n = seq_len as f64;
+            let weight_sum = n * (n + 1.0) * 0.5;
+            let inv = (1.0 / weight_sum.max(1e-12)) as f32;
+            for t in 0..seq_len {
+                let w = (t + 1) as f32;
+                let row = &hidden[t * hidden_dim..(t + 1) * hidden_dim];
+                for (o, &v) in out.iter_mut().zip(row.iter()) {
+                    *o += w * v;
+                }
+            }
+            for o in &mut out {
+                *o *= inv;
+            }
+        }
+    }
+    if normalize {
+        l2_normalize_inplace(&mut out);
+    }
+    out
+}
+
+/// Computes cosine similarity between two equal-length vectors.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xd = x as f64;
+        let yd = y as f64;
+        dot += xd * yd;
+        na += xd * xd;
+        nb += yd * yd;
+    }
+    let denom = (na * nb).sqrt();
+    if denom > 1e-12 && denom.is_finite() {
+        (dot / denom) as f32
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pooling_and_normalization_math() {
+        let hidden = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]; // seq_len=3, hidden_dim=2
+        let cls = pool_hidden_states(&hidden, 3, 2, oktin_protocol::PoolingMode::Cls, false);
+        assert_eq!(cls, vec![1.0, 2.0]);
+        let last = pool_hidden_states(&hidden, 3, 2, oktin_protocol::PoolingMode::Last, false);
+        assert_eq!(last, vec![5.0, 6.0]);
+        let mean = pool_hidden_states(&hidden, 3, 2, oktin_protocol::PoolingMode::Mean, false);
+        assert_eq!(mean, vec![3.0, 4.0]);
+        let wmean = pool_hidden_states(
+            &hidden,
+            3,
+            2,
+            oktin_protocol::PoolingMode::WeightedMean,
+            false,
+        );
+        // weights 1,2,3 (sum 6): (1*1+2*3+3*5)/6 = 22/6, (1*2+2*4+3*6)/6 = 28/6
+        assert!((wmean[0] - 22.0 / 6.0).abs() < 1e-5);
+        assert!((wmean[1] - 28.0 / 6.0).abs() < 1e-5);
+
+        let normed = pool_hidden_states(&hidden, 3, 2, oktin_protocol::PoolingMode::Mean, true);
+        let norm: f32 = normed.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+        assert!((cosine_similarity(&normed, &normed) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_sigmoid_and_softmax_stability() {
+        assert!((sigmoid_f32(0.0) - 0.5).abs() < 1e-6);
+        assert_eq!(sigmoid_f32(f32::INFINITY), 1.0);
+        assert_eq!(sigmoid_f32(f32::NEG_INFINITY), 0.0);
+        assert!((sigmoid_f32(-100.0)).abs() < 1e-6);
+
+        let mut logits = vec![1000.0f32, 1001.0, 1002.0];
+        softmax_inplace(&mut logits);
+        let sum: f32 = logits.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        assert!(logits[2] > logits[1] && logits[1] > logits[0]);
+    }
 
     #[test]
     fn test_rope_norm_preserving_and_guards() {

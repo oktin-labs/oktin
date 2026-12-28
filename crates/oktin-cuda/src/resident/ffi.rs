@@ -228,6 +228,7 @@ unsafe extern "C" {
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,
+        rotary_dim: i32,
         d_params: *const i32,
     ) -> i32;
     pub(super) fn oktin_argmax_fast(
@@ -289,6 +290,7 @@ unsafe extern "C" {
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,
+        rotary_dim: i32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_bf16_batch(
         d_q: *const f32,
@@ -326,6 +328,7 @@ unsafe extern "C" {
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,
+        rotary_dim: i32,
         d_params: *const i32,
     ) -> i32;
     pub(super) fn oktin_rope_kv_append_q8_batch(
@@ -342,6 +345,7 @@ unsafe extern "C" {
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,
+        rotary_dim: i32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_q8_g(
         d_q: *const f32,
@@ -382,6 +386,7 @@ unsafe extern "C" {
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,
+        rotary_dim: i32,
         d_params: *const i32,
     ) -> i32;
     pub(super) fn oktin_rope_kv_append_k8v4_batch(
@@ -398,6 +403,7 @@ unsafe extern "C" {
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,
+        rotary_dim: i32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_k8v4_g(
         d_q: *const f32,
@@ -462,4 +468,38 @@ unsafe extern "C" {
         head_dim: i32,
         seed: u64,
     ) -> i32;
+    pub fn oktin_geglu_tanh_mul(
+        d_gate: *const f32,
+        d_up: *const f32,
+        d_out: *mut f32,
+        n: i32,
+    ) -> i32;
+    pub fn oktin_scale_inplace_f32(d_x: *mut f32, scale: f32, n: i32) -> i32;
+    pub fn oktin_logit_softcap_f32(d_logits: *mut f32, cap: f32, n: i32) -> i32;
+    pub fn oktin_cuda_set_device(dev: i32) -> i32;
+    pub fn oktin_cuda_get_device(dev: *mut i32) -> i32;
+    pub fn oktin_cuda_mem_info_device(dev: i32, free_b: *mut usize, total_b: *mut usize) -> i32;
+    pub fn oktin_cuda_device_props(
+        dev: i32,
+        name_buf: *mut u8,
+        name_len: usize,
+        major: *mut i32,
+        minor: *mut i32,
+    ) -> i32;
+    pub fn oktin_cuda_can_access_peer(dev: i32, peer: i32, can_access: *mut i32) -> i32;
+    pub fn oktin_cuda_enable_peer_access(peer: i32) -> i32;
+    pub fn oktin_cuda_memcpy_peer_async(
+        dst: *mut c_void,
+        dst_dev: i32,
+        src: *const c_void,
+        src_dev: i32,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn oktin_cuda_event_create(out_event: *mut *mut c_void) -> i32;
+    pub fn oktin_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn oktin_cuda_stream_wait_event(stream: *mut c_void, event: *mut c_void) -> i32;
+    pub fn oktin_cuda_event_destroy(event: *mut c_void) -> i32;
+    pub fn oktin_cuda_malloc_host(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
+    pub fn oktin_cuda_free_host(ptr: *mut c_void) -> i32;
 }

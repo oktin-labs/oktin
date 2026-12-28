@@ -131,6 +131,45 @@ pub trait ComputeBackend: Send + Sync {
         &CanonicalOp::ALL
     }
 
+    /// Returns which model capabilities this backend advertises (default: text generation).
+    fn supported_capabilities(&self) -> Vec<oktin_protocol::ModelCapability> {
+        vec![oktin_protocol::ModelCapability::TextGeneration]
+    }
+
+    /// Optional final-layer hidden-state extraction without `lm_head` projection.
+    /// Returns `(hidden_flat, seq_len, hidden_dim)`.
+    fn forward_hidden(
+        &mut self,
+        _tokens: &[u32],
+        _causal: bool,
+    ) -> Result<(Vec<f32>, usize, usize), EngineError> {
+        Err(EngineError::new(
+            "unsupported_capability",
+            "hidden-state extraction is not implemented for this backend",
+        ))
+    }
+
+    /// Optional dense vector embedding using `forward_hidden` + canonical pooling/normalization.
+    fn embed(
+        &mut self,
+        tokens: &[u32],
+        pooling: oktin_protocol::PoolingMode,
+        normalize: bool,
+    ) -> Result<Vec<f32>, EngineError> {
+        let (hidden, seq_len, hidden_dim) = self.forward_hidden(tokens, true)?;
+        Ok(math::pool_hidden_states(
+            &hidden, seq_len, hidden_dim, pooling, normalize,
+        ))
+    }
+
+    /// Optional sequence scoring / classification logits.
+    fn score_sequence(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        Err(EngineError::new(
+            "unsupported_capability",
+            "sequence scoring is not implemented for this backend",
+        ))
+    }
+
     /// Optional batched FP32 GEMM (`out[m, n] = sum_k a[m, k] * b[n, k]`) with a deterministic
     /// CPU fallback so backends without a native batched GEMM remain 100% functional.
     ///

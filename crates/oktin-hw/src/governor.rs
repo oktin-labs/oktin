@@ -44,6 +44,76 @@ impl fmt::Display for GovernorMode {
     }
 }
 
+/// User-selectable OOM/memory guard tier (inspired by oMLX memory-guard profiles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryGuardTier {
+    /// Conservative headroom: caps hot AI RAM to ~60% of available (keeps OS/desktop responsive).
+    Safe,
+    /// Default balanced headroom: caps hot AI RAM to ~75% of available.
+    #[default]
+    Balanced,
+    /// Maximum capacity: caps hot AI RAM to ~90% of available (min 512 MB safety floor).
+    Aggressive,
+}
+
+impl MemoryGuardTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Balanced => "balanced",
+            Self::Aggressive => "aggressive",
+        }
+    }
+}
+
+/// Parses `--memory-guard <safe|balanced|aggressive|NG>` (e.g. `safe`, `aggressive`, `12` / `12g` / `12gb`).
+pub fn parse_memory_guard(raw: &str) -> Option<(MemoryGuardTier, Option<u64>)> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "safe" => Some((MemoryGuardTier::Safe, None)),
+        "balanced" | "default" => Some((MemoryGuardTier::Balanced, None)),
+        "aggressive" | "max" => Some((MemoryGuardTier::Aggressive, None)),
+        _ => {
+            let num = s
+                .strip_suffix("gb")
+                .or_else(|| s.strip_suffix('g'))
+                .unwrap_or(&s);
+            let gb = num.parse::<u64>().ok()?;
+            if gb == 0 {
+                return None;
+            }
+            Some((MemoryGuardTier::Balanced, Some(gb.saturating_mul(1024))))
+        }
+    }
+}
+
+/// Computes effective hot RAM budget (MB) enforcing OOM safety floor and optional explicit cap.
+pub fn apply_memory_guard(
+    total_mb: u64,
+    avail_mb: u64,
+    tier: MemoryGuardTier,
+    cap_mb: Option<u64>,
+) -> u64 {
+    let floor_mb = match tier {
+        MemoryGuardTier::Safe => 2048,
+        MemoryGuardTier::Balanced => 1024,
+        MemoryGuardTier::Aggressive => 512,
+    };
+    let pct = match tier {
+        MemoryGuardTier::Safe => 60,
+        MemoryGuardTier::Balanced => 75,
+        MemoryGuardTier::Aggressive => 90,
+    };
+    let base = avail_mb.min(total_mb);
+    let safe_avail = base.saturating_sub(floor_mb);
+    let tier_budget = (base.saturating_mul(pct) / 100).min(safe_avail);
+    let guarded = match cap_mb {
+        Some(cap) => tier_budget.min(cap),
+        None => tier_budget,
+    };
+    guarded.max(if base > 256 { 256 } else { base })
+}
+
 pub use oktin_protocol::TrimLevel;
 
 /// Parsed Linux Pressure Stall Information (PSI) reading from `/proc/pressure/*`.
@@ -727,5 +797,36 @@ full avg10=2.75 avg60=0.50 avg300=0.10 total=4567
         );
         assert_eq!(critical.prefill_chunk, 32);
         assert!(critical.yield_ms >= 1);
+    }
+
+    #[test]
+    fn test_memory_guard_tiers_and_caps() {
+        assert_eq!(
+            parse_memory_guard("safe"),
+            Some((MemoryGuardTier::Safe, None))
+        );
+        assert_eq!(
+            parse_memory_guard("balanced"),
+            Some((MemoryGuardTier::Balanced, None))
+        );
+        assert_eq!(
+            parse_memory_guard("aggressive"),
+            Some((MemoryGuardTier::Aggressive, None))
+        );
+        assert_eq!(
+            parse_memory_guard("12gb"),
+            Some((MemoryGuardTier::Balanced, Some(12 * 1024)))
+        );
+        assert_eq!(parse_memory_guard("0g"), None);
+        assert_eq!(parse_memory_guard("bogus"), None);
+
+        let safe = apply_memory_guard(16_384, 14_000, MemoryGuardTier::Safe, None);
+        let bal = apply_memory_guard(16_384, 14_000, MemoryGuardTier::Balanced, None);
+        let agg = apply_memory_guard(16_384, 14_000, MemoryGuardTier::Aggressive, None);
+        assert!(safe < bal && bal < agg);
+        assert_eq!(
+            apply_memory_guard(16_384, 14_000, MemoryGuardTier::Aggressive, Some(4096)),
+            4096
+        );
     }
 }

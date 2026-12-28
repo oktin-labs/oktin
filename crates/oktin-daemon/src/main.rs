@@ -9,10 +9,10 @@ use oktin_loader::open_model_auto;
 use oktin_protocol::{LogLevel, clean_debug_tags, oktin_log};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,8 @@ use cli::zdr::cmd_zdr;
 
 use cli::doctor::{cmd_doctor, cmd_profile, parse_zdr_policy};
 use cli::models::{
-    cmd_calibrate, cmd_eval_kl, cmd_list, cmd_ps, cmd_pull, cmd_rm, cmd_show, cmd_stop, cmd_trim,
-    cmd_tune, is_safe_hf_repo,
+    cmd_calibrate, cmd_eval_kl, cmd_inspect, cmd_list, cmd_ps, cmd_pull, cmd_rm, cmd_show,
+    cmd_stop, cmd_trim, cmd_tune, is_safe_hf_repo, stop_daemon_at_socket,
 };
 
 fn cmd_up(args: &[String]) {
@@ -42,9 +42,26 @@ fn cmd_up(args: &[String]) {
         unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
     }
     let model_path = parse_flag_value(args, "--model").map(PathBuf::from);
-    let device_mode = parse_flag_value(args, "--device")
-        .map(|s| DeviceMode::parse(&s))
-        .unwrap_or(DeviceMode::Cpu);
+    #[cfg_attr(not(feature = "cuda"), allow(unused_assignments))]
+    let mut device_mode = match parse_flag_value(args, "--device") {
+        Some(raw) => match oktin_daemon::normalize_device_label(&raw) {
+            Some(_) => DeviceMode::parse(&raw),
+            None => {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "invalid_device",
+                    "Unsupported --device value {raw:?}. Valid options: auto, cpu, gpu, cuda, hybrid."
+                );
+                process::exit(1);
+            }
+        },
+        None => DeviceMode::Cpu,
+    };
+    #[cfg(not(feature = "cuda"))]
+    {
+        device_mode = DeviceMode::Cpu;
+    }
     let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
     let Some(mut quant_policy) = oktin_core::cpu_engine::CpuQuantPolicy::parse(&quant_mode) else {
         oktin_log!(
@@ -55,6 +72,7 @@ fn cmd_up(args: &[String]) {
         );
         process::exit(1);
     };
+    #[cfg(feature = "cuda")]
     let use_q4 = !matches!(quant_policy, oktin_core::cpu_engine::CpuQuantPolicy::Bf16);
     #[cfg(feature = "cuda")]
     if device_mode != DeviceMode::Cpu {
@@ -140,6 +158,12 @@ fn cmd_up(args: &[String]) {
                     "Backend Probe      : {}",
                     oktin_rocm::backend_status_report()
                 );
+                oktin_log!(
+                    LogLevel::Warn,
+                    "oktin-daemon",
+                    "rocm_dispatch_unwired",
+                    "ROCm daemon dispatch is not yet wired to GPU kernels; running on CPU fallback."
+                );
             }
             "metal" => {
                 println!(
@@ -150,19 +174,48 @@ fn cmd_up(args: &[String]) {
             _ => {}
         }
     }
-    let profile = HardwareProfile::detect();
+    let mut profile = HardwareProfile::detect();
+    if let Some(ref mg_raw) = parse_flag_value(args, "--memory-guard") {
+        if let Some((tier, cap_mb)) = oktin_hw::governor::parse_memory_guard(mg_raw) {
+            let guarded_mb = oktin_hw::governor::apply_memory_guard(
+                profile.memory.total_mb,
+                profile.memory.available_mb,
+                tier,
+                cap_mb,
+            );
+            profile.budget.hot_ram_budget_mb = guarded_mb;
+            println!(
+                "Memory Guard       : {} (cap={:?} MB -> hot RAM budget {} MB)",
+                tier.as_str(),
+                cap_mb,
+                guarded_mb
+            );
+        } else {
+            oktin_log!(
+                LogLevel::Warn,
+                "oktin-daemon",
+                "invalid_memory_guard",
+                "Ignoring invalid --memory-guard '{mg_raw}'; expected safe|balanced|aggressive|<N>g."
+            );
+        }
+    }
     #[cfg(feature = "cuda")]
     if explicit_kv_quant.is_none() {
         let pool_mb = if device_mode != DeviceMode::Cpu {
             let gpu = CudaDeviceInfo::detect();
-            VramBudget::from_info(&gpu, 512).usable_vram_mb
+            let usable = VramBudget::from_info(&gpu, 512).usable_vram_mb;
+            if usable > 0 {
+                usable
+            } else {
+                gpu.total_vram_mb
+            }
         } else {
             profile.budget.hot_ram_budget_mb
         };
-        if pool_mb > 0 && pool_mb < 6144 {
-            kv_quant = oktin_protocol::KvMode::K8V4;
+        if pool_mb < 6144 {
+            kv_quant = oktin_protocol::KvMode::Q8;
             println!(
-                "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant k8v4",
+                "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant q8",
                 pool_mb
             );
         }
@@ -230,7 +283,6 @@ fn cmd_up(args: &[String]) {
     let _ = state.batch_scheduler.stats();
 
     if device_mode == DeviceMode::Cpu
-        && use_q4
         && let Some(ref loader) = state.model
     {
         if matches!(
@@ -266,15 +318,29 @@ fn cmd_up(args: &[String]) {
         }
         let label = quant_policy.label();
         println!("Quantizing model weights to CPU {label} (max_seq=2048)...");
-        match oktin_core::CpuResidentEngine::load_with_policy(loader.as_ref(), 2048, quant_policy) {
+        let t_cpu_load = std::time::Instant::now();
+        match oktin_core::CpuResidentEngine::load_with_policy_budget(
+            loader.as_ref(),
+            2048,
+            quant_policy,
+            Some(state.profile.budget.hot_ram_budget_mb),
+            !zdr.allow_kv_spill,
+        ) {
             Ok(mut ce) => {
+                let cpu_load_ms = t_cpu_load.elapsed().as_secs_f64() * 1000.0;
+                state
+                    .load_ms
+                    .store(cpu_load_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 if use_turbo_kv {
                     ce.set_turbo_kv(true);
-                    println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT over k8v4)");
+                    println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT rotated i8 KV)");
+                }
+                if !zdr.allow_kv_spill {
+                    ce.set_zdr_strict(true);
                 }
                 let mb = ce.memory_bytes() / (1024 * 1024);
                 println!(
-                    "CPU {label} engine ready: {mb} MiB RAM ({} threads, {} layers)",
+                    "CPU {label} engine ready in {cpu_load_ms:.0} ms: {mb} MiB RAM ({} threads, {} layers)",
                     oktin_core::cpu_engine::cpu_threads(),
                     ce.layers.len()
                 );
@@ -337,10 +403,12 @@ fn cmd_up(args: &[String]) {
             let weights_per_layer =
                 (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
             let kv_per_layer = match kv_quant {
-                oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
-                    (3 * (max_seq as u64) * kv_dim) / 2
+                oktin_protocol::KvMode::K8V4
+                | oktin_protocol::KvMode::Turbo
+                | oktin_protocol::KvMode::Affine4 => (3 * (max_seq as u64) * kv_dim) / 2,
+                oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => {
+                    2 * (max_seq as u64) * kv_dim
                 }
-                oktin_protocol::KvMode::Q8 => 2 * (max_seq as u64) * kv_dim,
                 oktin_protocol::KvMode::Bf16 => 4 * (max_seq as u64) * kv_dim,
             };
             let has_untied_lm_head = loader
@@ -353,17 +421,42 @@ fn cmd_up(args: &[String]) {
             let vram = VramBudget::from_info_with_rounding(&gpu_info, base_embed_mb);
             let mb_per_layer = ((weights_per_layer + kv_per_layer) / (1024 * 1024)).max(1);
             let (auto_gpu, _) = vram.plan_layer_offload_guarded(total_layers, mb_per_layer);
-            if device_mode == DeviceMode::Gpu && auto_gpu >= total_layers {
+            let layer_bytes = weights_per_layer.saturating_add(kv_per_layer);
+            let layer_costs = vec![
+                oktin_scheduler::hybrid_dp::LayerCost {
+                    cpu_ms: 1.0,
+                    gpu_ms: 0.25,
+                    transfer_ms: 0.25,
+                    overlap_window_ms: 0.0,
+                    weight_bytes: layer_bytes,
+                };
+                total_layers
+            ];
+            let usable_vram_bytes = vram.usable_vram_mb.saturating_mul(1024 * 1024);
+            let decode_placement = oktin_scheduler::hybrid_dp::plan_stage_placement(
+                &layer_costs,
+                oktin_scheduler::hybrid_dp::ExecStage::Decode,
+                usable_vram_bytes,
+                false,
+            );
+            let dp_gpu = decode_placement
+                .iter()
+                .filter(|p| matches!(p, oktin_scheduler::hybrid_dp::LayerPlacement::Gpu { .. }))
+                .count();
+            // Keep VramBudget rounding guard as a hard upper bound on GPU layers.
+            let planned_gpu = auto_gpu.min(dp_gpu);
+            if device_mode == DeviceMode::Gpu && planned_gpu >= total_layers {
                 None
             } else {
                 if device_mode == DeviceMode::Gpu {
+                    device_mode = DeviceMode::Hybrid;
                     println!(
-                        "Auto-hybrid: full model exceeds usable VRAM ({} MiB); offloading {auto_gpu}/{total_layers} layers to GPU and {} to CPU.",
+                        "Auto-hybrid: full model exceeds usable VRAM ({} MiB); offloading {planned_gpu}/{total_layers} layers to GPU (dp={dp_gpu}, guarded={auto_gpu}) and {} to CPU.",
                         vram.usable_vram_mb,
-                        total_layers.saturating_sub(auto_gpu)
+                        total_layers.saturating_sub(planned_gpu)
                     );
                 }
-                Some(gpu_layer_override.unwrap_or(auto_gpu.min(total_layers)))
+                Some(gpu_layer_override.unwrap_or(planned_gpu.min(total_layers)))
             }
         } else {
             gpu_layer_override
@@ -388,7 +481,11 @@ fn cmd_up(args: &[String]) {
             cache_tag,
         ) {
             Ok(ce) => {
-                let load_ms = t_load.elapsed().as_millis();
+                let load_ms_f = t_load.elapsed().as_secs_f64() * 1000.0;
+                let load_ms = load_ms_f as u128;
+                state
+                    .load_ms
+                    .store(load_ms_f.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 let vram_mb = ce.total_vram_bytes() / (1024 * 1024);
                 let kv_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
                 println!(
@@ -452,6 +549,7 @@ fn cmd_up(args: &[String]) {
                 }
             }
             Err(err) => {
+                device_mode = DeviceMode::Cpu;
                 oktin_log!(
                     LogLevel::Warn,
                     "oktin-daemon",
@@ -476,12 +574,24 @@ fn cmd_up(args: &[String]) {
         }
     };
 
+    let pid_path = oktin_daemon::daemon_pid_path(server.path());
+    let device_path = oktin_daemon::daemon_device_path(server.path());
+    let device_label = match device_mode {
+        DeviceMode::Cpu => "cpu",
+        DeviceMode::Gpu => "gpu",
+        DeviceMode::Hybrid => "hybrid",
+    };
+    let _ = oktin_daemon::write_sidecar_private(&pid_path, &process::id().to_string());
+    let _ = oktin_daemon::write_sidecar_private(&device_path, device_label);
+
     println!(
         "Oktin daemon listening on UDS {} (mode 0600, no TCP ports)",
         server.path().display()
     );
 
     if let Err(err) = serve_server(server, state) {
+        let _ = fs::remove_file(&pid_path);
+        let _ = fs::remove_file(&device_path);
         oktin_log!(
             LogLevel::Error,
             "oktin-daemon",
@@ -490,6 +600,8 @@ fn cmd_up(args: &[String]) {
         );
         process::exit(1);
     }
+    let _ = fs::remove_file(&pid_path);
+    let _ = fs::remove_file(&device_path);
 }
 
 fn cmd_status(args: &[String]) {
@@ -516,6 +628,7 @@ fn cmd_status(args: &[String]) {
         method: Method::Ping,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     });
     if let Ok(Some(line)) = client.read_line() {
@@ -527,6 +640,7 @@ fn cmd_status(args: &[String]) {
         method: Method::ModelsList,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     });
     if let Ok(Some(line)) = client.read_line() {
@@ -538,6 +652,7 @@ fn cmd_status(args: &[String]) {
         method: Method::GovernorStatus,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     });
     if let Ok(Some(line)) = client.read_line() {
@@ -586,6 +701,7 @@ fn cmd_mode(args: &[String]) {
             method: Method::ModeSet,
             model: None,
             prompt: Some(m.to_string()),
+            system: None,
             target_id: None,
         }
     } else {
@@ -594,6 +710,7 @@ fn cmd_mode(args: &[String]) {
             method: Method::GovernorStatus,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         }
     };
@@ -613,6 +730,83 @@ fn cmd_mode(args: &[String]) {
             process::exit(1);
         }
     }
+}
+
+fn resolve_task_device(flag_args: &[String], model_arg: &str) -> &'static str {
+    let dev_raw = parse_flag_value(flag_args, "--device").unwrap_or_else(|| "auto".to_string());
+    match oktin_daemon::normalize_device_label(&dev_raw) {
+        Some("auto") => {
+            let is_encoder = resolve_model_file(model_arg)
+                .and_then(|p| oktin_loader::open_model_auto(&p).ok())
+                .is_some_and(|m| {
+                    oktin_loader::arch::ModelArch::from_model_type(&m.metadata().model_type)
+                        .is_encoder_only()
+                });
+            if !is_encoder && CudaDeviceInfo::detect().available && cfg!(feature = "cuda") {
+                "gpu"
+            } else {
+                "cpu"
+            }
+        }
+        Some(norm) => norm,
+        None => {
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "invalid_device",
+                "Unsupported --device value {dev_raw:?}. Valid options: auto, cpu, gpu, cuda, hybrid."
+            );
+            process::exit(1);
+        }
+    }
+}
+
+/// Connects to an existing daemon only when both the loaded model and required device match;
+/// otherwise stops the mismatched daemon and starts one with `(model_arg, device_opt, quant_opt)`.
+fn ensure_daemon_for_task(
+    socket_path: &Path,
+    model_arg: &str,
+    device_opt: &str,
+    quant_opt: &str,
+) -> Result<IpcClient, String> {
+    if let Ok(mut c) = IpcClient::connect_at(socket_path) {
+        let mut matches_model = false;
+        if c.send_request(&Request {
+            id: "task-check-model".to_string(),
+            method: Method::ModelsList,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        })
+        .is_ok()
+            && let Ok(Some(line)) = c.read_line()
+        {
+            let models_slice = line
+                .find("\"models\":")
+                .map(|i| &line[i..])
+                .unwrap_or(&line);
+            if let Some(loaded) = extract_json_string(models_slice, "id")
+                && loaded.eq_ignore_ascii_case(model_arg)
+            {
+                matches_model = true;
+            }
+        }
+        let req_dev = oktin_daemon::normalize_device_label(device_opt).unwrap_or("cpu");
+        let device_path = oktin_daemon::daemon_device_path(socket_path);
+        let matches_device = oktin_daemon::read_sidecar_bounded(&device_path, 64)
+            .and_then(|s| oktin_daemon::normalize_device_label(&s))
+            .map(|active| active == req_dev || (req_dev == "gpu" && active == "hybrid"))
+            .unwrap_or(false);
+        if matches_model && matches_device {
+            return Ok(c);
+        }
+        drop(c);
+        let _ = stop_daemon_at_socket(socket_path);
+        #[cfg(windows)]
+        thread::sleep(Duration::from_millis(250));
+    }
+    ensure_daemon_running(socket_path, model_arg, device_opt, quant_opt)
 }
 
 fn ensure_daemon_running(
@@ -636,7 +830,7 @@ fn ensure_daemon_running(
         .arg(quant_opt)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     if let Some(resolved) = resolve_model_file(model_arg) {
         cmd.arg("--model").arg(resolved);
@@ -651,6 +845,31 @@ fn ensure_daemon_running(
         .spawn()
         .map_err(|e| format!("failed to auto-spawn oktin daemon: {e}"))?;
 
+    // Retain the daemon's last stderr lines so an early exit (e.g. an unsupported
+    // model architecture) surfaces its actual error instead of only an exit status.
+    let stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let tail = Arc::clone(&stderr_tail);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut buf) = tail.lock() {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.len() > 4096 {
+                                let excess = buf.len() - 4096;
+                                buf.drain(..excess);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
     let timeout_secs: u64 = env::var("OKTIN_DAEMON_START_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -661,9 +880,21 @@ fn ensure_daemon_running(
             return Ok(client);
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!(
-                "oktin daemon exited early with status {status} while loading '{model_arg}'"
-            ));
+            // Give the stderr reader a moment to drain the pipe after process exit.
+            thread::sleep(Duration::from_millis(20));
+            let details = stderr_tail
+                .lock()
+                .ok()
+                .map(|buf| String::from_utf8_lossy(&buf).trim().to_string())
+                .filter(|s| !s.is_empty());
+            return Err(match details {
+                Some(details) => format!(
+                    "oktin daemon exited early with status {status} while loading '{model_arg}': {details}"
+                ),
+                None => format!(
+                    "oktin daemon exited early with status {status} while loading '{model_arg}'"
+                ),
+            });
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -674,44 +905,210 @@ fn ensure_daemon_running(
     ))
 }
 
-fn stream_prompt(client: &mut IpcClient, req_id: &str, model: &str, prompt: &str) -> bool {
+#[derive(Clone, Copy, Default)]
+struct RunOutputOpts<'a> {
+    quiet: bool,
+    json_stream: bool,
+    system: Option<&'a str>,
+}
+
+fn write_stdout_or_broken_pipe(data: &str) -> bool {
+    let mut out = io::stdout().lock();
+    if let Err(err) = out.write_all(data.as_bytes()).and_then(|()| out.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return false;
+        }
+        return false;
+    }
+    true
+}
+
+fn emit_parsed_event(ev: oktin_protocol::structured::ParsedEvent, json_stream: bool) -> bool {
+    use oktin_protocol::structured::ParsedEvent;
+    if json_stream {
+        let line = match ev {
+            ParsedEvent::Content(text) => format!(
+                "{{\"event\":\"delta\",\"text\":\"{}\"}}\n",
+                oktin_ipc::escape_json(&text)
+            ),
+            ParsedEvent::Reasoning(text) => format!(
+                "{{\"event\":\"reasoning\",\"text\":\"{}\"}}\n",
+                oktin_ipc::escape_json(&text)
+            ),
+            ParsedEvent::ToolCall {
+                id,
+                name,
+                arguments,
+            } => format!(
+                "{{\"event\":\"tool_call\",\"id\":\"{}\",\"name\":\"{}\",\"arguments\":{}}}\n",
+                oktin_ipc::escape_json(&id),
+                oktin_ipc::escape_json(&name),
+                if arguments.starts_with('{') || arguments.starts_with('[') {
+                    arguments
+                } else {
+                    format!("\"{}\"", oktin_ipc::escape_json(&arguments))
+                }
+            ),
+        };
+        write_stdout_or_broken_pipe(&line)
+    } else {
+        match ev {
+            ParsedEvent::Content(text) => write_stdout_or_broken_pipe(&text),
+            ParsedEvent::Reasoning(text) => write_stdout_or_broken_pipe(&text),
+            ParsedEvent::ToolCall {
+                name, arguments, ..
+            } => write_stdout_or_broken_pipe(&format!(
+                "<tool_call>{{\"name\":\"{name}\",\"arguments\":{arguments}}}</tool_call>"
+            )),
+        }
+    }
+}
+
+fn stream_prompt(
+    client: &mut IpcClient,
+    req_id: &str,
+    model: &str,
+    prompt: &str,
+    opts: RunOutputOpts<'_>,
+) -> bool {
     if let Err(err) = client.send_request(&Request {
         id: req_id.to_string(),
         method: Method::InferStream,
         model: Some(model.to_string()),
         prompt: Some(prompt.to_string()),
+        system: opts.system.map(str::to_string),
         target_id: None,
     }) {
-        oktin_log!(
-            LogLevel::Error,
-            "oktin-cli",
-            "infer_send_failed",
-            "Failed to send request: {err}"
-        );
+        if opts.json_stream {
+            let _ = write_stdout_or_broken_pipe(&format!(
+                "{{\"event\":\"error\",\"code\":\"infer_send_failed\",\"message\":\"{}\"}}\n",
+                oktin_ipc::escape_json(&err.to_string())
+            ));
+        } else {
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "infer_send_failed",
+                "Failed to send request: {err}"
+            );
+        }
         return false;
     }
 
-    let mut first_delta = true;
+    let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
+    let mut tag_buf = String::new();
+    const JSON_STOP_TAGS: &[&str] = &[
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<|eot_id|>",
+    ];
+    const PLAIN_STRIP_TAGS: &[&str] = &[
+        "<think>",
+        "</think>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<|eot_id|>",
+    ];
+    let strip_streaming =
+        |buf: &mut String, incoming: &str, tags: &[&str], flush: bool| -> String {
+            buf.push_str(incoming);
+            loop {
+                let mut changed = false;
+                for tag in tags {
+                    if buf.contains(tag) {
+                        *buf = buf.replace(tag, "");
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if flush {
+                return std::mem::take(buf);
+            }
+            // Hold back the longest trailing suffix that is a proper prefix of any strip tag.
+            let mut hold = 0usize;
+            for tag in tags {
+                let max_check = buf.len().min(tag.len().saturating_sub(1));
+                for len in (1..=max_check).rev() {
+                    if buf.is_char_boundary(buf.len() - len)
+                        && tag.starts_with(&buf[buf.len() - len..])
+                    {
+                        hold = hold.max(len);
+                        break;
+                    }
+                }
+            }
+            let emit_len = buf.len().saturating_sub(hold);
+            let emit = buf[..emit_len].to_string();
+            buf.drain(..emit_len);
+            emit
+        };
     while let Ok(Some(line)) = client.read_line() {
         match extract_json_string(&line, "event").as_deref() {
             Some("delta") => {
                 if let Some(text) = extract_json_string(&line, "text") {
-                    let cleaned = if first_delta {
-                        first_delta = false;
-                        clean_debug_tags(&text)
+                    if opts.json_stream {
+                        // Preserve <think>, </think>, <tool_call>, and [TOOL_CALLS] tags so
+                        // StructuredStreamParser separates reasoning and tool calls accurately,
+                        // while stripping model stop tags across delta boundaries.
+                        let cleaned = strip_streaming(&mut tag_buf, &text, JSON_STOP_TAGS, false);
+                        if !cleaned.is_empty() {
+                            for ev in parser.push(&cleaned) {
+                                if !emit_parsed_event(ev, true) {
+                                    return true;
+                                }
+                            }
+                        }
                     } else {
-                        text
-                    };
-                    print!("{cleaned}");
-                    let _ = io::stdout().flush();
+                        let cleaned = strip_streaming(&mut tag_buf, &text, PLAIN_STRIP_TAGS, false);
+                        if !cleaned.is_empty() && !write_stdout_or_broken_pipe(&cleaned) {
+                            return true;
+                        }
+                    }
                 }
             }
             Some("done") => {
-                println!();
+                if opts.json_stream {
+                    let tail = strip_streaming(&mut tag_buf, "", JSON_STOP_TAGS, true);
+                    if !tail.is_empty() {
+                        for ev in parser.push(&tail) {
+                            if !emit_parsed_event(ev, true) {
+                                return true;
+                            }
+                        }
+                    }
+                    for ev in parser.finish() {
+                        if !emit_parsed_event(ev, true) {
+                            return true;
+                        }
+                    }
+                    let _ = write_stdout_or_broken_pipe(&format!("{line}\n"));
+                } else {
+                    let tail = clean_debug_tags(&strip_streaming(
+                        &mut tag_buf,
+                        "",
+                        PLAIN_STRIP_TAGS,
+                        true,
+                    ));
+                    if !tail.is_empty() {
+                        let _ = write_stdout_or_broken_pipe(&tail);
+                    }
+                    let _ = write_stdout_or_broken_pipe("\n");
+                }
                 return true;
             }
             Some("cancelled") => {
-                println!("\n[cancelled]");
+                if opts.json_stream {
+                    let _ = write_stdout_or_broken_pipe("{\"event\":\"cancelled\"}\n");
+                } else if !opts.quiet {
+                    let _ = write_stdout_or_broken_pipe("\n[cancelled]\n");
+                }
                 return true;
             }
             _ => {
@@ -719,7 +1116,15 @@ fn stream_prompt(client: &mut IpcClient, req_id: &str, model: &str, prompt: &str
                     .unwrap_or_else(|| "stream_error".to_string());
                 let msg = extract_json_string(&line, "message")
                     .unwrap_or_else(|| "daemon returned non-delta event".to_string());
-                oktin_log!(LogLevel::Error, "oktin-cli", &code, "{msg}");
+                if opts.json_stream {
+                    let _ = write_stdout_or_broken_pipe(&format!(
+                        "{{\"event\":\"error\",\"code\":\"{}\",\"message\":\"{}\"}}\n",
+                        oktin_ipc::escape_json(&code),
+                        oktin_ipc::escape_json(&msg)
+                    ));
+                } else {
+                    oktin_log!(LogLevel::Error, "oktin-cli", &code, "{msg}");
+                }
                 return false;
             }
         }
@@ -732,6 +1137,15 @@ fn cmd_run(args: &[String]) {
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
+    let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
+    let json_stream = args.iter().any(|a| a == "--json-stream");
+    let system_prompt = parse_flag_value(args, "--system");
+    let out_opts = RunOutputOpts {
+        quiet,
+        json_stream,
+        system: system_prompt.as_deref(),
+    };
+
     let mut device_override: Option<&str> = None;
     let mut quant_override: Option<&str> = None;
     let mut positional = Vec::new();
@@ -742,11 +1156,18 @@ fn cmd_run(args: &[String]) {
             continue;
         }
         match arg.as_str() {
-            "--socket" | "--device" | "--quant" | "--zdr-mode" => {
+            "--socket" | "--device" | "--quant" | "--zdr-mode" | "--system" | "--devices"
+            | "--gpu-split" => {
                 skip_next = true;
                 continue;
             }
-            "--allow-kv-spill" | "--allow-runs-log" | "--allow-prefix-cache" | "--no-telemetry" => {
+            "--allow-kv-spill"
+            | "--allow-runs-log"
+            | "--allow-prefix-cache"
+            | "--no-telemetry"
+            | "--quiet"
+            | "-q"
+            | "--json-stream" => {
                 continue;
             }
             "--cpu" => {
@@ -792,6 +1213,26 @@ fn cmd_run(args: &[String]) {
         process::exit(1);
     }
 
+    // Validate --device before any auto-pull download or daemon reconnect.
+    let dev_flag_early = parse_flag_value(args, "--device");
+    let raw_requested_device = device_override.or(dev_flag_early.as_deref());
+    let normalized_requested_device = match raw_requested_device {
+        Some(raw) => match oktin_daemon::normalize_device_label(raw) {
+            Some(norm) => Some(norm),
+            None => {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "invalid_device",
+                    "Unsupported --device value {raw:?}. Valid options: auto, cpu, gpu, cuda, hybrid."
+                );
+                process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let explicit_device = normalized_requested_device.filter(|&d| d != "auto");
+
     let raw_model = positional[0];
     let pulled_slug: String;
     let model = if raw_model.contains('/')
@@ -828,8 +1269,8 @@ fn cmd_run(args: &[String]) {
     };
 
     // Fast path: if the daemon is already listening on the UDS socket AND has the requested
-    // model loaded, connect immediately without spawning `nvidia-smi` (~120 ms saved).
-    // If a different model is currently mounted, restart the daemon with the requested model.
+    // model and explicit device loaded, connect immediately without spawning `nvidia-smi` (~120 ms saved).
+    // If a different model or explicitly requested device is active, restart the daemon cleanly.
     let mut existing_client: Option<IpcClient> = None;
     if let Ok(mut c) = IpcClient::connect_at(&socket_path) {
         let mut matches_model = false;
@@ -838,6 +1279,7 @@ fn cmd_run(args: &[String]) {
             method: Method::ModelsList,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         })
         .is_ok()
@@ -853,14 +1295,23 @@ fn cmd_run(args: &[String]) {
                 matches_model = true;
             }
         }
-        if matches_model {
+        let matches_device = match explicit_device {
+            None => true,
+            Some(req_dev) => {
+                let device_path = oktin_daemon::daemon_device_path(&socket_path);
+                oktin_daemon::read_sidecar_bounded(&device_path, 64)
+                    .and_then(|s| oktin_daemon::normalize_device_label(&s))
+                    .map(|active| active == req_dev || (req_dev == "gpu" && active == "hybrid"))
+                    .unwrap_or(false)
+            }
+        };
+        if matches_model && matches_device {
             existing_client = Some(c);
         } else {
             drop(c);
-            #[cfg(unix)]
-            let _ = Command::new("pkill").args(["-f", "oktin up"]).status();
-            let _ = fs::remove_file(&socket_path);
-            thread::sleep(Duration::from_millis(150));
+            let _ = stop_daemon_at_socket(&socket_path);
+            #[cfg(windows)]
+            thread::sleep(Duration::from_millis(250));
         }
     }
 
@@ -868,8 +1319,7 @@ fn cmd_run(args: &[String]) {
         c
     } else {
         let gpu_info = CudaDeviceInfo::detect();
-        let dev_flag = parse_flag_value(args, "--device");
-        let chosen_device = device_override.or(dev_flag.as_deref()).unwrap_or(
+        let chosen_device = normalized_requested_device.unwrap_or(
             if gpu_info.available && cfg!(feature = "cuda") {
                 "gpu"
             } else {
@@ -899,37 +1349,39 @@ fn cmd_run(args: &[String]) {
             oktin_hw::governor::GovernorMode::Auto,
             None,
         );
-        if effective_device == "gpu" || effective_device == "hybrid" {
-            oktin_log!(
-                LogLevel::Info,
-                "oktin-cli",
-                "run_banner",
-                "v{} {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
-                env!("CARGO_PKG_VERSION"),
-                gpu_info.name,
-                effective_device.to_uppercase(),
-                chosen_quant.to_uppercase(),
-                gpu_info.free_vram_mb,
-                profile.governor_mode
-            );
-        } else {
-            oktin_log!(
-                LogLevel::Info,
-                "oktin-cli",
-                "run_banner",
-                "v{} {model} | CPU | {} | ctx={ctx_len} | mode={:?}",
-                env!("CARGO_PKG_VERSION"),
-                chosen_quant.to_uppercase(),
-                profile.governor_mode
-            );
-        }
-        if chosen_quant.eq_ignore_ascii_case("bf16") {
-            oktin_log!(
-                LogLevel::Info,
-                "oktin-cli",
-                "bf16_ctx_cap",
-                "context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048."
-            );
+        if !quiet && !json_stream {
+            if effective_device == "gpu" || effective_device == "hybrid" {
+                oktin_log!(
+                    LogLevel::Info,
+                    "oktin-cli",
+                    "run_banner",
+                    "v{} {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
+                    env!("CARGO_PKG_VERSION"),
+                    gpu_info.name,
+                    effective_device.to_uppercase(),
+                    chosen_quant.to_uppercase(),
+                    gpu_info.free_vram_mb,
+                    profile.governor_mode
+                );
+            } else {
+                oktin_log!(
+                    LogLevel::Info,
+                    "oktin-cli",
+                    "run_banner",
+                    "v{} {model} | CPU | {} | ctx={ctx_len} | mode={:?}",
+                    env!("CARGO_PKG_VERSION"),
+                    chosen_quant.to_uppercase(),
+                    profile.governor_mode
+                );
+            }
+            if chosen_quant.eq_ignore_ascii_case("bf16") {
+                oktin_log!(
+                    LogLevel::Info,
+                    "oktin-cli",
+                    "bf16_ctx_cap",
+                    "context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048."
+                );
+            }
         }
 
         match ensure_daemon_running(&socket_path, model, effective_device, chosen_quant) {
@@ -943,21 +1395,35 @@ fn cmd_run(args: &[String]) {
 
     if positional.len() > 1 {
         let prompt = positional[1..].join(" ");
-        if !stream_prompt(&mut client, "run-1", model, &prompt) {
+        if !stream_prompt(&mut client, "run-1", model, &prompt, out_opts) {
             process::exit(1);
         }
         return;
     }
 
-    println!(
-        "Oktin standalone ({model}) ready on {} — daemon stays warm. Type '/exit' to quit.",
-        socket_path.display()
-    );
+    if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        if io::stdin().lock().read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
+            if !stream_prompt(&mut client, "run-piped", model, buf.trim(), out_opts) {
+                process::exit(1);
+            }
+            return;
+        }
+    }
+
+    if !quiet && !json_stream {
+        println!(
+            "Oktin standalone ({model}) ready on {} — daemon stays warm. Type '/exit' to quit.",
+            socket_path.display()
+        );
+    }
     let stdin = io::stdin();
     let mut turn: u64 = 0;
     loop {
-        print!("> ");
-        let _ = io::stdout().flush();
+        if !quiet && !json_stream {
+            print!("> ");
+            let _ = io::stdout().flush();
+        }
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
             Ok(0) => break, // EOF (Ctrl+D)
@@ -971,7 +1437,7 @@ fn cmd_run(args: &[String]) {
                 }
                 turn += 1;
                 let req_id = format!("run-{turn}");
-                if !stream_prompt(&mut client, &req_id, model, prompt) {
+                if !stream_prompt(&mut client, &req_id, model, prompt, out_opts) {
                     break;
                 }
             }
@@ -984,11 +1450,19 @@ fn cmd_default(args: &[String]) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
+    let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
+    let json_stream = args.iter().any(|a| a == "--json-stream");
+    let system_prompt = parse_flag_value(args, "--system");
+    let out_opts = RunOutputOpts {
+        quiet,
+        json_stream,
+        system: system_prompt.as_deref(),
+    };
 
-    // If stdin is piped (e.g. echo "halo" | oktin), run inference directly.
+    // If stdin is piped (e.g. echo "halo" | oktin -q), run inference directly.
     if !io::stdin().is_terminal() {
-        let mut line = String::new();
-        if io::stdin().lock().read_line(&mut line).is_ok() && !line.trim().is_empty() {
+        let mut buf = String::new();
+        if io::stdin().lock().read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
             let mut installed = discover_installed_models();
             installed.sort_by_key(|a| std::cmp::Reverse(a.2));
             let Some((model, _, _)) = installed.into_iter().next() else {
@@ -1012,7 +1486,9 @@ fn cmd_default(args: &[String]) {
                     process::exit(1);
                 }
             };
-            stream_prompt(&mut client, "piped-1", &model, line.trim());
+            if !stream_prompt(&mut client, "piped-1", &model, buf.trim(), out_opts) {
+                process::exit(1);
+            }
             return;
         }
         print_usage();
@@ -1083,10 +1559,200 @@ fn main() {
         }
         "up" | "serve" => cmd_up(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        "embed" => {
+            let Some(model) = args.get(1) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin embed <model> <text> [--pooling mean|cls|last|weighted_mean] [--no-normalize] [--device auto|cpu|gpu|hybrid] [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let Some(text) = args.get(2).filter(|t| !t.starts_with("--")) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin embed <model> <text> [--pooling mean|cls|last|weighted_mean] [--no-normalize] [--device auto|cpu|gpu|hybrid] [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let socket_path = parse_flag_value(&args[3..], "--socket")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_socket_path);
+            let pooling =
+                parse_flag_value(&args[3..], "--pooling").unwrap_or_else(|| "mean".to_string());
+            let normalize = !args[3..].iter().any(|a| a == "--no-normalize");
+            let dev_opt = resolve_task_device(&args[3..], model);
+            let mut client = match ensure_daemon_for_task(&socket_path, model, dev_opt, "q4") {
+                Ok(c) => c,
+                Err(e) => {
+                    oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
+                    process::exit(1);
+                }
+            };
+            if client
+                .send_request(&Request {
+                    id: "cli-embed".to_string(),
+                    method: Method::Embed,
+                    model: Some(model.clone()),
+                    prompt: Some(text.clone()),
+                    system: Some(format!("pooling={pooling};normalize={normalize}")),
+                    target_id: None,
+                })
+                .is_ok()
+                && let Ok(Some(line)) = client.read_line()
+            {
+                println!("{line}");
+                if line.contains("\"ok\":false") {
+                    process::exit(1);
+                }
+            } else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "embed_failed",
+                    "no reply from daemon for embed request"
+                );
+                process::exit(1);
+            }
+        }
+        "rerank" => {
+            let Some(model) = args.get(1) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin rerank <model> --query <q> --doc <d1> [--doc <d2> ...] [--device auto|cpu|gpu|hybrid] [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let query = parse_flag_value(&args[2..], "--query").unwrap_or_default();
+            let mut docs = Vec::new();
+            let mut i = 2usize;
+            while i < args.len() {
+                if args[i] == "--doc" && i + 1 < args.len() {
+                    docs.push(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            if query.is_empty() || docs.is_empty() {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin rerank <model> --query <q> --doc <d1> [--doc <d2> ...] [--device auto|cpu|gpu|hybrid] [--socket <path>]"
+                );
+                process::exit(1);
+            }
+            let socket_path = parse_flag_value(&args[2..], "--socket")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_socket_path);
+            let docs_json = format!(
+                "{{\"documents\":[{}]}}",
+                docs.iter()
+                    .map(|d| format!("\"{}\"", oktin_ipc::escape_json(d)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let dev_opt = resolve_task_device(&args[2..], model);
+            let mut client = match ensure_daemon_for_task(&socket_path, model, dev_opt, "q4") {
+                Ok(c) => c,
+                Err(e) => {
+                    oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
+                    process::exit(1);
+                }
+            };
+            if client
+                .send_request(&Request {
+                    id: "cli-rerank".to_string(),
+                    method: Method::Rerank,
+                    model: Some(model.clone()),
+                    prompt: Some(docs_json),
+                    system: Some(query),
+                    target_id: None,
+                })
+                .is_ok()
+                && let Ok(Some(line)) = client.read_line()
+            {
+                println!("{line}");
+                if line.contains("\"ok\":false") {
+                    process::exit(1);
+                }
+            } else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "rerank_failed",
+                    "no reply from daemon for rerank request"
+                );
+                process::exit(1);
+            }
+        }
+        "classify" => {
+            let Some(model) = args.get(1) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin classify <model> <text> [--device auto|cpu|gpu|hybrid] [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let Some(text) = args.get(2).filter(|t| !t.starts_with("--")) else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "usage",
+                    "Usage: oktin classify <model> <text> [--device auto|cpu|gpu|hybrid] [--socket <path>]"
+                );
+                process::exit(1);
+            };
+            let socket_path = parse_flag_value(&args[3..], "--socket")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_socket_path);
+            let dev_opt = resolve_task_device(&args[3..], model);
+            let mut client = match ensure_daemon_for_task(&socket_path, model, dev_opt, "q4") {
+                Ok(c) => c,
+                Err(e) => {
+                    oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
+                    process::exit(1);
+                }
+            };
+            if client
+                .send_request(&Request {
+                    id: "cli-classify".to_string(),
+                    method: Method::Classify,
+                    model: Some(model.clone()),
+                    prompt: Some(text.clone()),
+                    system: None,
+                    target_id: None,
+                })
+                .is_ok()
+                && let Ok(Some(line)) = client.read_line()
+            {
+                println!("{line}");
+                if line.contains("\"ok\":false") {
+                    process::exit(1);
+                }
+            } else {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "classify_failed",
+                    "no reply from daemon for classify request"
+                );
+                process::exit(1);
+            }
+        }
         "list" | "ls" => cmd_list(),
         "ps" => cmd_ps(&args[1..]),
         "stop" | "unload" => cmd_stop(&args[1..]),
         "show" => cmd_show(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
         "rm" => cmd_rm(&args[1..]),
         "trim" => cmd_trim(&args[1..]),
         "mode" => cmd_mode(&args[1..]),
@@ -1109,6 +1775,13 @@ fn main() {
             println!("oktin version is {}", env!("CARGO_PKG_VERSION"));
         }
         other => {
+            if !io::stdin().is_terminal()
+                && other.starts_with('-')
+                && !matches!(other, "--help" | "-h" | "--version" | "-v")
+            {
+                cmd_default(&args);
+                return;
+            }
             oktin_log!(
                 LogLevel::Error,
                 "oktin-cli",

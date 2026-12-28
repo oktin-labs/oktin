@@ -203,87 +203,32 @@ impl ResidentCudaEngine {
                         cfg.rms_eps,
                     ))?;
                 }
-                if self.kv_quant == oktin_protocol::KvMode::K8V4
-                    || self.kv_quant == oktin_protocol::KvMode::Turbo
-                {
-                    chk(oktin_rope_kv_append_k8v4_batch(
-                        sc.b_q.as_f32_ptr(),
-                        sc.b_k.as_f32_ptr(),
-                        sc.b_v.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *mut i8,
-                        self.v_caches[i].as_ptr() as *mut u8,
-                        self.k_scales[i].as_f32_ptr(),
-                        self.v_scales[i].as_f32_ptr(),
-                        self.d_inv_freq.as_f32_ptr(),
-                        m as i32,
-                        start_pos as i32,
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                    ))?;
-                    chk(oktin_gqa_attention_kv_k8v4_batch(
-                        sc.b_q.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *const i8,
-                        self.v_caches[i].as_ptr() as *const u8,
-                        self.k_scales[i].as_f32_ptr() as *const f32,
-                        self.v_scales[i].as_f32_ptr() as *const f32,
-                        sc.b_attn.as_f32_ptr(),
-                        m as i32,
-                        start_pos as i32,
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        scale,
-                    ))?;
-                } else if self.kv_quant == oktin_protocol::KvMode::Q8 {
-                    chk(oktin_rope_kv_append_q8_batch(
-                        sc.b_q.as_f32_ptr(),
-                        sc.b_k.as_f32_ptr(),
-                        sc.b_v.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *mut i8,
-                        self.v_caches[i].as_ptr() as *mut i8,
-                        self.k_scales[i].as_f32_ptr(),
-                        self.v_scales[i].as_f32_ptr(),
-                        self.d_inv_freq.as_f32_ptr(),
-                        m as i32,
-                        start_pos as i32,
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                    ))?;
-                    chk(oktin_gqa_attention_kv_q8_batch(
-                        sc.b_q.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *const i8,
-                        self.v_caches[i].as_ptr() as *const i8,
-                        self.k_scales[i].as_f32_ptr() as *const f32,
-                        self.v_scales[i].as_f32_ptr() as *const f32,
-                        sc.b_attn.as_f32_ptr(),
-                        m as i32,
-                        start_pos as i32,
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        scale,
-                    ))?;
-                } else {
-                    chk(oktin_rope_kv_append_batch(
-                        sc.b_q.as_f32_ptr(),
-                        sc.b_k.as_f32_ptr(),
-                        sc.b_v.as_f32_ptr(),
-                        self.k_caches[i].as_ptr(),
-                        self.v_caches[i].as_ptr(),
-                        self.d_inv_freq.as_f32_ptr(),
-                        m as i32,
-                        start_pos as i32,
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                    ))?;
-                    if start_pos + m >= 128 && cfg.head_dim <= 256 {
-                        chk(oktin_gqa_attention_kv_bf16_flash_batch(
+                match self.kv_quant {
+                    oktin_protocol::KvMode::K8V4
+                    | oktin_protocol::KvMode::Turbo
+                    | oktin_protocol::KvMode::Affine4 => {
+                        chk(oktin_rope_kv_append_k8v4_batch(
                             sc.b_q.as_f32_ptr(),
-                            self.k_caches[i].as_ptr(),
-                            self.v_caches[i].as_ptr(),
+                            sc.b_k.as_f32_ptr(),
+                            sc.b_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *mut i8,
+                            self.v_caches[i].as_ptr() as *mut u8,
+                            self.k_scales[i].as_f32_ptr(),
+                            self.v_scales[i].as_f32_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            m as i32,
+                            start_pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
+                        ))?;
+                        chk(oktin_gqa_attention_kv_k8v4_batch(
+                            sc.b_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const u8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
                             sc.b_attn.as_f32_ptr(),
                             m as i32,
                             start_pos as i32,
@@ -292,11 +237,30 @@ impl ResidentCudaEngine {
                             cfg.head_dim as i32,
                             scale,
                         ))?;
-                    } else {
-                        chk(oktin_gqa_attention_kv_bf16_batch(
+                    }
+                    oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => {
+                        chk(oktin_rope_kv_append_q8_batch(
                             sc.b_q.as_f32_ptr(),
-                            self.k_caches[i].as_ptr(),
-                            self.v_caches[i].as_ptr(),
+                            sc.b_k.as_f32_ptr(),
+                            sc.b_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *mut i8,
+                            self.v_caches[i].as_ptr() as *mut i8,
+                            self.k_scales[i].as_f32_ptr(),
+                            self.v_scales[i].as_f32_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            m as i32,
+                            start_pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
+                        ))?;
+                        chk(oktin_gqa_attention_kv_q8_batch(
+                            sc.b_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const i8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
                             sc.b_attn.as_f32_ptr(),
                             m as i32,
                             start_pos as i32,
@@ -305,6 +269,49 @@ impl ResidentCudaEngine {
                             cfg.head_dim as i32,
                             scale,
                         ))?;
+                    }
+                    oktin_protocol::KvMode::Bf16 => {
+                        chk(oktin_rope_kv_append_batch(
+                            sc.b_q.as_f32_ptr(),
+                            sc.b_k.as_f32_ptr(),
+                            sc.b_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr(),
+                            self.v_caches[i].as_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            m as i32,
+                            start_pos as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
+                        ))?;
+                        if start_pos + m >= 128 && cfg.head_dim <= 256 {
+                            chk(oktin_gqa_attention_kv_bf16_flash_batch(
+                                sc.b_q.as_f32_ptr(),
+                                self.k_caches[i].as_ptr(),
+                                self.v_caches[i].as_ptr(),
+                                sc.b_attn.as_f32_ptr(),
+                                m as i32,
+                                start_pos as i32,
+                                cfg.num_heads as i32,
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                scale,
+                            ))?;
+                        } else {
+                            chk(oktin_gqa_attention_kv_bf16_batch(
+                                sc.b_q.as_f32_ptr(),
+                                self.k_caches[i].as_ptr(),
+                                self.v_caches[i].as_ptr(),
+                                sc.b_attn.as_f32_ptr(),
+                                m as i32,
+                                start_pos as i32,
+                                cfg.num_heads as i32,
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                scale,
+                            ))?;
+                        }
                     }
                 }
                 if can_dp4a_q {

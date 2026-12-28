@@ -96,6 +96,7 @@ fn test_parallel_clients_streaming_and_cancel() {
             method: Method::Ping,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         })
         .expect("ping");
@@ -107,6 +108,7 @@ fn test_parallel_clients_streaming_and_cancel() {
             method: Method::ModelsList,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         })
         .expect("models");
@@ -121,6 +123,7 @@ fn test_parallel_clients_streaming_and_cancel() {
             method: Method::InferStream,
             model: None,
             prompt: Some("satu dua tiga".to_string()),
+            system: None,
             target_id: None,
         })
         .expect("stream");
@@ -159,6 +162,7 @@ fn test_parallel_clients_streaming_and_cancel() {
             method: Method::InferStream,
             model: None,
             prompt: Some(long_prompt),
+            system: None,
             target_id: None,
         })
         .expect("stream 2");
@@ -176,6 +180,7 @@ fn test_parallel_clients_streaming_and_cancel() {
                 method: Method::InferCancel,
                 model: None,
                 prompt: None,
+                system: None,
                 target_id: Some("s2".to_string()),
             })
             .expect("cancel");
@@ -237,6 +242,7 @@ fn test_abrupt_client_disconnect_keeps_daemon_healthy() {
                 method: Method::InferStream,
                 model: None,
                 prompt: Some(long_prompt),
+                system: None,
                 target_id: None,
             })
             .expect("send abrupt");
@@ -253,6 +259,7 @@ fn test_abrupt_client_disconnect_keeps_daemon_healthy() {
             method: Method::Ping,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         })
         .expect("ping");

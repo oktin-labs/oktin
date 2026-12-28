@@ -1,12 +1,17 @@
+#[cfg(feature = "audio")]
+pub mod audio;
 pub mod bitnet_158;
 pub mod cpu_engine;
 pub mod flash_stream;
 pub mod grammar;
 pub mod kv_sink;
 pub mod kv_turbo;
+pub mod linear_attn;
 pub mod moe_cache;
 pub mod runtime;
 pub mod speculative;
+#[cfg(feature = "vision")]
+pub mod vision;
 
 pub use cpu_engine::{CpuLayer, CpuModelConfig, CpuResidentEngine, Rope};
 
@@ -796,7 +801,16 @@ impl TransformerEngine {
         )))
     }
 
+    fn layer_prefix(entries: &[oktin_loader::TensorEntry]) -> &'static str {
+        if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
+            "model.layers."
+        } else {
+            "layers."
+        }
+    }
+
     fn advise_layer(loader: &dyn ModelFormatLoader, layer_idx: usize, hint: AdviceHint) {
+        let lp = Self::layer_prefix(loader.tensor_entries());
         let suffixes = [
             "input_layernorm.weight",
             "self_attn.q_proj.weight",
@@ -809,7 +823,7 @@ impl TransformerEngine {
             "mlp.down_proj.weight",
         ];
         for suffix in suffixes {
-            let name = format!("model.layers.{layer_idx}.{suffix}");
+            let name = format!("{lp}{layer_idx}.{suffix}");
             let _ = loader.advise_tensor(&name, hint);
         }
     }
@@ -863,7 +877,7 @@ impl TransformerEngine {
         let seq_len = tokens.len();
         let mut states: Vec<Vec<f32>> = Vec::with_capacity(seq_len);
         for &tok in tokens {
-            let tid = (tok as usize) % vocab;
+            let tid = (tok as usize).min(vocab.saturating_sub(1));
             states.push(decode_row_f32(loader, embed_entry, tid, hidden)?);
         }
 
@@ -871,6 +885,7 @@ impl TransformerEngine {
             Self::advise_layer(loader, 0, AdviceHint::WillNeed);
         }
 
+        let lp = Self::layer_prefix(entries);
         for layer_idx in 0..layers {
             if layer_streaming && layer_idx + 1 < layers {
                 Self::advise_layer(loader, layer_idx + 1, AdviceHint::WillNeed);
@@ -878,61 +893,53 @@ impl TransformerEngine {
 
             let in_norm_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.input_layernorm.weight")],
+                &[&format!("{lp}{layer_idx}.input_layernorm.weight")],
             )?;
             let q_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.q_proj.weight")],
+                &[&format!("{lp}{layer_idx}.self_attn.q_proj.weight")],
             )?;
             let k_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.k_proj.weight")],
+                &[&format!("{lp}{layer_idx}.self_attn.k_proj.weight")],
             )?;
             let v_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.v_proj.weight")],
+                &[&format!("{lp}{layer_idx}.self_attn.v_proj.weight")],
             )?;
             let o_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.o_proj.weight")],
+                &[&format!("{lp}{layer_idx}.self_attn.o_proj.weight")],
             )?;
             let post_norm_e = Self::find_entry(
                 entries,
-                &[&format!(
-                    "model.layers.{layer_idx}.post_attention_layernorm.weight"
-                )],
+                &[&format!("{lp}{layer_idx}.post_attention_layernorm.weight")],
             )?;
-            let gate_e = Self::find_entry(
-                entries,
-                &[&format!("model.layers.{layer_idx}.mlp.gate_proj.weight")],
-            )?;
-            let up_e = Self::find_entry(
-                entries,
-                &[&format!("model.layers.{layer_idx}.mlp.up_proj.weight")],
-            )?;
-            let down_e = Self::find_entry(
-                entries,
-                &[&format!("model.layers.{layer_idx}.mlp.down_proj.weight")],
-            )?;
+            let gate_e =
+                Self::find_entry(entries, &[&format!("{lp}{layer_idx}.mlp.gate_proj.weight")])?;
+            let up_e =
+                Self::find_entry(entries, &[&format!("{lp}{layer_idx}.mlp.up_proj.weight")])?;
+            let down_e =
+                Self::find_entry(entries, &[&format!("{lp}{layer_idx}.mlp.down_proj.weight")])?;
 
             let in_norm_w = decode_tensor_f32(loader, in_norm_e)?;
             let post_norm_w = decode_tensor_f32(loader, post_norm_e)?;
 
             let q_bias = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.q_proj.bias")],
+                &[&format!("{lp}{layer_idx}.self_attn.q_proj.bias")],
             )
             .ok()
             .and_then(|e| decode_tensor_f32(loader, e).ok());
             let k_bias = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.k_proj.bias")],
+                &[&format!("{lp}{layer_idx}.self_attn.k_proj.bias")],
             )
             .ok()
             .and_then(|e| decode_tensor_f32(loader, e).ok());
             let v_bias = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.v_proj.bias")],
+                &[&format!("{lp}{layer_idx}.self_attn.v_proj.bias")],
             )
             .ok()
             .and_then(|e| decode_tensor_f32(loader, e).ok());
@@ -1137,6 +1144,7 @@ impl TransformerEngine {
             Self::advise_layer(loader, 0, AdviceHint::WillNeed);
         }
 
+        let lp = Self::layer_prefix(entries);
         for (layer_idx, (k_cache, v_cache)) in layer_kv.iter_mut().enumerate().take(layers) {
             if layer_streaming && layer_idx + 1 < layers {
                 Self::advise_layer(loader, layer_idx + 1, AdviceHint::WillNeed);
@@ -1144,61 +1152,53 @@ impl TransformerEngine {
 
             let in_norm_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.input_layernorm.weight")],
+                &[&format!("{lp}{layer_idx}.input_layernorm.weight")],
             )?;
             let q_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.q_proj.weight")],
+                &[&format!("{lp}{layer_idx}.self_attn.q_proj.weight")],
             )?;
             let k_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.k_proj.weight")],
+                &[&format!("{lp}{layer_idx}.self_attn.k_proj.weight")],
             )?;
             let v_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.v_proj.weight")],
+                &[&format!("{lp}{layer_idx}.self_attn.v_proj.weight")],
             )?;
             let o_e = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.o_proj.weight")],
+                &[&format!("{lp}{layer_idx}.self_attn.o_proj.weight")],
             )?;
             let post_norm_e = Self::find_entry(
                 entries,
-                &[&format!(
-                    "model.layers.{layer_idx}.post_attention_layernorm.weight"
-                )],
+                &[&format!("{lp}{layer_idx}.post_attention_layernorm.weight")],
             )?;
-            let gate_e = Self::find_entry(
-                entries,
-                &[&format!("model.layers.{layer_idx}.mlp.gate_proj.weight")],
-            )?;
-            let up_e = Self::find_entry(
-                entries,
-                &[&format!("model.layers.{layer_idx}.mlp.up_proj.weight")],
-            )?;
-            let down_e = Self::find_entry(
-                entries,
-                &[&format!("model.layers.{layer_idx}.mlp.down_proj.weight")],
-            )?;
+            let gate_e =
+                Self::find_entry(entries, &[&format!("{lp}{layer_idx}.mlp.gate_proj.weight")])?;
+            let up_e =
+                Self::find_entry(entries, &[&format!("{lp}{layer_idx}.mlp.up_proj.weight")])?;
+            let down_e =
+                Self::find_entry(entries, &[&format!("{lp}{layer_idx}.mlp.down_proj.weight")])?;
 
             let in_norm_w = decode_tensor_f32(loader, in_norm_e)?;
             let post_norm_w = decode_tensor_f32(loader, post_norm_e)?;
 
             let q_bias = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.q_proj.bias")],
+                &[&format!("{lp}{layer_idx}.self_attn.q_proj.bias")],
             )
             .ok()
             .and_then(|e| decode_tensor_f32(loader, e).ok());
             let k_bias = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.k_proj.bias")],
+                &[&format!("{lp}{layer_idx}.self_attn.k_proj.bias")],
             )
             .ok()
             .and_then(|e| decode_tensor_f32(loader, e).ok());
             let v_bias = Self::find_entry(
                 entries,
-                &[&format!("model.layers.{layer_idx}.self_attn.v_proj.bias")],
+                &[&format!("{lp}{layer_idx}.self_attn.v_proj.bias")],
             )
             .ok()
             .and_then(|e| decode_tensor_f32(loader, e).ok());

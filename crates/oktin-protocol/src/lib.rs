@@ -1,6 +1,14 @@
 //! Pure stateless protocol DTOs, ZDR policy, error codes, run receipts, and zeroize helpers for Oktin.
 //! Zero dependencies on UI, daemon, or execution backends.
 
+pub mod modality;
+pub mod structured;
+
+pub use modality::{
+    ClassifyRequest, ClassifyResponse, ClassifyScore, EmbedRequest, EmbedResponse, ModelCapability,
+    PoolingMode, RerankRequest, RerankResponse, RerankScore, TranscribeRequest, TranscribeResponse,
+};
+
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
 
@@ -247,6 +255,8 @@ pub enum KvMode {
     #[default]
     K8V4,
     Turbo,
+    Affine8,
+    Affine4,
 }
 
 impl KvMode {
@@ -256,6 +266,8 @@ impl KvMode {
             Self::Q8 => "q8",
             Self::K8V4 => "k8v4",
             Self::Turbo => "turbo",
+            Self::Affine8 => "affine8",
+            Self::Affine4 => "affine4",
         }
     }
 
@@ -265,8 +277,16 @@ impl KvMode {
             "q8" | "int8" | "q8_0" => Some(Self::Q8),
             "k8v4" | "q8q4" | "auto" => Some(Self::K8V4),
             "turbo" | "fast_turbo" | "kv_turbo" | "turboquant" => Some(Self::Turbo),
+            "affine8" | "aff8" => Some(Self::Affine8),
+            "affine4" | "aff4" => Some(Self::Affine4),
             _ => None,
         }
+    }
+}
+
+impl fmt::Display for KvMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -348,7 +368,11 @@ pub struct RunReceipt {
     pub decode_tps: f64,
     pub kv_hit_pct: f64,
     pub rss_mb: u64,
+    pub peak_rss_mb: u64,
     pub vram_mb: u64,
+    pub weights_mb: f64,
+    pub kv_cache_mb: f64,
+    pub scratch_mb: f64,
     pub stop_reason: String,
 }
 
@@ -367,7 +391,7 @@ impl RunReceipt {
     /// Serializes the receipt as a compact single-line JSON object for `runs.jsonl`.
     pub fn to_json_line(&self) -> String {
         format!(
-            "{{\"ts_unix_ms\":{},\"model\":\"{}\",\"quant\":\"{}\",\"kv_mode\":\"{}\",\"backend\":\"{}\",\"prompt_tokens\":{},\"cached_tokens\":{},\"output_tokens\":{},\"load_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_ms\":{:.2},\"decode_tps\":{:.2},\"kv_hit_pct\":{:.2},\"rss_mb\":{},\"vram_mb\":{},\"stop_reason\":\"{}\"}}",
+            "{{\"ts_unix_ms\":{},\"model\":\"{}\",\"quant\":\"{}\",\"kv_mode\":\"{}\",\"backend\":\"{}\",\"prompt_tokens\":{},\"cached_tokens\":{},\"output_tokens\":{},\"load_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_ms\":{:.2},\"decode_tps\":{:.2},\"kv_hit_pct\":{:.2},\"rss_mb\":{},\"peak_rss_mb\":{},\"vram_mb\":{},\"weights_mb\":{:.2},\"kv_cache_mb\":{:.2},\"scratch_mb\":{:.2},\"stop_reason\":\"{}\"}}",
             self.ts_unix_ms,
             escape_json(&self.model),
             escape_json(&self.quant),
@@ -382,7 +406,11 @@ impl RunReceipt {
             self.decode_tps,
             self.kv_hit_pct,
             self.rss_mb,
+            self.peak_rss_mb,
             self.vram_mb,
+            self.weights_mb,
+            self.kv_cache_mb,
+            self.scratch_mb,
             escape_json(&self.stop_reason),
         )
     }
@@ -415,7 +443,15 @@ impl std::error::Error for EngineError {}
 /// Strips model-specific debug/thinking tags while preserving leading BPE spaces.
 pub fn clean_debug_tags(raw: &str) -> String {
     let mut out = raw.to_string();
-    for tag in ["<think>", "</think>", "<|im_end|>", "<|endoftext|>"] {
+    for tag in [
+        "<think>",
+        "</think>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<|eot_id|>",
+    ] {
         if out.contains(tag) {
             out = out.replace(tag, "");
         }
@@ -610,7 +646,11 @@ mod tests_runs_jsonl {
             decode_tps: 80.0,
             kv_hit_pct: 0.0,
             rss_mb: 128,
+            peak_rss_mb: 140,
             vram_mb: 0,
+            weights_mb: 100.0,
+            kv_cache_mb: 12.0,
+            scratch_mb: 8.0,
             stop_reason: "eos".to_string(),
         };
         append_run_receipt(&path, &receipt).expect("append receipt");
@@ -657,6 +697,12 @@ mod tests {
         );
         assert_eq!(KvMode::parse("turbo"), Some(KvMode::Turbo));
         assert_eq!(KvMode::parse("k8v4"), Some(KvMode::K8V4));
+        assert_eq!(KvMode::parse("affine8"), Some(KvMode::Affine8));
+        assert_eq!(KvMode::parse("affine4"), Some(KvMode::Affine4));
+        assert_eq!(KvMode::Affine8.as_str(), "affine8");
+        assert_eq!(KvMode::Affine4.as_str(), "affine4");
+        assert_eq!(KvMode::Affine8.to_string(), "affine8");
+        assert_eq!(KvMode::Affine4.to_string(), "affine4");
         assert_eq!(KvMode::parse("invalid"), None);
     }
 
@@ -670,6 +716,9 @@ mod tests {
     #[test]
     fn test_clean_debug_tags_preserves_leading_spaces() {
         assert_eq!(clean_debug_tags(" world<|im_end|>"), " world");
+        assert_eq!(clean_debug_tags("4.<|end|>"), "4.");
+        assert_eq!(clean_debug_tags("ok<end_of_turn>"), "ok");
+        assert_eq!(clean_debug_tags("hi<|eot_id|>"), "hi");
     }
 
     #[test]

@@ -526,7 +526,42 @@ pub fn available_ram_mb() -> u64 {
     u64::MAX
 }
 
-fn read_memory_info() -> MemoryInfo {
+/// Checks whether the host has safe `MemAvailable` headroom before allocating the next
+/// transformer layer, aborting cleanly before the OS OOM killer can freeze or kill other apps.
+pub fn check_load_headroom(layer_idx: usize, total_layers: usize) -> Result<(), String> {
+    let mem = read_memory_info();
+    check_load_headroom_with_mem(&mem, layer_idx, total_layers)
+}
+
+/// Pure, unit-testable implementation of [`check_load_headroom`].
+pub fn check_load_headroom_with_mem(
+    mem: &MemoryInfo,
+    layer_idx: usize,
+    total_layers: usize,
+) -> Result<(), String> {
+    if mem.total_mb == 0 && mem.available_mb == 0 {
+        return Ok(());
+    }
+    let floor_mb = if mem.total_mb >= 4096 {
+        512
+    } else if mem.total_mb >= 2048 {
+        256
+    } else {
+        128
+    };
+    let hard_floor_mb = (floor_mb / 2).max(64);
+    let critically_low =
+        mem.available_mb < hard_floor_mb || (mem.available_mb < floor_mb && mem.swap_free_mb < 512);
+    if critically_low {
+        return Err(format!(
+            "load aborted safely at layer {layer_idx}/{total_layers}: available RAM dropped to {} MiB (safe floor {floor_mb} MiB, swap free {} MiB). Close heavy apps or use a smaller model/quant to prevent system freeze or OOM.",
+            mem.available_mb, mem.swap_free_mb
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_memory_info() -> MemoryInfo {
     #[cfg(target_os = "linux")]
     {
         if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
@@ -691,7 +726,10 @@ fn read_windows_memory_info() -> Option<MemoryInfo> {
 }
 
 fn detect_simd_features() -> Vec<&'static str> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let mut features = Vec::new();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let features = Vec::new();
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -735,6 +773,240 @@ fn detect_simd_features() -> Vec<&'static str> {
     }
 
     features
+}
+
+/// Current process resident set size (RSS) in MiB.
+/// Reads `/proc/self/status` `VmRSS:` on Linux and `K32GetProcessMemoryInfo` on Windows (`0` elsewhere).
+pub fn process_rss_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_status_kb("VmRSS:") / 1024
+    }
+    #[cfg(windows)]
+    {
+        win32_current_process_memory_counters()
+            .map(|c| (c.working_set_size as u64) / (1024 * 1024))
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        0
+    }
+}
+
+/// Peak process resident set size (high-water mark) in MiB.
+/// Reads `/proc/self/status` `VmHWM:` on Linux and `K32GetProcessMemoryInfo` on Windows (`0` elsewhere).
+pub fn peak_process_rss_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_status_kb("VmHWM:") / 1024
+    }
+    #[cfg(windows)]
+    {
+        win32_current_process_memory_counters()
+            .map(|c| (c.peak_working_set_size as u64) / (1024 * 1024))
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        0
+    }
+}
+
+/// Verifies that the executable name (or Linux `/proc/<pid>/cmdline`) of `pid` contains
+/// `expected_name_substr` (case-insensitive) to guard against stale PID reuse.
+pub fn process_matches_name(pid: u32, expected_name_substr: &str) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let expected_lower = expected_name_substr.to_ascii_lowercase();
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&cmdline)
+            .replace('\0', " ")
+            .to_ascii_lowercase();
+        text.contains(&expected_lower)
+    }
+    #[cfg(windows)]
+    {
+        let Some(handle) = win32_open_process_limited(pid) else {
+            return false;
+        };
+        let Some(image_name) = win32_process_image_basename(handle.0) else {
+            return false;
+        };
+        image_name.to_ascii_lowercase().contains(&expected_lower)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .to_ascii_lowercase()
+                        .contains(&expected_lower)
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Returns resident set size (RSS) in MiB for an arbitrary `pid`.
+/// When `expected_name_substr` is provided, verifies that the process executable name
+/// (or Linux `cmdline`) contains that substring (case-insensitive) to guard against stale PID reuse.
+pub fn process_rss_mb_for_pid(pid: u32, expected_name_substr: Option<&str>) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(expected) = expected_name_substr
+            && !process_matches_name(pid, expected)
+        {
+            return None;
+        }
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let kb = parse_proc_status_kb_in(&status, "VmRSS:")?;
+        Some(kb / 1024)
+    }
+    #[cfg(windows)]
+    {
+        if let Some(expected) = expected_name_substr
+            && !process_matches_name(pid, expected)
+        {
+            return None;
+        }
+        let handle = win32_open_process_limited(pid)?;
+        let counters = win32_query_memory_counters(handle.0)?;
+        Some((counters.working_set_size as u64) / (1024 * 1024))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = expected_name_substr;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_status_kb(key: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|txt| parse_proc_status_kb_in(&txt, key))
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_status_kb_in(txt: &str, key: &str) -> Option<u64> {
+    txt.lines()
+        .find(|l| l.starts_with(key))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    fn K32GetProcessMemoryInfo(
+        process: *mut core::ffi::c_void,
+        ppsmem_counters: *mut ProcessMemoryCounters,
+        cb: u32,
+    ) -> i32;
+    fn OpenProcess(
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
+        dw_process_id: u32,
+    ) -> *mut core::ffi::c_void;
+    fn QueryFullProcessImageNameW(
+        h_process: *mut core::ffi::c_void,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+struct Win32Handle(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for Win32Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Handle was returned by OpenProcess and is closed exactly once on drop.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win32_open_process_limited(pid: u32) -> Option<Win32Handle> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // SAFETY: Standard Win32 OpenProcess call with read-only limited-information access.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    (!raw.is_null()).then_some(Win32Handle(raw))
+}
+
+#[cfg(windows)]
+fn win32_process_image_basename(handle: *mut core::ffi::c_void) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: Valid process handle and initialized UTF-16 output buffer with matching length.
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let basename = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    Some(basename.to_string())
+}
+
+#[cfg(windows)]
+fn win32_query_memory_counters(handle: *mut core::ffi::c_void) -> Option<ProcessMemoryCounters> {
+    let cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
+    let mut counters = ProcessMemoryCounters {
+        cb,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    // SAFETY: Valid repr(C) PROCESS_MEMORY_COUNTERS with cb initialized to struct size.
+    let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut counters, cb) };
+    (ok != 0).then_some(counters)
+}
+
+#[cfg(windows)]
+fn win32_current_process_memory_counters() -> Option<ProcessMemoryCounters> {
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the current process.
+    let handle = unsafe { GetCurrentProcess() };
+    win32_query_memory_counters(handle)
 }
 
 #[cfg(test)]
@@ -952,5 +1224,61 @@ Pages purgeable:                           2048.
         assert!(profile.logical_cores >= 1);
         assert!(profile.budget.thread_budget >= 1);
         assert!(!profile.format_report().is_empty());
+    }
+
+    #[test]
+    fn test_check_load_headroom_with_mem() {
+        let healthy = MemoryInfo {
+            total_mb: 16_000,
+            available_mb: 4_000,
+            swap_total_mb: 4_000,
+            swap_free_mb: 4_000,
+        };
+        assert!(check_load_headroom_with_mem(&healthy, 5, 32).is_ok());
+
+        let low_no_swap = MemoryInfo {
+            total_mb: 16_000,
+            available_mb: 400,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        };
+        assert!(check_load_headroom_with_mem(&low_no_swap, 12, 32).is_err());
+
+        let imminent_oom_even_with_swap = MemoryInfo {
+            total_mb: 16_000,
+            available_mb: 180,
+            swap_total_mb: 8_000,
+            swap_free_mb: 4_000,
+        };
+        assert!(check_load_headroom_with_mem(&imminent_oom_even_with_swap, 20, 32).is_err());
+
+        let unknown_probe = MemoryInfo {
+            total_mb: 0,
+            available_mb: 0,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        };
+        assert!(check_load_headroom_with_mem(&unknown_probe, 0, 16).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_process_rss_and_identity_check() {
+        let rss = process_rss_mb();
+        let peak = peak_process_rss_mb();
+        assert!(rss > 0, "expected non-zero RSS on Windows");
+        assert!(peak >= rss, "expected peak RSS >= current RSS");
+        let self_pid = std::process::id();
+        assert!(process_rss_mb_for_pid(self_pid, None).is_some());
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("current_exe basename");
+        assert!(process_rss_mb_for_pid(self_pid, Some(&exe_name)).is_some());
+        assert_eq!(
+            process_rss_mb_for_pid(self_pid, Some("definitely-not-this-process-name")),
+            None
+        );
+        assert_eq!(process_rss_mb_for_pid(0, None), None);
     }
 }

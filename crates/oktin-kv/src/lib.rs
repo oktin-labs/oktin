@@ -16,6 +16,42 @@ pub enum KvQuantization {
     F32,
     Q8,
     Q4,
+    /// Asymmetric affine 8-bit (`zero_point + q * scale`, MLX/oMLX style) for skewed KV channels.
+    Affine8,
+    /// Asymmetric affine 4-bit packed (`zero_point + q * scale`, MLX/oMLX style) for skewed KV channels.
+    Affine4,
+}
+
+fn affine_params(values: &[f32], qmax: f64) -> (f64, f64) {
+    let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in values {
+        if v.is_finite() {
+            let d = v as f64;
+            min_v = min_v.min(d);
+            max_v = max_v.max(d);
+        }
+    }
+    if !min_v.is_finite() {
+        return (0.0, 1.0);
+    }
+    let span = (max_v - min_v).max(0.0);
+    let scale = if span == 0.0 || !span.is_finite() {
+        1.0
+    } else {
+        (span / qmax).min(f32::MAX as f64)
+    };
+    (min_v, scale)
+}
+
+#[inline]
+fn affine_quant(v: f32, min_v: f64, scale: f64, qmax: f64) -> f64 {
+    let fv = if v.is_finite() { v as f64 } else { min_v };
+    let q = (fv - min_v) / scale;
+    if q.is_finite() {
+        q.round().clamp(0.0, qmax)
+    } else {
+        0.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +71,17 @@ pub enum QuantizedPayload {
     },
     Q4 {
         scale: f32,
+        len: usize,
+        packed: Vec<u8>,
+    },
+    Affine8 {
+        scale: f32,
+        zero_point: f32,
+        data: Vec<u8>,
+    },
+    Affine4 {
+        scale: f32,
+        zero_point: f32,
         len: usize,
         packed: Vec<u8>,
     },
@@ -86,6 +133,37 @@ impl QuantizedPayload {
                     packed,
                 }
             }
+            KvQuantization::Affine8 => {
+                let (min_v, scale) = affine_params(values, 255.0);
+                let data = values
+                    .iter()
+                    .map(|&v| affine_quant(v, min_v, scale, 255.0) as u8)
+                    .collect();
+                QuantizedPayload::Affine8 {
+                    scale: scale as f32,
+                    zero_point: min_v as f32,
+                    data,
+                }
+            }
+            KvQuantization::Affine4 => {
+                let (min_v, scale) = affine_params(values, 15.0);
+                let mut packed = Vec::with_capacity(values.len().div_ceil(2));
+                for chunk in values.chunks(2) {
+                    let q0 = affine_quant(chunk[0], min_v, scale, 15.0) as u8;
+                    let q1 = if chunk.len() > 1 {
+                        affine_quant(chunk[1], min_v, scale, 15.0) as u8
+                    } else {
+                        0
+                    };
+                    packed.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                }
+                QuantizedPayload::Affine4 {
+                    scale: scale as f32,
+                    zero_point: min_v as f32,
+                    len: values.len(),
+                    packed,
+                }
+            }
         }
     }
 
@@ -109,6 +187,37 @@ impl QuantizedPayload {
                 }
                 out
             }
+            QuantizedPayload::Affine8 {
+                scale,
+                zero_point,
+                data,
+            } => data
+                .iter()
+                .map(|&q| {
+                    (*zero_point as f64 + (q as f64) * (*scale as f64))
+                        .clamp(f32::MIN as f64, f32::MAX as f64) as f32
+                })
+                .collect(),
+            QuantizedPayload::Affine4 {
+                scale,
+                zero_point,
+                len,
+                packed,
+            } => {
+                let mut out = Vec::with_capacity(*len);
+                let (zp, sc) = (*zero_point as f64, *scale as f64);
+                for &byte in packed {
+                    if out.len() < *len {
+                        let q0 = (byte & 0x0F) as f64;
+                        out.push((zp + q0 * sc).clamp(f32::MIN as f64, f32::MAX as f64) as f32);
+                    }
+                    if out.len() < *len {
+                        let q1 = ((byte >> 4) & 0x0F) as f64;
+                        out.push((zp + q1 * sc).clamp(f32::MIN as f64, f32::MAX as f64) as f32);
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -117,6 +226,10 @@ impl QuantizedPayload {
             QuantizedPayload::F32(v) => v.len() * std::mem::size_of::<f32>(),
             QuantizedPayload::Q8 { data, .. } => data.len() + std::mem::size_of::<f32>(),
             QuantizedPayload::Q4 { packed, .. } => packed.len() + std::mem::size_of::<f32>(),
+            QuantizedPayload::Affine8 { data, .. } => data.len() + 2 * std::mem::size_of::<f32>(),
+            QuantizedPayload::Affine4 { packed, .. } => {
+                packed.len() + 2 * std::mem::size_of::<f32>()
+            }
         }
     }
 
@@ -141,6 +254,30 @@ impl QuantizedPayload {
             QuantizedPayload::Q4 { scale, len, packed } => {
                 out.push(2);
                 out.extend_from_slice(&scale.to_le_bytes());
+                out.extend_from_slice(&(*len as u32).to_le_bytes());
+                out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+                out.extend_from_slice(packed);
+            }
+            QuantizedPayload::Affine8 {
+                scale,
+                zero_point,
+                data,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&scale.to_le_bytes());
+                out.extend_from_slice(&zero_point.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            QuantizedPayload::Affine4 {
+                scale,
+                zero_point,
+                len,
+                packed,
+            } => {
+                out.push(4);
+                out.extend_from_slice(&scale.to_le_bytes());
+                out.extend_from_slice(&zero_point.to_le_bytes());
                 out.extend_from_slice(&(*len as u32).to_le_bytes());
                 out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
                 out.extend_from_slice(packed);
@@ -175,6 +312,9 @@ impl QuantizedPayload {
                     return None;
                 }
                 let scale = f32::from_le_bytes(bytes[1..5].try_into().ok()?);
+                if !scale.is_finite() || scale < 0.0 {
+                    return None;
+                }
                 let len = u32::from_le_bytes(bytes[5..9].try_into().ok()?) as usize;
                 let end = 9usize.checked_add(len)?;
                 let slice = bytes.get(9..end)?;
@@ -186,6 +326,9 @@ impl QuantizedPayload {
                     return None;
                 }
                 let scale = f32::from_le_bytes(bytes[1..5].try_into().ok()?);
+                if !scale.is_finite() || scale < 0.0 {
+                    return None;
+                }
                 let len = u32::from_le_bytes(bytes[5..9].try_into().ok()?) as usize;
                 let plen = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
                 if plen != len.div_ceil(2) {
@@ -194,6 +337,47 @@ impl QuantizedPayload {
                 let end = 13usize.checked_add(plen)?;
                 let packed = bytes.get(13..end)?.to_vec();
                 Some(QuantizedPayload::Q4 { scale, len, packed })
+            }
+            3 => {
+                if bytes.len() < 13 {
+                    return None;
+                }
+                let scale = f32::from_le_bytes(bytes[1..5].try_into().ok()?);
+                let zero_point = f32::from_le_bytes(bytes[5..9].try_into().ok()?);
+                if !scale.is_finite() || scale < 0.0 || !zero_point.is_finite() {
+                    return None;
+                }
+                let len = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
+                let end = 13usize.checked_add(len)?;
+                let data = bytes.get(13..end)?.to_vec();
+                Some(QuantizedPayload::Affine8 {
+                    scale,
+                    zero_point,
+                    data,
+                })
+            }
+            4 => {
+                if bytes.len() < 17 {
+                    return None;
+                }
+                let scale = f32::from_le_bytes(bytes[1..5].try_into().ok()?);
+                let zero_point = f32::from_le_bytes(bytes[5..9].try_into().ok()?);
+                if !scale.is_finite() || scale < 0.0 || !zero_point.is_finite() {
+                    return None;
+                }
+                let len = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
+                let plen = u32::from_le_bytes(bytes[13..17].try_into().ok()?) as usize;
+                if plen != len.div_ceil(2) {
+                    return None;
+                }
+                let end = 17usize.checked_add(plen)?;
+                let packed = bytes.get(17..end)?.to_vec();
+                Some(QuantizedPayload::Affine4 {
+                    scale,
+                    zero_point,
+                    len,
+                    packed,
+                })
             }
             _ => None,
         }
@@ -1038,5 +1222,46 @@ mod tests {
             parse_f32_field("q4_max_abs_err"),
             parse_f32_field("q4_min_cosine"),
         );
+    }
+
+    #[test]
+    fn test_affine4_and_affine8_outperform_symmetric_on_skewed_kv() {
+        let skewed: Vec<f32> = (0..64).map(|i| 4.0 + (i as f32) * 0.02).collect();
+        let rmse = |orig: &[f32], q: KvQuantization| {
+            let p = QuantizedPayload::from_f32(orig, q);
+            let recon = p.to_f32();
+            let mse = orig
+                .iter()
+                .zip(&recon)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / orig.len() as f32;
+            (mse.sqrt(), p.byte_size())
+        };
+        let (sym4_err, sym4_sz) = rmse(&skewed, KvQuantization::Q4);
+        let (aff4_err, aff4_sz) = rmse(&skewed, KvQuantization::Affine4);
+        let (sym8_err, _) = rmse(&skewed, KvQuantization::Q8);
+        let (aff8_err, _) = rmse(&skewed, KvQuantization::Affine8);
+
+        assert!(
+            aff4_err < sym4_err,
+            "Affine4 ({aff4_err}) should beat symmetric Q4 ({sym4_err}) on skewed values"
+        );
+        assert!(
+            aff8_err < sym8_err,
+            "Affine8 ({aff8_err}) should beat symmetric Q8 ({sym8_err}) on skewed values"
+        );
+        assert_eq!(aff4_sz, sym4_sz + 4);
+
+        // Extreme finite span must never overflow to NaN.
+        let extreme = vec![-3.0e38f32, 0.0, 3.0e38f32];
+        let p = QuantizedPayload::from_f32(&extreme, KvQuantization::Affine8);
+        let bytes = p.to_bytes();
+        let decoded = QuantizedPayload::from_bytes(&bytes).expect("valid Affine8 bytes");
+        assert!(decoded.to_f32().iter().all(|v| v.is_finite()));
+        // Corrupt negative/non-finite scale must be rejected by from_bytes.
+        let mut bad = bytes.clone();
+        bad[1..5].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(QuantizedPayload::from_bytes(&bad).is_none());
     }
 }

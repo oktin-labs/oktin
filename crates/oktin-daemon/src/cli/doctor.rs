@@ -8,7 +8,7 @@ pub(crate) fn cmd_profile() {
 pub(crate) fn cmd_doctor() {
     let as_json = std::env::args().any(|a| a == "--json");
     let profile = HardwareProfile::detect();
-    let gpu = CudaDeviceInfo::detect();
+    let gpu = gpu_info_with_rocm_fallback();
     let vram = VramBudget::from_info(&gpu, 512);
     let models = discover_installed_models();
     let sock = default_socket_path();
@@ -194,6 +194,29 @@ pub(crate) fn cmd_doctor() {
     );
 }
 
+fn gpu_info_with_rocm_fallback() -> CudaDeviceInfo {
+    let cuda = CudaDeviceInfo::detect();
+    if cuda.available {
+        return cuda;
+    }
+    match oktin_rocm::device_info() {
+        Ok(rocm) => CudaDeviceInfo {
+            device_id: 0,
+            available: true,
+            name: rocm.name,
+            total_vram_mb: (rocm.total_vram_bytes / (1024 * 1024)) as u64,
+            free_vram_mb: (rocm.free_vram_bytes / (1024 * 1024)) as u64,
+            driver_version: rocm.driver_version,
+            compute_cap: rocm.gfx_arch,
+            // Tensor cores and dp4a are NVIDIA kernel capabilities, so they are never
+            // present on AMD hardware; classify_gpu_caps yields false for non-sm_ archs (AMD gfx*).
+            has_tensor_cores: false,
+            has_dp4a: false,
+        },
+        Err(_) => cuda,
+    }
+}
+
 pub(crate) fn recommended_run_tip(gpu_available: bool, usable_vram_mb: u64) -> &'static str {
     if gpu_available && usable_vram_mb >= 3000 {
         "oktin run <model> --device gpu --quant q4 (add --mode shared for zero-freeze laptop/desktop coexistence)"
@@ -231,8 +254,25 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
         .iter()
         .map(|s| format!("\"{}\"", oktin_ipc::escape_json(s)))
         .collect();
+    let all_gpus = CudaDeviceInfo::detect_all();
+    let gpus_json: Vec<String> = all_gpus
+        .iter()
+        .map(|g| {
+            format!(
+                "{{\"id\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}}",
+                g.device_id,
+                oktin_ipc::escape_json(&g.name),
+                oktin_ipc::escape_json(&g.compute_cap),
+                oktin_ipc::escape_json(&g.driver_version),
+                g.total_vram_mb,
+                g.free_vram_mb,
+                g.has_tensor_cores,
+                g.has_dp4a,
+            )
+        })
+        .collect();
     format!(
-        "{{\"schema\":\"oktin.doctor.v1\",\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"logical_cores\":{},\"thread_budget\":{},\"simd_features\":[{}]}},\"memory\":{{\"total_mb\":{},\"available_mb\":{},\"hot_ram_budget_mb\":{}}},\"gpu\":{{\"available\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"vram_usable_mb\":{}}},\"storage\":{{\"class\":\"{}\",\"page_size\":{},\"sector_size\":{},\"io_strategy\":\"{:?}\",\"io_chunk_kb\":{},\"kv_compressor\":\"{}\"}},\"models_installed\":{},\"backends\":{{\"cpu\":true,\"cuda\":{},\"rocm\":{},\"metal\":{},\"vulkan\":{}}},\"daemon\":{{\"online\":{},\"socket\":\"{}\"}}}}",
+        "{{\"schema\":\"oktin.doctor.v1\",\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"logical_cores\":{},\"thread_budget\":{},\"simd_features\":[{}]}},\"memory\":{{\"total_mb\":{},\"available_mb\":{},\"hot_ram_budget_mb\":{}}},\"gpu\":{{\"available\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"vram_usable_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}},\"gpus\":[{}],\"storage\":{{\"class\":\"{}\",\"page_size\":{},\"sector_size\":{},\"io_strategy\":\"{:?}\",\"io_chunk_kb\":{},\"kv_compressor\":\"{}\"}},\"models_installed\":{},\"backends\":{{\"cpu\":true,\"cuda\":{},\"rocm\":{},\"metal\":{},\"vulkan\":{}}},\"daemon\":{{\"online\":{},\"socket\":\"{}\"}}}}",
         oktin_ipc::escape_json(env!("CARGO_PKG_VERSION")),
         oktin_ipc::escape_json(std::env::consts::OS),
         oktin_ipc::escape_json(std::env::consts::ARCH),
@@ -249,6 +289,9 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
         gpu.total_vram_mb,
         gpu.free_vram_mb,
         vram.usable_vram_mb,
+        gpu.has_tensor_cores,
+        gpu.has_dp4a,
+        gpus_json.join(","),
         oktin_ipc::escape_json(dev_profile.storage_class.as_str()),
         dev_profile.page_size,
         dev_profile.fs_sector_size,
@@ -326,6 +369,24 @@ mod tests {
         assert!(json.contains(
             "\"daemon\":{\"online\":false,\"socket\":\"/run/user/1000/oktin/oktin.sock\"}"
         ));
+    }
+
+    #[test]
+    fn rocm_fallback_is_noop_without_rocm_feature() {
+        if oktin_rocm::is_compiled() {
+            return;
+        }
+        let cuda = CudaDeviceInfo::detect();
+        let fallback = gpu_info_with_rocm_fallback();
+        assert_eq!(fallback.device_id, cuda.device_id);
+        assert_eq!(fallback.available, cuda.available);
+        assert_eq!(fallback.name, cuda.name);
+        assert_eq!(fallback.total_vram_mb, cuda.total_vram_mb);
+        assert_eq!(fallback.free_vram_mb, cuda.free_vram_mb);
+        assert_eq!(fallback.driver_version, cuda.driver_version);
+        assert_eq!(fallback.compute_cap, cuda.compute_cap);
+        assert_eq!(fallback.has_tensor_cores, cuda.has_tensor_cores);
+        assert_eq!(fallback.has_dp4a, cuda.has_dp4a);
     }
 
     #[test]

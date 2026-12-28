@@ -11,6 +11,8 @@ mod graphs;
 #[cfg(feature = "cuda")]
 mod kv_store;
 #[cfg(feature = "cuda")]
+mod multi_gpu;
+#[cfg(feature = "cuda")]
 mod prefill;
 #[cfg(feature = "cuda")]
 mod speculative;
@@ -21,6 +23,11 @@ pub use buffers::*;
 pub use kv_store::{
     MultiSeqKvPool, cuda_l2_pin_window, cuda_l2_reset_window, cuda_sm_version,
     cuda_supports_tma_wgmma, q4_unpack_magic_bf16, turbo_fwht_rotate_f32,
+};
+#[cfg(feature = "cuda")]
+pub use multi_gpu::{
+    InterGpuBridge, cuda_device_props, cuda_mem_info_device, geglu_tanh_mul_device,
+    logit_softcap_f32_device, scale_inplace_f32_device,
 };
 
 #[cfg(feature = "cuda")]
@@ -38,6 +45,7 @@ pub struct ResidentCudaEngine {
     pub embed_w: DeviceWeight,
     pub final_norm_w: DeviceBuf,
     pub lm_head_w: Option<DeviceWeight>, // None => tied to embed_w
+    pub score_head: Option<(DeviceWeight, usize)>, // (weight, out_dim) for rerank/classify
     pub layers: Vec<ResidentLayerWeights>,
     pub cpu_overflow: Option<Box<dyn oktin_backend::HybridCpuOverflow>>,
     pub k_caches: Vec<DeviceBuf>,
@@ -45,6 +53,8 @@ pub struct ResidentCudaEngine {
     pub k_scales: Vec<DeviceBuf>,
     pub v_scales: Vec<DeviceBuf>,
     pub kv_quant: oktin_protocol::KvMode,
+    pub seq_pool: MultiSeqKvPool,
+    pub pipeline_bridge: Option<InterGpuBridge>,
     // Scratch buffers
     d_hidden: DeviceBuf,
     d_normed: DeviceBuf,
@@ -157,6 +167,19 @@ impl ResidentCudaEngine {
         layers: Vec<ResidentLayerWeights>,
         kv_quant: oktin_protocol::KvMode,
     ) -> Result<Self, CudaError> {
+        if matches!(
+            kv_quant,
+            oktin_protocol::KvMode::Affine8 | oktin_protocol::KvMode::Affine4
+        ) {
+            eprintln!(
+                "oktin-cuda: KvMode::{kv_quant} currently aliases symmetric {} CUDA kernels (no affine zero-point buffer)",
+                if kv_quant == oktin_protocol::KvMode::Affine8 {
+                    "q8"
+                } else {
+                    "k8v4"
+                }
+            );
+        }
         let n_layers = layers.len();
         let (k_bytes, v_bytes, scale_bytes) = match kv_quant {
             oktin_protocol::KvMode::Bf16 => (
@@ -164,12 +187,14 @@ impl ResidentCudaEngine {
                 cfg.max_seq * cfg.kv_dim * 2,
                 0,
             ),
-            oktin_protocol::KvMode::Q8 => (
+            oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.num_kv_heads * 4,
             ),
-            oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => (
+            oktin_protocol::KvMode::K8V4
+            | oktin_protocol::KvMode::Turbo
+            | oktin_protocol::KvMode::Affine4 => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * (cfg.kv_dim / 2),
                 cfg.max_seq * cfg.num_kv_heads * 4,
@@ -189,8 +214,20 @@ impl ResidentCudaEngine {
         }
 
         let half = (cfg.head_dim / 2).max(1);
+        let r_dim = if cfg.rotary_dim > 0 && cfg.rotary_dim < cfg.head_dim {
+            (cfg.rotary_dim & !1).max(2)
+        } else {
+            cfg.head_dim
+        };
+        let r_half = r_dim / 2;
         let inv_freq: Vec<f32> = (0..half)
-            .map(|i| 1.0f32 / cfg.rope_theta.powf((2.0 * i as f32) / cfg.head_dim as f32))
+            .map(|i| {
+                if i < r_half {
+                    1.0f32 / cfg.rope_theta.powf((2.0 * i as f32) / r_dim as f32)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let inv_freq_bytes = unsafe {
             std::slice::from_raw_parts(inv_freq.as_ptr() as *const u8, inv_freq.len() * 4)
@@ -214,6 +251,11 @@ impl ResidentCudaEngine {
         } else {
             std::ptr::null_mut()
         };
+
+        let slot_bytes = k_bytes
+            .saturating_add(v_bytes)
+            .saturating_add(scale_bytes.saturating_mul(2));
+        let max_slots = 8;
 
         Ok(Self {
             d_hidden: DeviceBuf::alloc(cfg.hidden * 4)?,
@@ -253,6 +295,7 @@ impl ResidentCudaEngine {
             embed_w,
             final_norm_w,
             lm_head_w,
+            score_head: None,
             layers,
             cpu_overflow: None,
             k_caches,
@@ -260,6 +303,8 @@ impl ResidentCudaEngine {
             k_scales,
             v_scales,
             kv_quant,
+            seq_pool: MultiSeqKvPool::new(max_slots, slot_bytes),
+            pipeline_bridge: None,
             cached_tokens: Vec::new(),
             host_logits_scratch: Vec::new(),
             host_hidden_scratch: Vec::new(),
@@ -269,6 +314,19 @@ impl ResidentCudaEngine {
             sampling: SamplingConfig::default(),
             rng_state: 42,
         })
+    }
+
+    pub fn verify_kernels_loaded(&self) -> Result<(), CudaError> {
+        if self.layers.is_empty() || self.embed_w.bytes() == 0 || self.final_norm_w.bytes() == 0 {
+            return Err(CudaError::KernelError(-1));
+        }
+        if self.k_caches.len() != self.layers.len() || self.v_caches.len() != self.layers.len() {
+            return Err(CudaError::KernelError(-2));
+        }
+        if self.d_inv_freq.bytes() == 0 {
+            return Err(CudaError::KernelError(-3));
+        }
+        Ok(())
     }
 
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
@@ -300,5 +358,50 @@ impl ResidentCudaEngine {
 
     pub fn set_cpu_overflow(&mut self, overflow: Box<dyn oktin_backend::HybridCpuOverflow>) {
         self.cpu_overflow = Some(overflow);
+    }
+
+    pub fn set_score_head(&mut self, weight: DeviceWeight, out_dim: usize) {
+        self.score_head = Some((weight, out_dim));
+    }
+
+    pub fn has_score_head(&self) -> bool {
+        self.score_head.is_some()
+    }
+
+    pub fn allocate_sequence(&mut self, seq_id: u64) -> Option<usize> {
+        self.seq_pool.allocate_slot(seq_id)
+    }
+
+    pub fn release_sequence(&mut self, seq_id: u64) -> bool {
+        self.seq_pool.release_slot(seq_id)
+    }
+
+    pub fn attach_inter_gpu_bridge(&mut self, bridge: InterGpuBridge) {
+        self.pipeline_bridge = Some(bridge);
+    }
+
+    /// Transfers `self.d_hidden` via `pipeline_bridge` if attached.
+    ///
+    /// Returns `Ok(false)` when no bridge is attached, or `Ok(true)` after a non-P2P loopback
+    /// transfer (`bridge.src_dev == bridge.dst_dev && !bridge.use_p2p`). Cross-device transfers
+    /// require an explicit peer destination pointer on `bridge.dst_dev` via
+    /// `InterGpuBridge::transfer_hidden`.
+    pub fn handoff_hidden_to_peer(&mut self) -> Result<bool, CudaError> {
+        let Some(ref bridge) = self.pipeline_bridge else {
+            return Ok(false);
+        };
+        if bridge.src_dev != bridge.dst_dev || bridge.use_p2p {
+            return Err(CudaError::KernelError(-1));
+        }
+        unsafe {
+            bridge.transfer_hidden(
+                self.d_hidden.as_ptr(),
+                self.decode_stream,
+                self.d_hidden.as_ptr(),
+                self.decode_stream,
+                self.d_hidden.bytes(),
+            )?;
+        }
+        Ok(true)
     }
 }

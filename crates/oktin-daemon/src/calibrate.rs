@@ -47,15 +47,22 @@ impl CalibrationProfile {
             n_heads
         };
         let entries = loader.tensor_entries();
+        let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
+            "model.layers."
+        } else {
+            "layers."
+        };
+        let q_name = format!("{layer_prefix}0.self_attn.q_proj.weight");
+        let k_name = format!("{layer_prefix}0.self_attn.k_proj.weight");
         let q_dim = entries
             .iter()
-            .find(|e| e.name == "model.layers.0.self_attn.q_proj.weight")
+            .find(|e| e.name == q_name)
             .and_then(|e| e.shape.first().copied())
             .map(|d| d as u64)
             .unwrap_or(h);
         let kv_dim = entries
             .iter()
-            .find(|e| e.name == "model.layers.0.self_attn.k_proj.weight")
+            .find(|e| e.name == k_name)
             .and_then(|e| e.shape.first().copied())
             .map(|d| d as u64)
             .unwrap_or_else(|| n_kv * (h / n_heads).max(1));

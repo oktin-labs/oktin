@@ -1,5 +1,6 @@
 pub mod calibrate;
 pub mod cuda_loader;
+pub mod profiles;
 
 use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;
@@ -13,7 +14,7 @@ use oktin_protocol::{LogLevel, RunReceipt, ZdrMode, ZdrPolicy, oktin_log};
 use oktin_scheduler::{BatchScheduler, BatchTicket};
 use oktin_tokenizer::BpeTokenizer;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,14 +57,17 @@ pub struct DaemonState {
     #[cfg(feature = "cuda")]
     pub cuda: CudaRuntimeState,
     pub json_mode: AtomicBool,
+    pub pending_session_configs: Mutex<HashMap<String, String>>,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
     pub live_prefill_chunk: AtomicUsize,
     pub live_yield_ms: AtomicU64,
     pub live_trim_level: AtomicU8,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub batch_scheduler: BatchScheduler,
+    pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
+    pub load_ms: AtomicU64,
 }
 
 impl DaemonState {
@@ -84,7 +88,33 @@ impl DaemonState {
             TransformerEngine::from_loader_profile(&profile, model.as_deref(), cold_dir);
         engine.set_allow_prefix_cache(false);
 
-        let arch_desc = Self::detect_arch(&model_name);
+        let arch_desc = model
+            .as_deref()
+            .map(|m| m.metadata().model_type.as_str())
+            .filter(|mt| !mt.is_empty())
+            .map(oktin_loader::arch::ModelArch::from_model_type)
+            .filter(|a| *a != oktin_loader::arch::ModelArch::Unknown)
+            .map(|a| a.descriptor())
+            .unwrap_or_else(|| Self::detect_arch(&model_name));
+        // Default to 1 because resident engines share a single mutable KV cache and
+        // sampling config per daemon instance; callers may opt into 2..=16 explicitly.
+        let max_concurrent = std::env::var("OKTIN_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(1);
+        let mut profile_registry = profiles::ModelProfileRegistry::default();
+        if let Some(cfg_path) = std::env::var_os("OKTIN_PROFILES_FILE")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|home| Path::new(&home).join(".oktin").join("profiles.conf"))
+            })
+        {
+            let _ = profile_registry.load_from_file(&cfg_path);
+        }
         Self {
             profile,
             model,
@@ -96,14 +126,17 @@ impl DaemonState {
             #[cfg(feature = "cuda")]
             cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
+            pending_session_configs: Mutex::new(HashMap::new()),
             governor_mode: Mutex::new(oktin_hw::governor::GovernorMode::Auto),
             live_prefill_chunk: AtomicUsize::new(32),
             live_yield_ms: AtomicU64::new(0),
             live_trim_level: AtomicU8::new(0),
             active_requests: Mutex::new(HashMap::new()),
-            batch_scheduler: BatchScheduler::new(1, 32),
+            batch_scheduler: BatchScheduler::new(max_concurrent, 32),
+            profiles: Mutex::new(profile_registry),
             arch_desc,
             zdr: ZdrPolicy::strict(),
+            load_ms: AtomicU64::new(0),
         }
     }
 
@@ -124,11 +157,15 @@ impl DaemonState {
             oktin_loader::arch::ModelArch::Qwen3
         } else if lower.contains("qwen") {
             oktin_loader::arch::ModelArch::Qwen2
+        } else if lower.contains("gemma2") || lower.contains("gemma-2") {
+            oktin_loader::arch::ModelArch::Gemma2
         } else if lower.contains("gemma") {
             oktin_loader::arch::ModelArch::Gemma3
         } else if lower.contains("phi") {
             oktin_loader::arch::ModelArch::Phi4Mini
-        } else if lower.contains("mistral") || lower.contains("mixtral") {
+        } else if lower.contains("mixtral") {
+            oktin_loader::arch::ModelArch::Mixtral
+        } else if lower.contains("mistral") {
             oktin_loader::arch::ModelArch::Mistral
         } else if lower.contains("deepseek") {
             oktin_loader::arch::ModelArch::DeepSeek
@@ -160,6 +197,7 @@ impl DaemonState {
         let state = Arc::clone(self);
         thread::spawn(move || {
             let mut last_auto_trim = Instant::now() - Duration::from_secs(60);
+            let mut last_trim_level = oktin_hw::governor::TrimLevel::L0Normal;
             loop {
                 thread::sleep(Duration::from_millis(500));
                 let mode = state
@@ -176,6 +214,14 @@ impl DaemonState {
                 state
                     .live_trim_level
                     .store(plan.trim_level.as_u8(), Ordering::Relaxed);
+
+                if plan.trim_level != last_trim_level
+                    && let Ok(mut cq) = state.cpu_q4_engine.try_lock()
+                    && let Some(ref mut ce) = *cq
+                {
+                    ce.set_trim_level(plan.trim_level);
+                    last_trim_level = plan.trim_level;
+                }
 
                 if plan.trim_level >= oktin_hw::governor::TrimLevel::L3DowngradeOrUnload
                     && last_auto_trim.elapsed() >= Duration::from_secs(5)
@@ -210,12 +256,6 @@ impl DaemonState {
                 }
             }
         });
-    }
-
-    pub fn set_backend_engine(&self, engine: Box<dyn oktin_backend::ComputeBackend>) {
-        if let Ok(mut g) = self.backend_engine.lock() {
-            *g = Some(engine);
-        }
     }
 
     pub fn set_cpu_q4_engine(&self, engine: oktin_core::CpuResidentEngine) {
@@ -295,6 +335,92 @@ impl DaemonState {
     }
 }
 
+pub fn daemon_pid_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".pid");
+    std::path::PathBuf::from(os)
+}
+
+pub fn daemon_device_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".device");
+    std::path::PathBuf::from(os)
+}
+
+pub fn normalize_device_label(device: &str) -> Option<&'static str> {
+    match device.trim().to_ascii_lowercase().as_str() {
+        "cuda" | "gpu" => Some("gpu"),
+        "hybrid" => Some("hybrid"),
+        "cpu" => Some("cpu"),
+        "auto" => Some("auto"),
+        _ => None,
+    }
+}
+
+/// Reads a small regular sidecar file (e.g. `.pid` or `.device`) safely:
+/// rejects symlinks, non-regular files (such as FIFOs), and files exceeding `max_bytes`.
+pub fn read_sidecar_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK prevents following symlink races or blocking on FIFOs.
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        opts.custom_flags(0x0000_8000 | 0x0000_0800);
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        opts.custom_flags(0x0002_0000 | 0x0000_0800);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0000_0100 | 0x0000_0004);
+    }
+    let file = opts.open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Atomically writes a small private sidecar file (`0600` on Unix) without following symlinks.
+pub fn write_sidecar_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    static SIDECAR_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = SIDECAR_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{nonce}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(contents.as_bytes())?;
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn parse_pid(contents: &str) -> Option<u32> {
+    let pid: u32 = contents.trim().parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
 pub fn serve_server(server: IpcServer, state: Arc<DaemonState>) -> Result<(), IpcError> {
     loop {
         let stream = server.accept()?;
@@ -311,13 +437,10 @@ pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
     };
     let mut reader = BufReader::new(stream);
     let writer = Arc::new(Mutex::new(writer_stream));
-    let mut line = String::new();
-
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {
+        match oktin_ipc::read_bounded_ipc_line(&mut reader, oktin_ipc::MAX_IPC_FRAME_BYTES) {
+            Ok(None) => break, // EOF
+            Ok(Some(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -358,25 +481,10 @@ pub(crate) fn tokenize_words(text: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Returns the current process resident set size (RSS) in MiB by reading
-/// `/proc/self/statm` on Linux. Returns `0` on unsupported platforms or errors.
+/// Returns the current process resident set size (RSS) in MiB.
+/// Delegates to `oktin_hw::process_rss_mb()` (Linux `/proc/self/status`, Windows `K32GetProcessMemoryInfo`).
 pub fn current_process_rss_mb() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
-            && let Some(rss_pages_str) = statm.split_whitespace().nth(1)
-            && let Ok(rss_pages) = rss_pages_str.parse::<u64>()
-        {
-            let page_size = oktin_hw::profile::detect_page_size() as u64;
-            let bytes = rss_pages.saturating_mul(if page_size > 0 { page_size } else { 4096 });
-            return bytes / (1024 * 1024);
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
+    oktin_hw::process_rss_mb()
 }
 
 pub(crate) fn append_daemon_run_receipt(zdr: ZdrPolicy, receipt: RunReceipt) {
@@ -420,21 +528,6 @@ pub(crate) fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> s
     guard.write_all(&buf)?;
     guard.flush()?;
     Ok(())
-}
-
-pub fn load_optional_model(path: Option<&Path>) -> Result<(Option<MappedModel>, String), String> {
-    match path {
-        Some(p) => {
-            let mapped = MappedModel::open(p).map_err(|e| format!("failed to load model: {e}"))?;
-            let name = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("custom-model")
-                .to_string();
-            Ok((Some(mapped), name))
-        }
-        None => Ok((None, "oktin-v0.1".to_string())),
-    }
 }
 
 pub type LoadedModelBundle = (
@@ -604,5 +697,52 @@ pub fn load_optional_model_auto(path: Option<&Path>) -> Result<LoadedModelBundle
             Ok((Some(loader), tokenizer, name))
         }
         None => Ok((None, None, "oktin-v0.1".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod pid_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_daemon_pid_path_appends_pid_extension() {
+        let sock = Path::new("/tmp/oktin/oktin.sock");
+        assert_eq!(
+            daemon_pid_path(sock),
+            Path::new("/tmp/oktin/oktin.sock.pid")
+        );
+        assert_eq!(
+            daemon_device_path(sock),
+            Path::new("/tmp/oktin/oktin.sock.device")
+        );
+        assert_eq!(normalize_device_label("cuda"), Some("gpu"));
+        assert_eq!(normalize_device_label("GPU"), Some("gpu"));
+        assert_eq!(normalize_device_label(" cpu "), Some("cpu"));
+        assert_eq!(normalize_device_label("hybrid"), Some("hybrid"));
+        assert_eq!(normalize_device_label("AUTO"), Some("auto"));
+        assert_eq!(normalize_device_label("cuda:0"), None);
+        assert_eq!(normalize_device_label("mps"), None);
+        assert_eq!(normalize_device_label(""), None);
+    }
+
+    #[test]
+    fn test_sidecar_write_and_bounded_read() {
+        let path = std::env::temp_dir().join(format!("oktin_sidecar_{}.test", std::process::id()));
+        write_sidecar_private(&path, "cpu").expect("write sidecar");
+        assert_eq!(read_sidecar_bounded(&path, 64).as_deref(), Some("cpu"));
+        assert_eq!(read_sidecar_bounded(&path, 2), None);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_sidecar_bounded(&path, 64), None);
+    }
+
+    #[test]
+    fn test_parse_pid_validates_positive_integers() {
+        assert_eq!(parse_pid("12345"), Some(12345));
+        assert_eq!(parse_pid("  42\r\n"), Some(42));
+        assert_eq!(parse_pid("0"), None);
+        assert_eq!(parse_pid("-5"), None);
+        assert_eq!(parse_pid(""), None);
+        assert_eq!(parse_pid("not-a-pid"), None);
     }
 }

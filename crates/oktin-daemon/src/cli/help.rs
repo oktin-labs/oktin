@@ -6,10 +6,14 @@ pub fn print_usage() {
          Available Commands:\n\
            serve | up    Start oktin daemon (CPU, GPU, or Hybrid)\n\
            run           Run a model (auto-detects best device, defaults to Q4)\n\
+           embed         Compute dense text embeddings (mean | cls | last | weighted_mean)\n\
+           rerank        Rank documents against a query by relevance score\n\
+           classify      Classify text or compute reward score\n\
            pull          Pull a SafeTensors model from Hugging Face (single or sharded)\n\
            list | ls     List models\n\
            ps            List running models\n\
            show          Show information for a model\n\
+           inspect       Header-only compatibility & RAM/VRAM inspection (zero weight load)\n\
            stop | unload Stop a running model and release RAM/VRAM\n\
            rm            Remove a model (or --cache to clear .oktin Q4 cache)\n\
            trim          Reclaim daemon KV/scratch memory without unloading weights\n\
@@ -71,6 +75,11 @@ pub fn print_command_help(cmd: &str) -> bool {
                --device <mode>                     Explicit device mode\n\
                --q4 | --bf16                       Select weight precision (default: --q4)\n\
                --quant <tier>                      Explicit quantization tier\n\
+               -q, --quiet                         Print pure generated text only (for pipes/bots)\n\
+               --json-stream                       Emit NDJSON events per line (for bots/scripts)\n\
+               --system <prompt>                   Optional system prompt\n\
+               --devices <0,1>                     Comma-separated GPU device IDs (multi-GPU)\n\
+               --gpu-split <auto|50,50>            Layer split ratio across GPUs\n\
                --socket <path>                     Override IPC socket path\n\
                --verify-cache                      Verify full .oktin checksum on open\n\
                --zdr-mode <mode>                   ZDR policy: strict | ephemeral | standard\n\

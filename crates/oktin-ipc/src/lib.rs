@@ -25,6 +25,16 @@ pub enum Method {
     Trim,
     ModeSet,
     GovernorStatus,
+    MemoryStats,
+    Embed,
+    Rerank,
+    Score,
+    Classify,
+    Transcribe,
+    Tokenize,
+    Detokenize,
+    ProfileSet,
+    ProfileList,
     Unknown(String),
 }
 
@@ -40,6 +50,16 @@ impl Method {
             "trim" => Method::Trim,
             "mode.set" => Method::ModeSet,
             "governor.status" => Method::GovernorStatus,
+            "memory.stats" => Method::MemoryStats,
+            "embed" => Method::Embed,
+            "rerank" => Method::Rerank,
+            "score" => Method::Score,
+            "classify" => Method::Classify,
+            "transcribe" => Method::Transcribe,
+            "tokenize" => Method::Tokenize,
+            "detokenize" => Method::Detokenize,
+            "profile.set" => Method::ProfileSet,
+            "profile.list" => Method::ProfileList,
             other => Method::Unknown(other.to_string()),
         }
     }
@@ -55,6 +75,16 @@ impl Method {
             Method::Trim => "trim",
             Method::ModeSet => "mode.set",
             Method::GovernorStatus => "governor.status",
+            Method::MemoryStats => "memory.stats",
+            Method::Embed => "embed",
+            Method::Rerank => "rerank",
+            Method::Score => "score",
+            Method::Classify => "classify",
+            Method::Transcribe => "transcribe",
+            Method::Tokenize => "tokenize",
+            Method::Detokenize => "detokenize",
+            Method::ProfileSet => "profile.set",
+            Method::ProfileList => "profile.list",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -66,6 +96,7 @@ pub struct Request {
     pub method: Method,
     pub model: Option<String>,
     pub prompt: Option<String>,
+    pub system: Option<String>,
     pub target_id: Option<String>,
 }
 
@@ -84,6 +115,7 @@ impl Request {
         let model = extract_json_string(trimmed, "model");
         let prompt = extract_json_string(trimmed, "prompt")
             .or_else(|| extract_json_string(trimmed, "content"));
+        let system = extract_json_string(trimmed, "system");
         let target_id = extract_json_string(trimmed, "target_id");
 
         Ok(Self {
@@ -91,6 +123,7 @@ impl Request {
             method: Method::parse(&method_str),
             model,
             prompt,
+            system,
             target_id,
         })
     }
@@ -102,6 +135,9 @@ impl Request {
         }
         if let Some(p) = &self.prompt {
             params.push(format!("\"prompt\":\"{}\"", escape_json(p)));
+        }
+        if let Some(s) = &self.system {
+            params.push(format!("\"system\":\"{}\"", escape_json(s)));
         }
         if let Some(t) = &self.target_id {
             params.push(format!("\"target_id\":\"{}\"", escape_json(t)));
@@ -241,6 +277,189 @@ pub fn format_governor_status(
         psi_mem_some,
         thermal
     )
+}
+
+pub fn format_memory_stats(
+    id: &str,
+    load_ms: f64,
+    weights_mb: f64,
+    kv_cache_mb: f64,
+    scratch_mb: f64,
+    peak_rss_mb: u64,
+    vram_mb: u64,
+) -> String {
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"memory\",\"load_ms\":{:.2},\"weights_mb\":{:.2},\"kv_cache_mb\":{:.2},\"scratch_mb\":{:.2},\"peak_rss_mb\":{},\"vram_mb\":{}}}",
+        escape_json(id),
+        load_ms,
+        weights_mb,
+        kv_cache_mb,
+        scratch_mb,
+        peak_rss_mb,
+        vram_mb
+    )
+}
+
+pub fn format_embedding(id: &str, embedding: &[f32], prompt_tokens: usize) -> String {
+    let mut vec_str = String::with_capacity(embedding.len().saturating_mul(10) + 2);
+    vec_str.push('[');
+    for (i, &v) in embedding.iter().enumerate() {
+        if i > 0 {
+            vec_str.push(',');
+        }
+        let clean = if v.is_finite() { v } else { 0.0 };
+        vec_str.push_str(&format!("{clean:.6}"));
+    }
+    vec_str.push(']');
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"embedding\",\"embedding\":{},\"prompt_tokens\":{}}}",
+        escape_json(id),
+        vec_str,
+        prompt_tokens
+    )
+}
+
+pub fn format_rerank_scores(id: &str, scores: &[(usize, f32)], prompt_tokens: usize) -> String {
+    let items: Vec<String> = scores
+        .iter()
+        .map(|&(idx, s)| {
+            let clean = if s.is_finite() { s } else { 0.0 };
+            format!("{{\"index\":{idx},\"score\":{clean:.6}}}")
+        })
+        .collect();
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"rerank\",\"results\":[{}],\"prompt_tokens\":{}}}",
+        escape_json(id),
+        items.join(","),
+        prompt_tokens
+    )
+}
+
+pub fn format_classification(
+    id: &str,
+    scores: &[(String, usize, f32)],
+    prompt_tokens: usize,
+) -> String {
+    let items: Vec<String> = scores
+        .iter()
+        .map(|(label, idx, s)| {
+            let clean = if s.is_finite() { *s } else { 0.0 };
+            format!(
+                "{{\"label\":\"{}\",\"index\":{idx},\"score\":{clean:.6}}}",
+                escape_json(label)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"classify\",\"scores\":[{}],\"prompt_tokens\":{}}}",
+        escape_json(id),
+        items.join(","),
+        prompt_tokens
+    )
+}
+
+pub fn format_transcription(id: &str, text: &str, language: Option<&str>) -> String {
+    let lang = language
+        .map(|l| format!("\"{}\"", escape_json(l)))
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"transcription\",\"text\":\"{}\",\"language\":{}}}",
+        escape_json(id),
+        escape_json(text),
+        lang
+    )
+}
+
+pub fn format_tokens(id: &str, tokens: &[u32]) -> String {
+    let body = tokens
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"tokens\",\"tokens\":[{body}],\"count\":{}}}",
+        escape_json(id),
+        tokens.len()
+    )
+}
+
+pub fn format_detokenize(id: &str, text: &str) -> String {
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"detokenize\",\"prompt\":\"{}\"}}",
+        escape_json(id),
+        escape_json(text)
+    )
+}
+
+/// Extracts a boolean field from a compact JSON object string.
+pub fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let pattern = format!("\"{key}\"");
+    let mut search_from = 0;
+    while let Some(rel_idx) = json[search_from..].find(&pattern) {
+        let key_start = search_from + rel_idx;
+        let after_key = &json[key_start + pattern.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if val.starts_with("true") {
+                return Some(true);
+            }
+            if val.starts_with("false") {
+                return Some(false);
+            }
+        }
+        search_from = key_start + pattern.len();
+    }
+    None
+}
+
+/// Extracts a JSON array of strings for `key` (supports escaped quotes, `\b`, `\f`, and `\uXXXX`).
+pub fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
+    let pattern = format!("\"{key}\"");
+    let mut out = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel_idx) = json[search_from..].find(&pattern) {
+        let key_start = search_from + rel_idx;
+        let after_key = &json[key_start + pattern.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':')
+            && let Some(mut rest) = after_colon.trim_start().strip_prefix('[')
+        {
+            loop {
+                rest = rest.trim_start();
+                if rest.starts_with(']') || rest.is_empty() {
+                    return out;
+                }
+                if let Some(body) = rest.strip_prefix('"') {
+                    let Some((s, consumed)) = parse_json_string_body_with_len(body) else {
+                        return out;
+                    };
+                    out.push(s);
+                    rest = body[consumed..].trim_start();
+                    if let Some(after_comma) = rest.strip_prefix(',') {
+                        rest = after_comma;
+                    } else {
+                        return out;
+                    }
+                } else {
+                    return out;
+                }
+            }
+        }
+        search_from = key_start + pattern.len();
+    }
+    out
+}
+
+/// Extracts a numeric JSON field (integer or floating point) from a compact JSON object string.
+pub fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f64>().ok()
 }
 
 #[cfg(unix)]
@@ -581,23 +800,28 @@ impl IpcClient {
 /// Maximum allowed NDJSON IPC frame size (32 MiB) to prevent unbounded memory allocation.
 pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
-fn read_bounded_ipc_line<R: BufRead>(
+pub fn read_bounded_ipc_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>, IpcError> {
-    let mut buf = String::new();
-    let bytes = io::Read::take(reader, max_bytes as u64 + 1).read_line(&mut buf)?;
+    let mut raw = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(2);
+    let bytes = io::Read::take(reader, limit).read_until(b'\n', &mut raw)?;
     if bytes == 0 {
         return Ok(None);
     }
-    if bytes > max_bytes {
+    while matches!(raw.last(), Some(b'\n' | b'\r')) {
+        raw.pop();
+    }
+    if raw.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "IPC frame exceeds maximum allowed size",
         )
         .into());
     }
-    Ok(Some(buf.trim_end_matches(['\r', '\n']).to_string()))
+    let line = String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(line))
 }
 
 pub fn escape_json(input: &str) -> String {
@@ -638,13 +862,17 @@ pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
 }
 
 fn parse_json_string_body(s: &str) -> Option<String> {
+    parse_json_string_body_with_len(s).map(|(out, _)| out)
+}
+
+fn parse_json_string_body_with_len(s: &str) -> Option<(String, usize)> {
     let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
+    let mut chars = s.char_indices();
+    while let Some((idx, ch)) = chars.next() {
         match ch {
-            '"' => return Some(out),
+            '"' => return Some((out, idx + 1)),
             '\\' => {
-                let esc = chars.next()?;
+                let (_, esc) = chars.next()?;
                 match esc {
                     '"' => out.push('"'),
                     '\\' => out.push('\\'),
@@ -655,12 +883,28 @@ fn parse_json_string_body(s: &str) -> Option<String> {
                     'b' => out.push('\u{0008}'),
                     'f' => out.push('\u{000c}'),
                     'u' => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        if hex.len() != 4 {
-                            return None;
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            hex.push(chars.next()?.1);
                         }
                         let code = u32::from_str_radix(&hex, 16).ok()?;
-                        out.push(char::from_u32(code)?);
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if chars.next()?.1 != '\\' || chars.next()?.1 != 'u' {
+                                return None;
+                            }
+                            let mut low_hex = String::with_capacity(4);
+                            for _ in 0..4 {
+                                low_hex.push(chars.next()?.1);
+                            }
+                            let low = u32::from_str_radix(&low_hex, 16).ok()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            out.push(char::from_u32(combined)?);
+                        } else {
+                            out.push(char::from_u32(code)?);
+                        }
                     }
                     other => out.push(other),
                 }
@@ -692,6 +936,7 @@ mod tests {
             method: Method::InferStream,
             model: Some("oktin-demo-0.1".to_string()),
             prompt: Some("Halo \"Oktin\"\nBaris 2".to_string()),
+            system: Some("Be concise.".to_string()),
             target_id: None,
         };
         let line = req.to_ndjson_line();
@@ -703,6 +948,7 @@ mod tests {
             method: Method::Trim,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         };
         let trim_line = trim_req.to_ndjson_line();
@@ -711,6 +957,70 @@ mod tests {
         let resp = format_trimmed("trim-1", 4096);
         assert!(resp.contains("\"event\":\"trimmed\""));
         assert!(resp.contains("\"reclaimed_bytes\":4096"));
+
+        assert_eq!(Method::parse("embed"), Method::Embed);
+        assert_eq!(Method::parse("rerank"), Method::Rerank);
+        assert_eq!(Method::parse("score"), Method::Score);
+        assert_eq!(Method::parse("classify"), Method::Classify);
+        assert_eq!(Method::parse("transcribe"), Method::Transcribe);
+        assert_eq!(Method::parse("profile.set"), Method::ProfileSet);
+        assert_eq!(Method::parse("profile.list"), Method::ProfileList);
+        assert_eq!(Method::ProfileSet.as_str(), "profile.set");
+        assert_eq!(Method::ProfileList.as_str(), "profile.list");
+
+        let profile_set_req = Request {
+            id: "ps-1".to_string(),
+            method: Method::ProfileSet,
+            model: Some("fast".to_string()),
+            prompt: Some("qwen3-8b|max_tokens=128|temperature=0.2".to_string()),
+            system: None,
+            target_id: None,
+        };
+        let profile_set_parsed = Request::parse_ndjson_line(&profile_set_req.to_ndjson_line())
+            .expect("parse profile.set");
+        assert_eq!(profile_set_parsed, profile_set_req);
+
+        let profile_list_req = Request {
+            id: "pl-1".to_string(),
+            method: Method::ProfileList,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        };
+        let profile_list_parsed = Request::parse_ndjson_line(&profile_list_req.to_ndjson_line())
+            .expect("parse profile.list");
+        assert_eq!(profile_list_parsed, profile_list_req);
+
+        let emb = format_embedding("e1", &[0.5, -0.25, f32::NAN], 4);
+        assert!(emb.contains("\"event\":\"embedding\""));
+        assert!(emb.contains("[0.500000,-0.250000,0.000000]"));
+
+        let rk = format_rerank_scores("r1", &[(1, 0.91), (0, 0.12)], 12);
+        assert!(rk.contains("\"event\":\"rerank\""));
+        assert!(rk.contains("\"index\":1,\"score\":0.910000"));
+
+        let cls = format_classification("c1", &[("positive".to_string(), 1, 0.88)], 6);
+        assert!(cls.contains("\"event\":\"classify\""));
+        assert!(cls.contains("\"label\":\"positive\""));
+
+        let tr = format_transcription("t1", "halo dunia", Some("id"));
+        assert!(tr.contains("\"event\":\"transcription\""));
+        assert!(tr.contains("\"language\":\"id\""));
+
+        let arr = extract_json_string_array(
+            r#"{"query":"hi","documents":["doc \"1\"","doc 2"],"normalize":true}"#,
+            "documents",
+        );
+        assert_eq!(arr, vec!["doc \"1\"", "doc 2"]);
+        assert_eq!(
+            extract_json_bool(r#"{"normalize":true}"#, "normalize"),
+            Some(true)
+        );
+        assert_eq!(
+            extract_json_bool(r#"{"normalize": false}"#, "normalize"),
+            Some(false)
+        );
     }
 
     #[test]
@@ -743,6 +1053,7 @@ mod tests {
                 method: Method::Ping,
                 model: None,
                 prompt: None,
+                system: None,
                 target_id: None,
             })
             .expect("send");

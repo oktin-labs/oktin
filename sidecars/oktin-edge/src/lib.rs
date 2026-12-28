@@ -89,6 +89,10 @@ impl CommercialGateway {
         self.keys.insert(api_key.to_string(), profile);
     }
 
+    pub fn has_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     pub fn authenticate(&self, header_val: Option<&str>) -> Result<TenantProfile, EdgeError> {
         let Some(val) = header_val else {
             return Err(EdgeError::Unauthorized("missing Authorization header"));
@@ -193,6 +197,12 @@ pub struct EdgeServer {
 
 impl EdgeServer {
     pub fn bind(addr: SocketAddr, gateway: Arc<CommercialGateway>) -> Result<Self, io::Error> {
+        if !addr.ip().is_loopback() && !gateway.has_keys() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing non-loopback bind without API key",
+            ));
+        }
         let listener = TcpListener::bind(addr)?;
         Ok(Self {
             listener,
@@ -390,8 +400,14 @@ fn handle_http_connection(
         return Ok(());
     }
 
-    // Prevent cross-origin browser CSRF when running with --no-auth-loopback.
-    if gw.allow_loopback_no_auth() && has_origin && auth_header.is_none() {
+    let is_empty_auth = match auth_header.as_deref().map(str::trim) {
+        None | Some("" | "Bearer") => true,
+        Some(v) => v
+            .strip_prefix("Bearer ")
+            .map(|t| t.trim().is_empty())
+            .unwrap_or(false),
+    };
+    if gw.allow_loopback_no_auth() && has_origin && is_empty_auth {
         write_http_response(
             &mut stream,
             403,
@@ -455,18 +471,10 @@ fn handle_http_connection(
         return Ok(());
     }
 
-    // Authenticate client (or allow unauthenticated / empty-Bearer loopback when explicitly enabled)
     let is_loopback = stream
         .peer_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
-    let is_empty_auth = match auth_header.as_deref().map(str::trim) {
-        None | Some("" | "Bearer") => true,
-        Some(v) => v
-            .strip_prefix("Bearer ")
-            .map(|t| t.trim().is_empty())
-            .unwrap_or(false),
-    };
     let tenant = if is_empty_auth && gw.allow_loopback_no_auth() && is_loopback {
         TenantProfile {
             tenant_id: "local-loopback".to_string(),
@@ -528,7 +536,7 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
-        let mut body_bytes = vec![0u8; content_length];
+        let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
         let mode_val = extract_json_string(&body_str, "mode").unwrap_or_default();
@@ -552,6 +560,7 @@ fn handle_http_connection(
             method: Method::ModeSet,
             model: None,
             prompt: Some(mode_val),
+            system: None,
             target_id: None,
         }) {
             let body = format!("{{\"error\":{{\"message\":\"IPC mode request failed: {e}\"}}}}");
@@ -595,7 +604,7 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
-        let mut body_bytes = vec![0u8; content_length];
+        let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
         let prompt = extract_prompt_from_messages(&body_str);
@@ -618,7 +627,7 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
-        let mut body_bytes = vec![0u8; content_length];
+        let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
         let model = extract_json_string(&body_str, "model");
@@ -655,7 +664,7 @@ fn handle_http_connection(
                 return Ok(());
             }
         };
-        let req_id = format!("msg_{}", now_nanos());
+        let req_id = next_req_id("msg");
         let samp_parts = build_sampling_config(&body_str, false);
         if !samp_parts.is_empty() {
             if let Err(e) = ipc.send_request(&Request {
@@ -663,7 +672,8 @@ fn handle_http_connection(
                 method: Method::SessionConfig,
                 model: model.clone(),
                 prompt: Some(samp_parts.join(";")),
-                target_id: None,
+                system: None,
+                target_id: Some(req_id.clone()),
             }) {
                 let body = format!("{{\"error\":{{\"message\":\"IPC config failed: {e}\"}}}}");
                 write_http_response(
@@ -682,6 +692,7 @@ fn handle_http_connection(
             method: Method::InferStream,
             model: model.clone(),
             prompt: Some(full_prompt),
+            system: None,
             target_id: None,
         }) {
             let body = format!("{{\"error\":{{\"message\":\"IPC request failed: {e}\"}}}}");
@@ -696,7 +707,7 @@ fn handle_http_connection(
         }
         let model_esc = oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
         if is_stream {
-            let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+            let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n: keep-alive\n\n";
             stream.write_all(sse_hdr.as_bytes())?;
             let start_ev = format!(
                 "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[],\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
@@ -707,20 +718,70 @@ fn handle_http_connection(
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
+            let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
             while let Ok(Some(line)) = ipc.read_line() {
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         let text = extract_json_string(&line, "text").unwrap_or_default();
-                        let ev = format!(
-                            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
-                            oktin_ipc::escape_json(&text)
-                        );
-                        if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                        let mut failed = false;
+                        for ev_item in parser.push(&text) {
+                            let ev = match ev_item {
+                                oktin_protocol::structured::ParsedEvent::Reasoning(r) => format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&r)
+                                ),
+                                oktin_protocol::structured::ParsedEvent::Content(c) => format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&c)
+                                ),
+                                oktin_protocol::structured::ParsedEvent::ToolCall {
+                                    name,
+                                    arguments,
+                                    ..
+                                } => format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&format!(
+                                        "<tool_call>{{\"name\":\"{name}\",\"arguments\":{arguments}}}</tool_call>"
+                                    ))
+                                ),
+                            };
+                            if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
                             send_ipc_cancel(gw.oktin_socket(), &req_id);
                             break;
                         }
                     }
                     Some("done") => {
+                        for ev_item in parser.finish() {
+                            let ev = match ev_item {
+                                oktin_protocol::structured::ParsedEvent::Content(c) => {
+                                    Some(format!(
+                                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                                        oktin_ipc::escape_json(&c)
+                                    ))
+                                }
+                                oktin_protocol::structured::ParsedEvent::Reasoning(r) => {
+                                    Some(format!(
+                                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}\n\n",
+                                        oktin_ipc::escape_json(&r)
+                                    ))
+                                }
+                                oktin_protocol::structured::ParsedEvent::ToolCall {
+                                    arguments,
+                                    ..
+                                } => Some(format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&arguments)
+                                )),
+                            };
+                            if let Some(ev) = ev {
+                                let _ = stream.write_all(ev.as_bytes());
+                            }
+                        }
                         prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
                         cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
                         output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
@@ -781,6 +842,10 @@ fn handle_http_connection(
                         );
                         break;
                     }
+                    Some("cancelled") => {
+                        ipc_err = Some("request cancelled".to_string());
+                        break;
+                    }
                     _ => break,
                 }
             }
@@ -799,9 +864,20 @@ fn handle_http_connection(
                 return Ok(());
             }
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
+            let mut msg_parser = oktin_protocol::structured::StructuredStreamParser::new();
+            let mut visible_text = String::new();
+            for ev_item in msg_parser
+                .push(&full_text)
+                .into_iter()
+                .chain(msg_parser.finish())
+            {
+                if let oktin_protocol::structured::ParsedEvent::Content(c) = ev_item {
+                    visible_text.push_str(&c);
+                }
+            }
             let resp_json = format!(
                 "{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok}}}}}",
-                oktin_ipc::escape_json(&full_text)
+                oktin_ipc::escape_json(&visible_text)
             );
             write_http_response(
                 &mut stream,
@@ -836,6 +912,7 @@ fn handle_http_connection(
             method: Method::Trim,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         }) {
             let body = format!("{{\"error\":{{\"message\":\"IPC trim request failed: {e}\"}}}}");
@@ -881,15 +958,46 @@ fn handle_http_connection(
             method: Method::ModelsList,
             model: None,
             prompt: None,
+            system: None,
             target_id: None,
         });
 
         let mut models_json = "[]".to_string();
         if let Ok(Some(line)) = ipc.read_line()
             && let Some(idx) = line.find("\"models\":[")
-            && let Some(end) = line.rfind(']')
         {
-            models_json = line[idx + 9..=end].to_string();
+            let arr_start = idx + 9;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut arr_end = None;
+            for (rel, ch) in line[arr_start..].char_indices() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            arr_end = Some(arr_start + rel);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = arr_end {
+                models_json = line[arr_start..=end].to_string();
+            }
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -900,6 +1008,534 @@ fn handle_http_connection(
         return Ok(());
     }
 
+    // Route: GET /v1/models/{id}
+    if method == "GET"
+        && let Some(model_id) = path.strip_prefix("/v1/models/")
+    {
+        if model_id.is_empty() || model_id.contains('/') {
+            write_http_response(
+                &mut stream,
+                404,
+                "Not Found",
+                "application/json",
+                b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body = format!(
+                    "{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {}\",\"type\":\"api_error\"}}}}",
+                    oktin_ipc::escape_json(&e.to_string())
+                );
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        if let Err(e) = ipc.send_request(&Request {
+            id: "edge-model-get".to_string(),
+            method: Method::ModelsList,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        }) {
+            let body = format!(
+                "{{\"error\":{{\"message\":\"IPC models request failed: {}\",\"type\":\"api_error\"}}}}",
+                oktin_ipc::escape_json(&e.to_string())
+            );
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        let Some(line) = ipc.read_line().ok().flatten() else {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"Empty daemon models response\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        };
+        let mut found_model = false;
+        let mut has_models_array = false;
+        if let Some(arr_rest) = find_top_level_key(&line, "models")
+            && arr_rest.starts_with('[')
+        {
+            has_models_array = true;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut obj_start: Option<usize> = None;
+            for (i, ch) in arr_rest.char_indices() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '{' => {
+                        if depth == 1 {
+                            obj_start = Some(i);
+                        }
+                        depth += 1;
+                    }
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 1
+                            && let Some(start) = obj_start.take()
+                        {
+                            let obj = &arr_rest[start..=i];
+                            if extract_json_string(obj, "id").as_deref() == Some(model_id) {
+                                found_model = true;
+                                break;
+                            }
+                        }
+                    }
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !has_models_array {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"Malformed daemon models response\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        }
+        if !found_model {
+            write_http_response(
+                &mut stream,
+                404,
+                "Not Found",
+                "application/json",
+                b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let context_window = extract_model_context_window(&line, model_id);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let id_esc = oktin_ipc::escape_json(model_id);
+        let body = format!(
+            "{{\"id\":\"{id_esc}\",\"object\":\"model\",\"created\":{now},\"owned_by\":\"oktin\",\"context_window\":{context_window},\"max_model_len\":{context_window}}}"
+        );
+        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: POST /tokenize (daemon-backed exact tokenization)
+    if method == "POST" && path == "/tokenize" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = ZeroizeBuf::new(content_length);
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let text = extract_json_string(&body_str, "prompt")
+            .unwrap_or_else(|| extract_prompt_from_messages(&body_str));
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body = format!(
+                    "{{\"error\":{{\"message\":\"Daemon unavailable: {}\",\"type\":\"api_error\"}}}}",
+                    oktin_ipc::escape_json(&e.to_string())
+                );
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        if ipc
+            .send_request(&Request {
+                id: next_req_id("tok"),
+                method: Method::Tokenize,
+                model: model.clone(),
+                prompt: Some(text),
+                system: None,
+                target_id: None,
+            })
+            .is_err()
+        {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC tokenize request failed\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let Some(resp_line) = ipc.read_line().ok().flatten() else {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"Empty daemon tokenize response\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        };
+        if resp_line.contains("\"ok\":false") {
+            let msg = extract_json_string(&resp_line, "message")
+                .unwrap_or_else(|| "tokenize failed".to_string());
+            let body = format!(
+                "{{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}",
+                oktin_ipc::escape_json(&msg)
+            );
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        let tokens_slice = resp_line
+            .find("\"tokens\":[")
+            .and_then(|start| {
+                let rest = &resp_line[start + 10..];
+                let end = rest.find(']')?;
+                Some(&rest[..end])
+            })
+            .unwrap_or("");
+        let count = parse_u64_field(&resp_line, "count").unwrap_or_else(|| {
+            if tokens_slice.trim().is_empty() {
+                0
+            } else {
+                tokens_slice.split(',').count() as u64
+            }
+        });
+        let mut max_model_len = 2048u64;
+        if let Some(ref mid) = model
+            && ipc
+                .send_request(&Request {
+                    id: next_req_id("tok-ctx"),
+                    method: Method::ModelsList,
+                    model: None,
+                    prompt: None,
+                    system: None,
+                    target_id: None,
+                })
+                .is_ok()
+            && let Ok(Some(list_line)) = ipc.read_line()
+        {
+            max_model_len = extract_model_context_window(&list_line, mid);
+        }
+        let resp = format!(
+            "{{\"tokens\":[{tokens_slice}],\"count\":{count},\"max_model_len\":{max_model_len}}}"
+        );
+        write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: POST /detokenize (daemon-backed exact detokenization)
+    if method == "POST" && path == "/detokenize" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = ZeroizeBuf::new(content_length);
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let tokens_raw = find_top_level_key(&body_str, "tokens").and_then(|rest| {
+            let rest = rest.strip_prefix('[')?;
+            let end = rest.find(']')?;
+            Some(rest[..end].trim())
+        });
+        let Some(tokens_csv) = tokens_raw else {
+            if let Some(prompt) = extract_json_string(&body_str, "prompt") {
+                let resp = format!("{{\"prompt\":\"{}\"}}", oktin_ipc::escape_json(&prompt));
+                write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
+                return Ok(());
+            }
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"missing tokens array\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        };
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body = format!(
+                    "{{\"error\":{{\"message\":\"Daemon unavailable: {}\",\"type\":\"api_error\"}}}}",
+                    oktin_ipc::escape_json(&e.to_string())
+                );
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        if ipc
+            .send_request(&Request {
+                id: next_req_id("detok"),
+                method: Method::Detokenize,
+                model,
+                prompt: Some(tokens_csv.to_string()),
+                system: None,
+                target_id: None,
+            })
+            .is_err()
+        {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC detokenize request failed\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let Some(resp_line) = ipc.read_line().ok().flatten() else {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"Empty daemon detokenize response\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        };
+        if resp_line.contains("\"ok\":false") {
+            let msg = extract_json_string(&resp_line, "message")
+                .unwrap_or_else(|| "detokenize failed".to_string());
+            let body = format!(
+                "{{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}",
+                oktin_ipc::escape_json(&msg)
+            );
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        let prompt = extract_json_string(&resp_line, "prompt").unwrap_or_default();
+        let resp = format!("{{\"prompt\":\"{}\"}}", oktin_ipc::escape_json(&prompt));
+        write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/completions & POST /v1/responses (OpenAI legacy & Responses API bridge)
+    if method == "POST" && (path == "/v1/completions" || path == "/v1/responses") {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = ZeroizeBuf::new(content_length);
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model =
+            extract_json_string(&body_str, "model").unwrap_or_else(|| "default".to_string());
+        let prompt = extract_json_string(&body_str, "prompt")
+            .or_else(|| extract_json_string(&body_str, "input"))
+            .unwrap_or_else(|| extract_prompt_from_messages(&body_str));
+        if prompt.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"prompt/input is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let req_id = next_req_id("cmp");
+        let samp_parts = build_sampling_config(&body_str, true);
+        if ipc
+            .send_request(&Request {
+                id: format!("{req_id}-cfg"),
+                method: Method::SessionConfig,
+                model: model.clone().into(),
+                prompt: Some(samp_parts.join(";")),
+                system: None,
+                target_id: Some(req_id.clone()),
+            })
+            .is_err()
+        {
+            oktin_protocol::zeroize_bytes(&mut body_bytes);
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC session config failed\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let _ = ipc.read_line();
+        if ipc
+            .send_request(&Request {
+                id: req_id.clone(),
+                method: Method::InferStream,
+                model: Some(model.clone()),
+                prompt: Some(prompt),
+                system: None,
+                target_id: None,
+            })
+            .is_err()
+        {
+            oktin_protocol::zeroize_bytes(&mut body_bytes);
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC inference request failed\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut full_text = String::new();
+        let (mut prompt_tok, mut cached_tok, mut output_tok) = (0u64, 0u64, 0u64);
+        let mut daemon_err: Option<String> = None;
+        while let Ok(Some(line)) = ipc.read_line() {
+            match extract_json_string(&line, "event").as_deref() {
+                Some("delta") => {
+                    if let Some(t) = extract_json_string(&line, "text") {
+                        full_text.push_str(&t);
+                    }
+                }
+                Some("done") => {
+                    prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+                    cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
+                    output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                    break;
+                }
+                Some("error") => {
+                    daemon_err = Some(
+                        extract_json_string(&line, "message")
+                            .unwrap_or_else(|| "daemon inference error".to_string()),
+                    );
+                    break;
+                }
+                Some("cancelled") => {
+                    daemon_err = Some("request cancelled".to_string());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        oktin_protocol::zeroize_bytes(&mut body_bytes);
+        if let Some(msg) = daemon_err {
+            let err_body = format!(
+                "{{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}",
+                oktin_ipc::escape_json(&msg)
+            );
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                err_body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let txt_esc = oktin_ipc::escape_json(&full_text);
+        let m_esc = oktin_ipc::escape_json(&model);
+        let resp = if path == "/v1/responses" {
+            format!(
+                "{{\"id\":\"resp-{req_id}\",\"object\":\"response\",\"created_at\":{created},\"model\":\"{m_esc}\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{txt_esc}\"}}]}}],\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok},\"total_tokens\":{}}}}}",
+                prompt_tok + output_tok
+            )
+        } else {
+            format!(
+                "{{\"id\":\"cmpl-{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{m_esc}\",\"choices\":[{{\"text\":\"{txt_esc}\",\"index\":0,\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tok},\"completion_tokens\":{output_tok},\"total_tokens\":{}}}}}",
+                prompt_tok + output_tok
+            )
+        };
+        write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
+        return Ok(());
+    }
+
     // Route: GET /v1/metering
     if method == "GET" && path == "/v1/metering" {
         let usage = gw
@@ -907,7 +1543,7 @@ fn handle_http_connection(
             .unwrap_or_default();
         let body = format!(
             "{{\"tenant_id\":\"{}\",\"total_requests\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"output_tokens\":{},\"billed_usd\":{:.6}}}",
-            tenant.tenant_id,
+            oktin_ipc::escape_json(&tenant.tenant_id),
             usage.total_requests,
             usage.prompt_tokens,
             usage.cached_tokens,
@@ -931,13 +1567,19 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
-        let mut body_bytes = vec![0u8; content_length];
+        let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
 
         let model = extract_json_string(&body_str, "model");
-        let is_stream =
-            body_str.contains("\"stream\":true") || body_str.contains("\"stream\": true");
+        let is_stream = oktin_ipc::extract_json_bool(&body_str, "stream").unwrap_or(false);
+        let return_progress = is_stream && wants_return_progress(&body_str);
+        let include_stream_usage = is_stream && wants_stream_usage(&body_str);
+        let parse_reasoning = extract_json_string(&body_str, "reasoning_format")
+            .map(|v| !v.eq_ignore_ascii_case("none"))
+            .unwrap_or(true);
+        let parse_tool_calls =
+            oktin_ipc::extract_json_bool(&body_str, "parse_tool_calls").unwrap_or(true);
         let prompt = extract_prompt_from_messages(&body_str);
 
         if prompt.is_empty() {
@@ -951,6 +1593,11 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
+        let prompt = if let Some(dir) = parse_tool_choice_directive(&body_str) {
+            format!("[Tool directive: {dir}]\n\n{prompt}")
+        } else {
+            prompt
+        };
 
         let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
             Ok(c) => c,
@@ -968,7 +1615,7 @@ fn handle_http_connection(
             }
         };
 
-        let req_id = format!("chatcmpl-{}", now_nanos());
+        let req_id = next_req_id("chatcmpl");
         // Forward sampling parameters (temperature, top_p, top_k, repeat_penalty, seed, max_tokens) if present
         let samp_parts = build_sampling_config(&body_str, true);
         if !samp_parts.is_empty() {
@@ -977,7 +1624,8 @@ fn handle_http_connection(
                 method: Method::SessionConfig,
                 model: model.clone(),
                 prompt: Some(samp_parts.join(";")),
-                target_id: None,
+                system: None,
+                target_id: Some(req_id.clone()),
             });
             let _ = ipc.read_line();
         }
@@ -986,6 +1634,7 @@ fn handle_http_connection(
             method: Method::InferStream,
             model: model.clone(),
             prompt: Some(prompt),
+            system: None,
             target_id: None,
         };
         if let Err(e) = ipc.send_request(&ipc_req) {
@@ -1001,17 +1650,21 @@ fn handle_http_connection(
         }
 
         if is_stream {
-            // Write SSE headers
-            let sse_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+            let sse_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n: keep-alive\n\n";
             stream.write_all(sse_header.as_bytes())?;
-            stream.flush()?;
-
             let created = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
             let model_escaped =
                 oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
+            if return_progress {
+                let progress_chunk = format!(
+                    "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_escaped}\",\"choices\":[],\"progress\":{{\"phase\":\"prefill\"}}}}\n\n"
+                );
+                let _ = stream.write_all(progress_chunk.as_bytes());
+            }
+            stream.flush()?;
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
@@ -1020,20 +1673,60 @@ fn handle_http_connection(
             // immediately instead of waiting until the first token write fails.
             let stream_done = spawn_sse_cancel_watcher(&stream, gw.oktin_socket(), &req_id);
 
+            let mut parser = oktin_protocol::structured::StructuredStreamParser::with_options(
+                parse_reasoning,
+                parse_tool_calls,
+            );
+            let mut tool_call_idx: usize = 0;
+
             while let Ok(Some(line)) = ipc.read_line() {
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         let text = extract_json_string(&line, "text").unwrap_or_default();
-                        let sse_chunk = format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                            req_id,
-                            created,
-                            model_escaped,
-                            oktin_ipc::escape_json(&text)
-                        );
-                        if stream.write_all(sse_chunk.as_bytes()).is_err()
-                            || stream.flush().is_err()
-                        {
+                        let mut failed = false;
+                        for ev in parser.push(&text) {
+                            let sse_chunk = match ev {
+                                oktin_protocol::structured::ParsedEvent::Content(c) => format!(
+                                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                    req_id,
+                                    created,
+                                    model_escaped,
+                                    oktin_ipc::escape_json(&c)
+                                ),
+                                oktin_protocol::structured::ParsedEvent::Reasoning(r) => format!(
+                                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                    req_id,
+                                    created,
+                                    model_escaped,
+                                    oktin_ipc::escape_json(&r)
+                                ),
+                                oktin_protocol::structured::ParsedEvent::ToolCall {
+                                    id,
+                                    name,
+                                    arguments,
+                                } => {
+                                    let idx = tool_call_idx;
+                                    tool_call_idx += 1;
+                                    format!(
+                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":{},\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                                        req_id,
+                                        created,
+                                        model_escaped,
+                                        idx,
+                                        oktin_ipc::escape_json(&id),
+                                        oktin_ipc::escape_json(&name),
+                                        oktin_ipc::escape_json(&arguments)
+                                    )
+                                }
+                            };
+                            if stream.write_all(sse_chunk.as_bytes()).is_err()
+                                || stream.flush().is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
                             // Client disconnected early; cancel the active generation immediately
                             // so the daemon releases its lock for the next request.
                             send_ipc_cancel(gw.oktin_socket(), &req_id);
@@ -1041,19 +1734,80 @@ fn handle_http_connection(
                         }
                     }
                     Some("done") => {
+                        for ev in parser.finish() {
+                            match ev {
+                                oktin_protocol::structured::ParsedEvent::Content(c) => {
+                                    let sse_chunk = format!(
+                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                        req_id,
+                                        created,
+                                        model_escaped,
+                                        oktin_ipc::escape_json(&c)
+                                    );
+                                    let _ = stream.write_all(sse_chunk.as_bytes());
+                                }
+                                oktin_protocol::structured::ParsedEvent::Reasoning(r) => {
+                                    let sse_chunk = format!(
+                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                        req_id,
+                                        created,
+                                        model_escaped,
+                                        oktin_ipc::escape_json(&r)
+                                    );
+                                    let _ = stream.write_all(sse_chunk.as_bytes());
+                                }
+                                oktin_protocol::structured::ParsedEvent::ToolCall {
+                                    id,
+                                    name,
+                                    arguments,
+                                } => {
+                                    let idx = tool_call_idx;
+                                    tool_call_idx += 1;
+                                    let sse_chunk = format!(
+                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":{},\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                                        req_id,
+                                        created,
+                                        model_escaped,
+                                        idx,
+                                        oktin_ipc::escape_json(&id),
+                                        oktin_ipc::escape_json(&name),
+                                        oktin_ipc::escape_json(&arguments)
+                                    );
+                                    let _ = stream.write_all(sse_chunk.as_bytes());
+                                }
+                            }
+                        }
+                        let finish_reason = if tool_call_idx > 0 {
+                            "tool_calls"
+                        } else {
+                            "stop"
+                        };
                         prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
                         cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
                         output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
                         let stop_chunk = format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
                             req_id,
                             created,
                             model_escaped,
+                            finish_reason,
                             prompt_tok,
                             output_tok,
                             prompt_tok + output_tok
                         );
                         let _ = stream.write_all(stop_chunk.as_bytes());
+                        if include_stream_usage {
+                            let usage_chunk = format!(
+                                "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                                req_id,
+                                created,
+                                model_escaped,
+                                prompt_tok,
+                                output_tok,
+                                prompt_tok + output_tok
+                            );
+                            let _ = stream.write_all(usage_chunk.as_bytes());
+                        }
                         let _ = stream.write_all(b"data: [DONE]\n\n");
                         let _ = stream.flush();
                         break;
@@ -1133,12 +1887,62 @@ fn handle_http_connection(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
+            let mut parser = oktin_protocol::structured::StructuredStreamParser::with_options(
+                parse_reasoning,
+                parse_tool_calls,
+            );
+            let mut content_out = String::new();
+            let mut reasoning_out = String::new();
+            let mut tool_calls_json = Vec::new();
+            let mut all_events = parser.push(&full_text);
+            all_events.extend(parser.finish());
+            for ev in all_events {
+                match ev {
+                    oktin_protocol::structured::ParsedEvent::Content(c) => content_out.push_str(&c),
+                    oktin_protocol::structured::ParsedEvent::Reasoning(r) => {
+                        reasoning_out.push_str(&r)
+                    }
+                    oktin_protocol::structured::ParsedEvent::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        tool_calls_json.push(format!(
+                            "{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                            oktin_ipc::escape_json(&id),
+                            oktin_ipc::escape_json(&name),
+                            oktin_ipc::escape_json(&arguments)
+                        ));
+                    }
+                }
+            }
+            let reasoning_field = if reasoning_out.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ",\"reasoning_content\":\"{}\"",
+                    oktin_ipc::escape_json(&reasoning_out)
+                )
+            };
+            let tool_calls_field = if tool_calls_json.is_empty() {
+                String::new()
+            } else {
+                format!(",\"tool_calls\":[{}]", tool_calls_json.join(","))
+            };
+            let finish_reason = if tool_calls_json.is_empty() {
+                "stop"
+            } else {
+                "tool_calls"
+            };
             let resp_json = format!(
-                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}{}}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                 req_id,
                 now,
                 oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME)),
-                oktin_ipc::escape_json(&full_text),
+                oktin_ipc::escape_json(&content_out),
+                reasoning_field,
+                tool_calls_field,
+                finish_reason,
                 prompt_tok,
                 cached_tok,
                 output_tok,
@@ -1155,6 +1959,418 @@ fn handle_http_connection(
         }
     }
 
+    // Route: POST /v1/embeddings (OpenAI Embeddings API compatible)
+    if method == "POST" && path == "/v1/embeddings" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = ZeroizeBuf::new(content_length);
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let pooling =
+            extract_json_string(&body_str, "pooling").unwrap_or_else(|| "mean".to_string());
+        let normalize = oktin_ipc::extract_json_bool(&body_str, "normalize").unwrap_or(true);
+        let mut inputs = oktin_ipc::extract_json_string_array(&body_str, "input");
+        if inputs.is_empty()
+            && let Some(single) = extract_json_string(&body_str, "input")
+        {
+            inputs.push(single);
+        }
+        if inputs.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"input string or array is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let mut data_items = Vec::with_capacity(inputs.len());
+        let mut total_prompt = 0u64;
+        for (idx, text) in inputs.iter().enumerate() {
+            let req_id = next_req_id(&format!("emb-{idx}"));
+            if ipc
+                .send_request(&Request {
+                    id: req_id,
+                    method: Method::Embed,
+                    model: model.clone(),
+                    prompt: Some(text.clone()),
+                    system: Some(format!("pooling={pooling};normalize={normalize}")),
+                    target_id: None,
+                })
+                .is_err()
+            {
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    b"{\"error\":{\"message\":\"IPC embed request failed\"}}",
+                )?;
+                return Ok(());
+            }
+            let Some(line) = ipc.read_line().ok().flatten() else {
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    b"{\"error\":{\"message\":\"empty embed response from daemon\"}}",
+                )?;
+                return Ok(());
+            };
+            if line.contains("\"ok\":false") {
+                let code = extract_json_string(&line, "code").unwrap_or_default();
+                let (status, status_text) =
+                    if code.starts_with("missing_") || code == "invalid_request" {
+                        (400, "Bad Request")
+                    } else if code.contains("unsupported") || code == "feature_disabled" {
+                        (501, "Not Implemented")
+                    } else {
+                        (502, "Bad Gateway")
+                    };
+                write_http_response(
+                    &mut stream,
+                    status,
+                    status_text,
+                    "application/json",
+                    line.as_bytes(),
+                )?;
+                return Ok(());
+            }
+            let vec_json = line
+                .split("\"embedding\":")
+                .nth(1)
+                .and_then(|s| s.split(']').next())
+                .map(|s| format!("{s}]"))
+                .unwrap_or_else(|| "[]".to_string());
+            total_prompt += parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+            data_items.push(format!(
+                "{{\"object\":\"embedding\",\"embedding\":{vec_json},\"index\":{idx}}}"
+            ));
+        }
+        gw.record_tokens(&tenant, total_prompt, 0, 0);
+        let model_esc = oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
+        let resp_json = format!(
+            "{{\"object\":\"list\",\"data\":[{}],\"model\":\"{model_esc}\",\"usage\":{{\"prompt_tokens\":{total_prompt},\"total_tokens\":{total_prompt}}}}}",
+            data_items.join(",")
+        );
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            resp_json.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/rerank, /rerank, /v1/score (Cohere/Jina Rerank API compatible)
+    if method == "POST" && (path == "/v1/rerank" || path == "/rerank" || path == "/v1/score") {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = ZeroizeBuf::new(content_length);
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let query = extract_json_string(&body_str, "query").unwrap_or_default();
+        if query.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"query is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let ipc_method = if path == "/v1/score" {
+            Method::Score
+        } else {
+            Method::Rerank
+        };
+        if ipc
+            .send_request(&Request {
+                id: next_req_id("rk"),
+                method: ipc_method,
+                model,
+                prompt: Some(body_str.to_string()),
+                system: Some(query),
+                target_id: None,
+            })
+            .is_err()
+        {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC rerank request failed\"}}",
+            )?;
+            return Ok(());
+        }
+        let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
+            "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
+        });
+        let (status, status_text, resp_body) = if resp_line.contains("\"ok\":false") {
+            let code = extract_json_string(&resp_line, "code").unwrap_or_default();
+            if code.starts_with("missing_") || code == "invalid_request" {
+                (400, "Bad Request", resp_line)
+            } else if code.ends_with("_unsupported") || code == "feature_disabled" {
+                (501, "Not Implemented", resp_line)
+            } else {
+                (502, "Bad Gateway", resp_line)
+            }
+        } else {
+            let prompt_tok = parse_u64_field(&resp_line, "prompt_tokens").unwrap_or(0);
+            gw.record_tokens(&tenant, prompt_tok, 0, 0);
+            (
+                200,
+                "OK",
+                resp_line.replace("\"score\":", "\"relevance_score\":"),
+            )
+        };
+        write_http_response(
+            &mut stream,
+            status,
+            status_text,
+            "application/json",
+            resp_body.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/classify
+    if method == "POST" && path == "/v1/classify" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = ZeroizeBuf::new(content_length);
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model = extract_json_string(&body_str, "model");
+        let input = extract_json_string(&body_str, "input")
+            .or_else(|| extract_json_string(&body_str, "text"))
+            .unwrap_or_default();
+        if input.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"input is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        if ipc
+            .send_request(&Request {
+                id: next_req_id("cls"),
+                method: Method::Classify,
+                model,
+                prompt: Some(input),
+                system: None,
+                target_id: None,
+            })
+            .is_err()
+        {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC classify request failed\"}}",
+            )?;
+            return Ok(());
+        }
+        let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
+            "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
+        });
+        let (status, status_text) = if resp_line.contains("\"ok\":false") {
+            let code = extract_json_string(&resp_line, "code").unwrap_or_default();
+            if code.starts_with("missing_") || code == "invalid_request" {
+                (400, "Bad Request")
+            } else if code.ends_with("_unsupported") || code == "feature_disabled" {
+                (501, "Not Implemented")
+            } else {
+                (502, "Bad Gateway")
+            }
+        } else {
+            let prompt_tok = parse_u64_field(&resp_line, "prompt_tokens").unwrap_or(0);
+            gw.record_tokens(&tenant, prompt_tok, 0, 0);
+            (200, "OK")
+        };
+        write_http_response(
+            &mut stream,
+            status,
+            status_text,
+            "application/json",
+            resp_line.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/audio/transcriptions
+    if method == "POST" && path == "/v1/audio/transcriptions" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = ZeroizeBuf::new(content_length);
+        reader.read_exact(&mut body_bytes)?;
+        let mut audio_b64 = if body_bytes.starts_with(b"RIFF") {
+            Some(encode_base64_simple(&body_bytes))
+        } else {
+            let body_str = String::from_utf8_lossy(&body_bytes);
+            extract_json_string(&body_str, "audio_b64")
+                .or_else(|| extract_json_string(&body_str, "audio"))
+        };
+        oktin_protocol::zeroize_bytes(&mut body_bytes);
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(ref mut s) = audio_b64 {
+                    oktin_protocol::zeroize_bytes(unsafe { s.as_bytes_mut() });
+                }
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let mut asr_req = Request {
+            id: next_req_id("asr"),
+            method: Method::Transcribe,
+            model: None,
+            prompt: audio_b64.take(),
+            system: None,
+            target_id: None,
+        };
+        let send_res = ipc.send_request(&asr_req);
+        if let Some(ref mut s) = asr_req.prompt {
+            oktin_protocol::zeroize_bytes(unsafe { s.as_bytes_mut() });
+        }
+        if let Err(e) = send_res {
+            let body = format!(
+                "{{\"error\":{{\"message\":\"IPC transcribe send failed: {}\",\"type\":\"api_error\"}}}}",
+                oktin_ipc::escape_json(&e.to_string())
+            );
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
+            "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
+        });
+        let (status, status_text) = if resp_line.contains("\"ok\":false") {
+            let code = extract_json_string(&resp_line, "code").unwrap_or_default();
+            if code.starts_with("missing_") || code == "invalid_request" {
+                (400, "Bad Request")
+            } else if code.contains("unsupported") || code == "feature_disabled" {
+                (501, "Not Implemented")
+            } else {
+                (502, "Bad Gateway")
+            }
+        } else {
+            let prompt_tok = parse_u64_field(&resp_line, "prompt_tokens").unwrap_or(0);
+            gw.record_tokens(&tenant, prompt_tok, 0, 0);
+            (200, "OK")
+        };
+        write_http_response(
+            &mut stream,
+            status,
+            status_text,
+            "application/json",
+            resp_line.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
     write_http_response(
         &mut stream,
         404,
@@ -1167,6 +2383,69 @@ fn handle_http_connection(
 
 mod helpers;
 use helpers::*;
+
+fn find_top_level_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let target = format!("\"{key}\"");
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                if depth == 1 && json[i..].starts_with(&target) {
+                    let after = json[i + target.len()..].trim_start();
+                    if let Some(rest) = after.strip_prefix(':') {
+                        return Some(rest.trim_start());
+                    }
+                }
+                in_str = true;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn encode_base64_simple(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
 
 #[cfg(test)]
 mod admission_tests {
@@ -1198,5 +2477,15 @@ mod admission_tests {
         drop(g2);
         drop(g3);
         assert_eq!(server.active_connections(), 0);
+    }
+
+    #[test]
+    fn test_bind_rejects_non_loopback_without_api_key() {
+        let gw = Arc::new(CommercialGateway::new("/tmp/oktin-nonexistent-test.sock"));
+        let addr: SocketAddr = "0.0.0.0:0".parse().expect("valid addr");
+        let err = EdgeServer::bind(addr, gw)
+            .err()
+            .expect("must refuse non-loopback without API key");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

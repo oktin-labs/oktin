@@ -43,6 +43,216 @@ pub(crate) fn cmd_list() {
     }
 }
 
+pub(crate) fn cmd_inspect(args: &[String]) {
+    let as_json = args.iter().any(|a| a == "--json");
+    let ctx_len: usize = parse_flag_value(args, "--ctx")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2048);
+    let mut target: Option<&str> = None;
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        match arg.as_str() {
+            "--ctx" => {
+                skip_next = true;
+            }
+            "--json" => {}
+            other if !other.starts_with('-') && target.is_none() => target = Some(other),
+            _ => {}
+        }
+    }
+    let Some(target) = target else {
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "missing_model_arg",
+            "model name or path is required. Example: oktin inspect qwen2.5-coder-1.5b [--json] [--ctx 2048]"
+        );
+        process::exit(1);
+    };
+    let Some(path) = resolve_model_file(target) else {
+        oktin_log!(
+            LogLevel::Error,
+            "oktin-cli",
+            "model_not_found",
+            "Model '{target}' was not found on disk or ~/.local/share/oktin/models/"
+        );
+        process::exit(1);
+    };
+    let info = match oktin_loader::inspect_model_headers(&path, ctx_len) {
+        Ok(i) => i,
+        Err(err) => {
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "inspect_failed",
+                "Failed to inspect model headers: {err}"
+            );
+            process::exit(1);
+        }
+    };
+    let hw = oktin_hw::HardwareProfile::detect();
+    let hot_ram_mb = hw.budget.hot_ram_budget_mb as f64;
+    let gpu = oktin_cuda::CudaDeviceInfo::detect();
+    let usable_vram_mb = if gpu.available {
+        oktin_cuda::VramBudget::from_info(&gpu, 256).usable_vram_mb as f64
+    } else {
+        0.0
+    };
+    let q4_total = info
+        .estimates
+        .iter()
+        .find(|e| e.tier == "q4")
+        .map(|e| e.total_mb)
+        .unwrap_or(0.0);
+    let fit = if usable_vram_mb > 0.0 && q4_total <= usable_vram_mb {
+        "gpu"
+    } else if q4_total <= hot_ram_mb {
+        if usable_vram_mb > 0.0 {
+            "hybrid"
+        } else {
+            "cpu"
+        }
+    } else {
+        "tight"
+    };
+
+    if as_json {
+        let caps_j: Vec<String> = open_model_auto(Path::new(&info.path))
+            .map(|l| {
+                l.metadata()
+                    .capabilities
+                    .iter()
+                    .map(|c| format!("\"{}\"", oktin_ipc::escape_json(c)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dtypes_j: Vec<String> = info
+            .dtypes
+            .iter()
+            .map(|d| format!("\"{}\"", oktin_ipc::escape_json(d)))
+            .collect();
+        let reasons_j: Vec<String> = info
+            .reasons
+            .iter()
+            .map(|r| format!("\"{}\"", oktin_ipc::escape_json(r)))
+            .collect();
+        let warns_j: Vec<String> = info
+            .warnings
+            .iter()
+            .map(|w| format!("\"{}\"", oktin_ipc::escape_json(w)))
+            .collect();
+        let est_j: Vec<String> = info
+            .estimates
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"tier\":\"{}\",\"bpw\":{:.2},\"weights_mb\":{:.1},\"kv_k8v4_mb\":{:.1},\"total_mb\":{:.1}}}",
+                    e.tier, e.bpw, e.weights_mb, e.kv_k8v4_mb, e.total_mb
+                )
+            })
+            .collect();
+        println!(
+            "{{\"schema\":\"oktin.inspect.v1\",\"model\":\"{}\",\"path\":\"{}\",\"format\":\"{:?}\",\"model_type\":\"{}\",\"arch\":\"{}\",\"capabilities\":[{}],\"supported\":{},\"reasons\":[{}],\"warnings\":[{}],\"tensor_count\":{},\"dtypes\":[{}],\"params_2d\":{},\"params_1d\":{},\"layers\":{},\"hidden\":{},\"heads\":{},\"kv_heads\":{},\"head_dim\":{},\"num_experts\":{},\"experts_per_tok\":{},\"has_tokenizer_json\":{},\"has_fused_qkv\":{},\"has_fused_gate_up\":{},\"has_moe_tensors\":{},\"ctx_len\":{},\"recommended_device\":\"{}\",\"estimates\":[{}]}}",
+            oktin_ipc::escape_json(target),
+            oktin_ipc::escape_json(&info.path),
+            info.format,
+            oktin_ipc::escape_json(&info.model_type),
+            info.arch.as_str(),
+            caps_j.join(","),
+            info.supported,
+            reasons_j.join(","),
+            warns_j.join(","),
+            info.tensor_count,
+            dtypes_j.join(","),
+            info.param_count_2d,
+            info.param_count_1d,
+            info.layer_count,
+            info.hidden_size,
+            info.num_heads,
+            info.num_kv_heads,
+            info.head_dim,
+            info.num_experts,
+            info.num_experts_per_tok,
+            info.has_tokenizer_json,
+            info.has_fused_qkv,
+            info.has_fused_gate_up,
+            info.has_moe_tensors,
+            ctx_len,
+            fit,
+            est_j.join(","),
+        );
+        return;
+    }
+
+    println!("=== Oktin Model Inspect (header-only) ===");
+    println!("Model       : {target}");
+    println!("Path        : {}", info.path);
+    println!("Arch        : {} ({})", info.arch.as_str(), info.model_type);
+    if let Ok(loader) = open_model_auto(Path::new(&info.path))
+        && !loader.metadata().capabilities.is_empty()
+    {
+        println!(
+            "Capabilities: {} (default pooling: {})",
+            loader.metadata().capabilities.join(", "),
+            info.arch.descriptor().default_pooling
+        );
+    }
+    println!(
+        "Status      : {}",
+        if info.supported {
+            "SUPPORTED"
+        } else {
+            "UNSUPPORTED"
+        }
+    );
+    println!(
+        "Params      : {:.2} B (2D: {}, 1D: {}) | Tensors: {} | Dtypes: {}",
+        (info.param_count_2d + info.param_count_1d) as f64 / 1e9,
+        info.param_count_2d,
+        info.param_count_1d,
+        info.tensor_count,
+        info.dtypes.join(", ")
+    );
+    println!(
+        "Shape       : {} layers, hidden={}, heads={}/{} (head_dim={})",
+        info.layer_count, info.hidden_size, info.num_heads, info.num_kv_heads, info.head_dim
+    );
+    if info.has_fused_qkv || info.has_fused_gate_up || info.has_moe_tensors {
+        println!(
+            "Layout      : fused_qkv={} fused_gate_up={} moe={} ({} experts, top-{})",
+            info.has_fused_qkv,
+            info.has_fused_gate_up,
+            info.has_moe_tensors,
+            info.num_experts,
+            info.num_experts_per_tok
+        );
+    }
+    for r in &info.reasons {
+        println!("[BLOCK] {r}");
+    }
+    for w in &info.warnings {
+        println!("[WARN]  {w}");
+    }
+    println!("\nEstimated Memory (ctx={ctx_len}, k8v4 KV):");
+    for e in &info.estimates {
+        println!(
+            "  {:<4} ({:>5.2} bpw): {:>7.1} MiB weights + {:>5.1} MiB KV = {:>7.1} MiB",
+            e.tier.to_uppercase(),
+            e.bpw,
+            e.weights_mb,
+            e.kv_k8v4_mb,
+            e.total_mb
+        );
+    }
+    if info.supported {
+        println!("\nRecommended: oktin run {target} --device {fit} --quant q4");
+    }
+}
+
 pub(crate) fn cmd_show(args: &[String]) {
     let Some(target) = args.first() else {
         oktin_log!(
@@ -92,28 +302,35 @@ pub(crate) fn cmd_show(args: &[String]) {
     }
 }
 
-fn read_daemon_rss_mb() -> Option<u64> {
-    let entries = fs::read_dir("/proc").ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(p.join("cmdline")) {
-            let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
-            if cmdline.contains("oktin")
-                && cmdline.contains(" up")
-                && let Ok(status) = fs::read_to_string(p.join("status"))
-            {
-                for line in status.lines() {
-                    if let Some(rest) = line.strip_prefix("VmRSS:") {
-                        let kb: u64 = rest
-                            .split_whitespace()
-                            .next()
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
-                        return Some((kb / 1024).max(1));
-                    }
+fn read_daemon_rss_mb(socket_path: &Path) -> Option<u64> {
+    let pid_path = oktin_daemon::daemon_pid_path(socket_path);
+    if let Some(pid) = fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| oktin_daemon::parse_pid(&s))
+        && let Some(rss_mb) = oktin_hw::process_rss_mb_for_pid(pid, Some("oktin"))
+    {
+        return Some(rss_mb);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let entries = fs::read_dir("/proc").ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(pid) = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Ok(bytes) = fs::read(p.join("cmdline")) {
+                let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+                if cmdline.contains("oktin")
+                    && (cmdline.contains(" up") || cmdline.contains(" serve"))
+                    && let Some(rss_mb) = oktin_hw::process_rss_mb_for_pid(pid, None)
+                {
+                    return Some(rss_mb);
                 }
             }
         }
@@ -136,6 +353,7 @@ pub(crate) fn cmd_ps(args: &[String]) {
         method: Method::ModelsList,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     });
     if let Ok(Some(line)) = client.read_line() {
@@ -145,7 +363,7 @@ pub(crate) fn cmd_ps(args: &[String]) {
             .unwrap_or(&line);
         let model_id =
             extract_json_string(models_slice, "id").unwrap_or_else(|| "unknown".to_string());
-        let rss_mb = read_daemon_rss_mb().unwrap_or(0);
+        let rss_mb = read_daemon_rss_mb(&socket_path).unwrap_or(0);
         println!(
             "{:<28} {:<10} {:<18} {:<14}",
             "MODEL", "RAM", "SOCKET", "STATUS"
@@ -165,19 +383,269 @@ pub(crate) fn cmd_ps(args: &[String]) {
     }
 }
 
+fn verify_pid_is_oktin(pid: u32) -> bool {
+    if !oktin_hw::process_matches_name(pid, "oktin") {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let cmdline = String::from_utf8_lossy(&bytes)
+            .replace('\0', " ")
+            .to_ascii_lowercase();
+        cmdline.contains("oktin") && (cmdline.contains(" up") || cmdline.contains(" serve"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn system32_exe(name: &str) -> PathBuf {
+    if let Some(root) = env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root).join("System32").join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn terminate_daemon_by_pid(pid: u32) -> bool {
+    if !verify_pid_is_oktin(pid) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        Command::new(system32_exe("taskkill.exe"))
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let term_ok = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !term_ok {
+            return false;
+        }
+        // Wait until the daemon exits so CUDA VRAM and mmap pages are fully released
+        // before the next command probes free VRAM (prevents false low-VRAM fallback).
+        for _ in 0..50 {
+            let still_alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !still_alive {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+        for _ in 0..20 {
+            let still_alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !still_alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+}
+
+fn cmdline_matches_socket(cmdline: &str, sock: &str) -> bool {
+    let mut rest = cmdline;
+    while let Some(idx) = rest.find(sock) {
+        let before_ok = idx == 0
+            || rest[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == '=' || c == '"' || c == '\'');
+        let after = &rest[idx + sock.len()..];
+        let after_ok = after.is_empty()
+            || after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '"' || c == '\'');
+        if before_ok && after_ok {
+            return true;
+        }
+        rest = &rest[idx + sock.len()..];
+    }
+    false
+}
+
+fn terminate_daemon_fallback(socket_path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let self_pid = std::process::id();
+        let sock_escaped = socket_path.to_string_lossy().replace('\'', "''");
+        let ps_exe = env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        let script = format!(
+            "$sock = [regex]::Escape('{sock_escaped}'); \
+             Get-CimInstance Win32_Process -Filter \"Name = 'oktin.exe'\" | \
+             Where-Object {{ $_.ProcessId -ne {self_pid} -and $_.CommandLine -match '\\s(up|serve)(\\s|$)' -and $_.CommandLine -match ('(^|[\\s=\"''])' + $sock + '([\\s\"'']|$)') }} | \
+             ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; 'stopped' }}"
+        );
+        Command::new(ps_exe)
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("stopped"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let my_pid = std::process::id();
+        let sock_str = socket_path.to_string_lossy();
+        let matching_pids = || -> Vec<u32> {
+            let mut pids = Vec::new();
+            #[cfg(target_os = "linux")]
+            if let Ok(entries) = fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let Some(pid) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                    else {
+                        continue;
+                    };
+                    if pid == my_pid || !verify_pid_is_oktin(pid) {
+                        continue;
+                    }
+                    if let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) {
+                        let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+                        if cmdline_matches_socket(&cmdline, sock_str.as_ref()) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            if let Ok(out) = Command::new("ps")
+                .args(["-ax", "-o", "pid=,command="])
+                .output()
+                && out.status.success()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let trimmed = line.trim_start();
+                    let Some((pid_str, cmdline)) = trimmed.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    let Ok(pid) = pid_str.parse::<u32>() else {
+                        continue;
+                    };
+                    let lower = cmdline.to_ascii_lowercase();
+                    if pid != my_pid
+                        && lower.contains("oktin")
+                        && (lower.contains(" up") || lower.contains(" serve"))
+                        && cmdline_matches_socket(cmdline, sock_str.as_ref())
+                    {
+                        pids.push(pid);
+                    }
+                }
+            }
+            pids
+        };
+        let pids = matching_pids();
+        if pids.is_empty() {
+            return false;
+        }
+        let mut any_sent = false;
+        for pid in &pids {
+            any_sent |= Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        for _ in 0..50 {
+            if matching_pids().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for pid in matching_pids() {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+        for _ in 0..20 {
+            if matching_pids().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        any_sent
+    }
+}
+
+pub(crate) fn stop_daemon_at_socket(socket_path: &Path) -> (bool, bool) {
+    let pid_path = oktin_daemon::daemon_pid_path(socket_path);
+    let device_path = oktin_daemon::daemon_device_path(socket_path);
+    let had_socket = socket_path.exists();
+
+    let pid_opt =
+        oktin_daemon::read_sidecar_bounded(&pid_path, 64).and_then(|s| oktin_daemon::parse_pid(&s));
+    let stopped = pid_opt.map(terminate_daemon_by_pid).unwrap_or(false)
+        || terminate_daemon_fallback(socket_path);
+    let pid_still_alive_oktin = pid_opt.is_some_and(verify_pid_is_oktin);
+
+    if stopped || !pid_still_alive_oktin {
+        if pid_path.exists() {
+            let _ = fs::remove_file(&pid_path);
+        }
+        if device_path.exists() {
+            let _ = fs::remove_file(&device_path);
+        }
+        if socket_path.exists() {
+            let _ = fs::remove_file(socket_path);
+        }
+    }
+    (stopped, had_socket)
+}
+
 pub(crate) fn cmd_stop(args: &[String]) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
-    let _ = Command::new("pkill").args(["-f", "oktin up"]).status();
-    if socket_path.exists() {
-        let _ = fs::remove_file(&socket_path);
+    let (stopped, had_socket) = stop_daemon_at_socket(&socket_path);
+
+    if stopped {
+        println!("Oktin daemon stopped & model memory released (idle baseline).");
+    } else if had_socket {
+        println!("Cleaned up stale Oktin socket (no running daemon process found).");
+    } else {
+        println!("No active Oktin daemon found.");
     }
-    println!("Oktin daemon stopped & model memory released (idle baseline).");
 }
 
 fn is_safe_model_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && !name.starts_with('.')
         && !name.contains("..")
         && !name.contains('/')
         && !name.contains('\\')
@@ -185,6 +653,19 @@ fn is_safe_model_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn is_safe_shard_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.ends_with(".safetensors")
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('?')
+        && !name.contains('#')
+        && !name.contains('@')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 pub(crate) fn is_safe_hf_repo(repo: &str) -> bool {
@@ -200,6 +681,77 @@ pub(crate) fn is_safe_hf_repo(repo: &str) -> bool {
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
     })
+}
+
+const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+
+/// Resolve the user-private home directory, falling back to `USERPROFILE` on Windows
+/// where `HOME` is often unset. Matches the convention used elsewhere in Oktin.
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Validate and normalize an `HF_ENDPOINT` base URL (trailing slashes removed).
+fn normalize_hf_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    if rest.is_empty()
+        || rest.contains(|c: char| c.is_whitespace() || c.is_control())
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains("..")
+        || rest.contains('\\')
+        || rest.contains('@')
+    {
+        return None;
+    }
+    if rest.split('/').next().unwrap_or("").is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve the Hub base URL, honoring the standard `HF_ENDPOINT` variable
+/// (e.g. `https://hf-mirror.com`) for mirrors and offline-friendly networks.
+fn hf_endpoint() -> String {
+    match env::var_os("HF_ENDPOINT") {
+        Some(raw) if !raw.to_string_lossy().trim().is_empty() => {
+            match raw.to_str().and_then(normalize_hf_endpoint) {
+                Some(endpoint) => endpoint,
+                None => {
+                    oktin_log!(
+                        LogLevel::Error,
+                        "oktin-cli",
+                        "invalid_hf_endpoint",
+                        "HF_ENDPOINT must be an http(s) URL without query, fragment or '..'."
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        _ => DEFAULT_HF_ENDPOINT.to_string(),
+    }
+}
+
+fn hf_resolve_url(endpoint: &str, repo: &str, file: &str) -> String {
+    format!(
+        "{}/{repo}/resolve/main/{file}",
+        endpoint.trim_end_matches('/')
+    )
+}
+
+/// Keep curl's protocol restriction aligned with the configured endpoint scheme.
+fn curl_proto_for_endpoint(endpoint: &str) -> &'static str {
+    if endpoint.starts_with("http://") {
+        "=http,https"
+    } else {
+        "=https"
+    }
 }
 
 pub(crate) fn cmd_rm(args: &[String]) {
@@ -239,16 +791,16 @@ pub(crate) fn cmd_rm(args: &[String]) {
         );
         process::exit(1);
     }
-    let Some(home) = env::var_os("HOME") else {
+    let Some(home) = home_dir() else {
         oktin_log!(
             LogLevel::Error,
             "oktin-cli",
             "missing_home",
-            "HOME is not set"
+            "Neither HOME nor USERPROFILE is set"
         );
         process::exit(1);
     };
-    let models_root = Path::new(&home).join(".local/share/oktin/models");
+    let models_root = home.join(".local/share/oktin/models");
     let target_path = models_root.join(target);
     if target_path.is_symlink() || target_path.is_file() {
         if let Err(err) = fs::remove_file(&target_path) {
@@ -313,15 +865,17 @@ pub(crate) fn cmd_pull(args: &[String]) {
         );
         process::exit(1);
     }
-    let Some(home) = env::var_os("HOME") else {
+    let Some(home) = home_dir() else {
         oktin_log!(
             LogLevel::Error,
             "oktin-cli",
             "missing_home",
-            "HOME is not set"
+            "Neither HOME nor USERPROFILE is set"
         );
         process::exit(1);
     };
+    let endpoint = hf_endpoint();
+    let proto = curl_proto_for_endpoint(&endpoint);
     let slug = repo.split('/').next_back().unwrap_or(repo).to_lowercase();
     if !is_safe_model_name(&slug) {
         oktin_log!(
@@ -332,7 +886,7 @@ pub(crate) fn cmd_pull(args: &[String]) {
         );
         process::exit(1);
     }
-    let models_root = Path::new(&home).join(".local/share/oktin/models");
+    let models_root = home.join(".local/share/oktin/models");
     let dest_dir = models_root.join(&slug);
     if let Err(err) = fs::create_dir_all(&dest_dir) {
         oktin_log!(
@@ -381,19 +935,29 @@ pub(crate) fn cmd_pull(args: &[String]) {
         process::exit(1);
     }
     let download_file = |file: &str, optional: bool| -> bool {
-        let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+        let url = hf_resolve_url(&endpoint, repo, file);
         let part_dest = dest_dir.join(format!("{file}.part"));
         let final_dest = dest_dir.join(file);
         if final_dest.exists() {
             println!("Skipping {file} (already downloaded).");
             return true;
         }
-        println!("Downloading {file} from {repo}...");
+        println!("Downloading {file} from {endpoint} ({repo})...");
         let status = Command::new("curl")
             .args([
                 "-fL",
+                "--connect-timeout",
+                "30",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--speed-time",
+                "30",
+                "--speed-limit",
+                "10240",
                 "--proto",
-                "=https",
+                proto,
                 "--max-redirs",
                 "5",
                 "-C",
@@ -402,6 +966,7 @@ pub(crate) fn cmd_pull(args: &[String]) {
                 "-o",
             ])
             .arg(&part_dest)
+            .arg("--")
             .arg(&url)
             .status();
         match status {
@@ -418,15 +983,16 @@ pub(crate) fn cmd_pull(args: &[String]) {
                 true
             }
             _ => {
-                let _ = fs::remove_file(&part_dest);
                 if optional {
+                    let _ = fs::remove_file(&part_dest);
                     false
                 } else {
+                    // Keep `.part` for non-optional files so re-running `oktin pull` resumes via `-C -`.
                     oktin_log!(
                         LogLevel::Error,
                         "oktin-cli",
                         "download_failed",
-                        "Failed to download {file} from {url}"
+                        "Failed to download {file} from {url} (partial file kept for resume)"
                     );
                     process::exit(1);
                 }
@@ -436,7 +1002,8 @@ pub(crate) fn cmd_pull(args: &[String]) {
 
     download_file("config.json", false);
     download_file("tokenizer.json", false);
-    if !download_file("model.safetensors", true) {
+    let has_index = dest_dir.join("model.safetensors.index.json").exists();
+    if has_index || !download_file("model.safetensors", true) {
         // Large models (3B/7B/8B+) use sharded SafeTensors via model.safetensors.index.json
         if !download_file("model.safetensors.index.json", true) {
             oktin_log!(
@@ -449,14 +1016,15 @@ pub(crate) fn cmd_pull(args: &[String]) {
         }
         let index_path = dest_dir.join("model.safetensors.index.json");
         let index_text = fs::read_to_string(&index_path).unwrap_or_default();
+        let weight_map_slice = index_text
+            .find("\"weight_map\"")
+            .and_then(|i| index_text[i..].find('{').map(|b| &index_text[i + b..]))
+            .and_then(|s| s.find('}').map(|e| &s[..e]))
+            .unwrap_or("");
         let mut shards: Vec<String> = Vec::new();
-        // Extract unique safe shard filenames matching `model-*.safetensors`
-        for token in index_text.split('"') {
-            if token.ends_with(".safetensors")
-                && !token.contains('/')
-                && !token.contains("..")
-                && !shards.iter().any(|s| s == token)
-            {
+        // Extract unique safe shard filenames strictly from `"weight_map"`
+        for token in weight_map_slice.split('"') {
+            if is_safe_shard_filename(token) && !shards.iter().any(|s| s == token) {
                 shards.push(token.to_string());
             }
         }
@@ -503,6 +1071,7 @@ pub(crate) fn cmd_trim(args: &[String]) {
         method: Method::Trim,
         model: None,
         prompt: None,
+        system: None,
         target_id: None,
     }) {
         oktin_log!(
@@ -1064,5 +1633,91 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
         println!(
             "Note: Pass --model <name|path> to evaluate real SafeTensors weights; Q2_I64 requires imatrix calibration."
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_hf_endpoint_accepts_mirrors() {
+        assert_eq!(
+            normalize_hf_endpoint("https://hf-mirror.com"),
+            Some("https://hf-mirror.com".to_string())
+        );
+        assert_eq!(
+            normalize_hf_endpoint("  https://hf-mirror.com///  "),
+            Some("https://hf-mirror.com".to_string())
+        );
+        assert_eq!(
+            normalize_hf_endpoint("http://127.0.0.1:8080/hf/"),
+            Some("http://127.0.0.1:8080/hf".to_string())
+        );
+    }
+
+    #[test]
+    fn test_normalize_hf_endpoint_rejects_invalid_urls() {
+        for bad in [
+            "",
+            "hf-mirror.com",
+            "ftp://hf-mirror.com",
+            "https://",
+            "https://hf-mirror.com?token=x",
+            "https://hf-mirror.com/#frag",
+            "https://hf-mirror.com/../evil",
+            "https://user@hf-mirror.com",
+            "https://hf-mirror.com/a b",
+            "https://hf-mirror.com\\evil",
+            "https://hf-mirror.com/\x00evil",
+            "https://hf-mirror.com/\x7fevil",
+        ] {
+            assert_eq!(normalize_hf_endpoint(bad), None, "should reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_hf_resolve_url_and_proto() {
+        assert_eq!(
+            hf_resolve_url(
+                DEFAULT_HF_ENDPOINT,
+                "Qwen/Qwen2.5-3B-Instruct",
+                "config.json"
+            ),
+            "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/main/config.json"
+        );
+        assert_eq!(
+            hf_resolve_url(
+                "https://hf-mirror.com/",
+                "Qwen/Qwen2.5-3B-Instruct",
+                "tokenizer.json"
+            ),
+            "https://hf-mirror.com/Qwen/Qwen2.5-3B-Instruct/resolve/main/tokenizer.json"
+        );
+        assert_eq!(curl_proto_for_endpoint("https://hf-mirror.com"), "=https");
+        assert_eq!(
+            curl_proto_for_endpoint("http://127.0.0.1:8080"),
+            "=http,https"
+        );
+    }
+
+    #[test]
+    fn test_is_safe_shard_filename() {
+        assert!(is_safe_shard_filename("model-00001-of-00002.safetensors"));
+        for bad in [
+            "",
+            "-evil.safetensors",
+            "../model.safetensors",
+            "sub/model.safetensors",
+            "sub\\model.safetensors",
+            "model.safetensors?x=1",
+            "model.safetensors#frag",
+            "user@model.safetensors",
+            "model 1.safetensors",
+            "model\x00.safetensors",
+            "model.bin",
+        ] {
+            assert!(!is_safe_shard_filename(bad), "should reject: {bad}");
+        }
     }
 }

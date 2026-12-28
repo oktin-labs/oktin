@@ -21,12 +21,16 @@ pub use oktin_protocol::{
 };
 
 /// Target execution device policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum DevicePolicy {
     #[default]
     Auto,
     Cpu,
     Cuda,
+    MultiGpu {
+        devices: Vec<usize>,
+        split: Option<Vec<f32>>,
+    },
     Vulkan,
     Metal,
     Rocm,
@@ -218,8 +222,8 @@ impl OktinEngine {
         &self.hw
     }
 
-    pub fn device_policy(&self) -> DevicePolicy {
-        self.device
+    pub fn device_policy(&self) -> &DevicePolicy {
+        &self.device
     }
 
     pub fn governor_mode(&self) -> GovernorMode {
@@ -372,7 +376,11 @@ impl OktinEngine {
             decode_tps,
             kv_hit_pct,
             rss_mb: (eng.memory_bytes() / (1024 * 1024)) as u64,
+            peak_rss_mb: oktin_hw::peak_process_rss_mb(),
             vram_mb: 0,
+            weights_mb: eng.weights_bytes() as f64 / (1024.0 * 1024.0),
+            kv_cache_mb: eng.kv_cache_bytes() as f64 / (1024.0 * 1024.0),
+            scratch_mb: eng.scratch_bytes() as f64 / (1024.0 * 1024.0),
             stop_reason: if cancelled {
                 "cancelled".to_string()
             } else {
@@ -442,7 +450,11 @@ mod tests {
             decode_tps: 91.41,
             kv_hit_pct: 50.0,
             rss_mb: 290,
+            peak_rss_mb: 310,
             vram_mb: 1828,
+            weights_mb: 1700.0,
+            kv_cache_mb: 64.0,
+            scratch_mb: 64.0,
             stop_reason: "eos".to_string(),
         };
         append_run_receipt(&path, &receipt).expect("append receipt");

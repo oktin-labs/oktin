@@ -32,66 +32,257 @@ impl DeviceMode {
 
 #[derive(Debug, Clone)]
 pub struct CudaDeviceInfo {
+    pub device_id: i32,
     pub available: bool,
     pub name: String,
     pub total_vram_mb: u64,
     pub free_vram_mb: u64,
     pub driver_version: String,
     pub compute_cap: String,
+    pub has_tensor_cores: bool,
+    pub has_dp4a: bool,
+}
+
+/// Classifies NVIDIA GPU compute capabilities (`sm_61+`) for `__dp4a` and Tensor Core (HMMA)
+/// availability. Turing non-HMMA cards (`GTX 16*`, `MX450/550`, `T400..T2000`) report `sm_75`
+/// just like RTX 20xx (`TU10x`), so we inspect the model name to distinguish them accurately.
+pub fn classify_gpu_caps(
+    name: &str,
+    compute_cap: &str,
+) -> (bool /* has_tensor_cores */, bool /* has_dp4a */) {
+    let sm = compute_cap
+        .trim()
+        .strip_prefix("sm_")
+        .or_else(|| compute_cap.trim().strip_prefix("compute_"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let has_dp4a = sm >= 61;
+    if sm < 70 {
+        return (false, has_dp4a);
+    }
+    if sm == 75 {
+        let upper = name.to_ascii_uppercase();
+        let is_non_hmma_turing = upper.contains("GTX 16")
+            || upper.contains("GTX16")
+            || upper.contains("MX450")
+            || upper.contains("MX550")
+            || upper.contains("QUADRO T400")
+            || upper.contains("QUADRO T500")
+            || upper.contains("QUADRO T600")
+            || upper.contains("QUADRO T1000")
+            || upper.contains("QUADRO T1200")
+            || upper.contains("QUADRO T2000")
+            || upper.contains("NVIDIA T400")
+            || upper.contains("NVIDIA T500")
+            || upper.contains("NVIDIA T600")
+            || upper.contains("NVIDIA T1000")
+            || upper.contains("NVIDIA T1200")
+            || upper.contains("NVIDIA T2000");
+        return (!is_non_hmma_turing, true);
+    }
+    (true, has_dp4a)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuStagePlan {
+    pub device_id: i32,
+    pub start_layer: usize,
+    pub end_layer: usize,
+    pub usable_vram_mb: u64,
+}
+
+/// Plans zero-NCCL layer-split pipeline parallelism across 1+ CUDA GPUs.
+/// Reserves `embed_reserve_mb` on GPU 0 and `lm_head_reserve_mb` on the last GPU.
+/// Returns `(stages, cpu_overflow_layers)`.
+pub fn plan_multi_gpu_layer_split(
+    devices: &[CudaDeviceInfo],
+    total_layers: usize,
+    mb_per_layer: u64,
+    embed_reserve_mb: u64,
+    lm_head_reserve_mb: u64,
+    explicit_split: Option<&[f32]>,
+) -> (Vec<GpuStagePlan>, usize) {
+    let available: Vec<&CudaDeviceInfo> = devices.iter().filter(|d| d.available).collect();
+    if available.is_empty() || total_layers == 0 {
+        return (Vec::new(), total_layers);
+    }
+    let layer_mb = mb_per_layer.max(1);
+    let mut caps: Vec<usize> = Vec::with_capacity(available.len());
+    for (idx, d) in available.iter().enumerate() {
+        let mut reserve = CUDA_CONTEXT_OVERHEAD_MB;
+        if idx == 0 {
+            reserve += embed_reserve_mb;
+        }
+        if idx + 1 == available.len() {
+            reserve += lm_head_reserve_mb;
+        }
+        let usable = d
+            .free_vram_mb
+            .saturating_sub(reserve)
+            .saturating_mul(100 - DRIVER_ALLOC_ROUNDING_PCT)
+            / 100;
+        caps.push((usable / layer_mb) as usize);
+    }
+
+    let mut targets = if let Some(weights) = explicit_split
+        && weights.len() == available.len()
+    {
+        let sum: f32 = weights.iter().copied().filter(|w| *w > 0.0).sum();
+        if sum > 0.0 {
+            let mut rem = total_layers;
+            let mut t = Vec::with_capacity(available.len());
+            for (idx, &w) in weights.iter().enumerate() {
+                let want = if idx + 1 == available.len() {
+                    rem
+                } else {
+                    ((total_layers as f32) * (w.max(0.0) / sum)).round() as usize
+                };
+                let assigned = want.min(caps[idx]).min(rem);
+                t.push(assigned);
+                rem = rem.saturating_sub(assigned);
+            }
+            t
+        } else {
+            caps.clone()
+        }
+    } else {
+        // Auto proportional to free layer capacity across all GPUs.
+        let total_cap: usize = caps.iter().sum();
+        if total_cap == 0 {
+            vec![0; available.len()]
+        } else if total_cap <= total_layers {
+            caps.clone()
+        } else {
+            let mut rem = total_layers;
+            let mut t = Vec::with_capacity(available.len());
+            for (idx, &c) in caps.iter().enumerate() {
+                let want = if idx + 1 == available.len() {
+                    rem
+                } else {
+                    ((total_layers as f64) * (c as f64 / total_cap as f64)).round() as usize
+                };
+                let assigned = want.min(c).min(rem);
+                t.push(assigned);
+                rem = rem.saturating_sub(assigned);
+            }
+            t
+        }
+    };
+
+    // Redistribute any rounding remainder to GPUs with spare capacity.
+    let mut assigned_sum: usize = targets.iter().sum();
+    if assigned_sum < total_layers {
+        for idx in 0..available.len() {
+            let spare = caps[idx].saturating_sub(targets[idx]);
+            let add = spare.min(total_layers - assigned_sum);
+            targets[idx] += add;
+            assigned_sum += add;
+            if assigned_sum >= total_layers {
+                break;
+            }
+        }
+    }
+
+    let mut stages = Vec::new();
+    let mut cursor = 0usize;
+    for (idx, &count) in targets.iter().enumerate() {
+        if count > 0 {
+            stages.push(GpuStagePlan {
+                device_id: available[idx].device_id,
+                start_layer: cursor,
+                end_layer: cursor + count,
+                usable_vram_mb: available[idx]
+                    .free_vram_mb
+                    .saturating_sub(CUDA_CONTEXT_OVERHEAD_MB),
+            });
+            cursor += count;
+        }
+    }
+    let overflow = total_layers.saturating_sub(cursor);
+    (stages, overflow)
 }
 
 impl CudaDeviceInfo {
     pub fn detect() -> Self {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var("OKTIN_CUDA_SPIN").as_deref() != Ok("1") {
-                // SAFETY: Configures CUDA host sync schedule before context creation; benign no-op if already active.
-                let _ = unsafe { ffi::oktin_cuda_enable_blocking_sync() };
-            }
-            if unsafe { ffi::oktin_cuda_device_count() } > 0 {
-                let mut free_b: usize = 0;
-                let mut total_b: usize = 0;
-                let _ = unsafe { ffi::oktin_cuda_mem_info(&mut free_b, &mut total_b) };
-                let smi = query_nvidia_smi();
-                return Self {
-                    available: true,
-                    name: smi
-                        .as_ref()
-                        .map(|s| s.0.clone())
-                        .unwrap_or_else(|| "NVIDIA CUDA GPU".to_string()),
-                    total_vram_mb: (total_b / (1024 * 1024)) as u64,
-                    free_vram_mb: (free_b / (1024 * 1024)) as u64,
-                    driver_version: smi
-                        .as_ref()
-                        .map(|s| s.3.clone())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    compute_cap: smi
-                        .as_ref()
-                        .map(|s| s.4.clone())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                };
-            }
-        }
-
-        if let Some((name, total_mb, free_mb, driver, compute_cap)) = query_nvidia_smi() {
-            Self {
-                available: true,
-                name,
-                total_vram_mb: total_mb,
-                free_vram_mb: free_mb,
-                driver_version: driver,
-                compute_cap,
-            }
-        } else {
-            Self {
+        Self::detect_all()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Self {
+                device_id: 0,
                 available: false,
                 name: "None".to_string(),
                 total_vram_mb: 0,
                 free_vram_mb: 0,
                 driver_version: "none".to_string(),
                 compute_cap: "none".to_string(),
+                has_tensor_cores: false,
+                has_dp4a: false,
+            })
+    }
+
+    pub fn detect_all() -> Vec<Self> {
+        let smi_list = query_nvidia_smi_all();
+        #[cfg(feature = "cuda")]
+        {
+            if std::env::var("OKTIN_CUDA_SPIN").as_deref() != Ok("1") {
+                // SAFETY: Configures CUDA host sync schedule before context creation; benign no-op if already active.
+                let _ = unsafe { ffi::oktin_cuda_enable_blocking_sync() };
+            }
+            let count = unsafe { ffi::oktin_cuda_device_count() };
+            if count > 0 {
+                let mut out = Vec::with_capacity(count as usize);
+                for dev in 0..count {
+                    let mut free_b: usize = 0;
+                    let mut total_b: usize = 0;
+                    let _ =
+                        unsafe { ffi::oktin_cuda_mem_info_device(dev, &mut free_b, &mut total_b) };
+                    let smi = smi_list.get(dev as usize);
+                    let name = smi
+                        .map(|s| s.0.clone())
+                        .unwrap_or_else(|| format!("NVIDIA CUDA GPU {dev}"));
+                    let compute_cap = smi
+                        .map(|s| s.4.clone())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let (has_tensor_cores, has_dp4a) = classify_gpu_caps(&name, &compute_cap);
+                    out.push(Self {
+                        device_id: dev,
+                        available: true,
+                        name,
+                        total_vram_mb: smi.map(|s| s.1).unwrap_or((total_b / (1024 * 1024)) as u64),
+                        free_vram_mb: smi.map(|s| s.2).unwrap_or((free_b / (1024 * 1024)) as u64),
+                        driver_version: smi
+                            .map(|s| s.3.clone())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        compute_cap,
+                        has_tensor_cores,
+                        has_dp4a,
+                    });
+                }
+                return out;
             }
         }
+
+        if !smi_list.is_empty() {
+            return smi_list
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (name, total_mb, free_mb, driver, compute_cap))| {
+                    let (has_tensor_cores, has_dp4a) = classify_gpu_caps(&name, &compute_cap);
+                    Self {
+                        device_id: idx as i32,
+                        available: true,
+                        name,
+                        total_vram_mb: total_mb,
+                        free_vram_mb: free_mb,
+                        driver_version: driver,
+                        compute_cap,
+                        has_tensor_cores,
+                        has_dp4a,
+                    }
+                })
+                .collect();
+        }
+        Vec::new()
     }
 }
 
@@ -111,32 +302,41 @@ fn format_compute_cap(raw: &str) -> String {
     "unknown".to_string()
 }
 
-fn query_nvidia_smi() -> Option<(String, u64, u64, String, String)> {
-    let out = Command::new("nvidia-smi")
+fn query_nvidia_smi_all() -> Vec<(String, u64, u64, String, String)> {
+    let Ok(out) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap",
             "--format=csv,noheader,nounits",
         ])
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next()?.trim();
-    let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-    if cols.len() < 4 {
-        return None;
-    }
-    let name = cols[0].to_string();
-    let total_mb = cols[1].parse::<u64>().unwrap_or(0);
-    let free_mb = cols[2].parse::<u64>().unwrap_or(0);
-    let driver = cols[3].to_string();
-    let compute_cap = cols
-        .get(4)
-        .map(|s| format_compute_cap(s))
-        .unwrap_or_else(|| "unknown".to_string());
-    Some((name, total_mb, free_mb, driver, compute_cap))
+    text.lines()
+        .filter_map(|raw| {
+            let line = raw.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+            if cols.len() < 4 {
+                return None;
+            }
+            let name = cols[0].to_string();
+            let total_mb = cols[1].parse::<u64>().unwrap_or(0);
+            let free_mb = cols[2].parse::<u64>().unwrap_or(0);
+            let driver = cols[3].to_string();
+            let compute_cap = cols
+                .get(4)
+                .map(|s| format_compute_cap(s))
+                .unwrap_or_else(|| "unknown".to_string());
+            Some((name, total_mb, free_mb, driver, compute_cap))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -263,7 +463,11 @@ mod ffi {
     unsafe extern "C" {
         pub fn oktin_cuda_device_count() -> i32;
         pub fn oktin_cuda_enable_blocking_sync() -> i32;
-        pub fn oktin_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        pub fn oktin_cuda_mem_info_device(
+            dev: i32,
+            free_bytes: *mut usize,
+            total_bytes: *mut usize,
+        ) -> i32;
         pub fn oktin_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn oktin_cuda_synchronize() -> i32;
         pub fn oktin_cuda_reset_device() -> i32;
@@ -314,6 +518,31 @@ mod ffi {
         ) -> i32;
 
         pub fn oktin_argmax_sample(d_logits: *const f32, n: i32, d_out_idx: *mut u32) -> i32;
+
+        pub fn oktin_launch_causal_conv1d_silu_f32(
+            d_input: *const f32,
+            d_conv_state: *mut f32,
+            d_weight: *const f32,
+            d_bias: *const f32,
+            conv_dim: i32,
+            kernel_size: i32,
+            d_out: *mut f32,
+        ) -> i32;
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn oktin_launch_deltanet_recurrent_step_f32(
+            d_state: *mut f32,
+            d_q: *const f32,
+            d_k: *const f32,
+            d_v: *const f32,
+            d_a_raw: *const f32,
+            d_b_raw: *const f32,
+            d_a_log: *const f32,
+            d_dt_bias: *const f32,
+            num_heads: i32,
+            head_dim: i32,
+            d_out: *mut f32,
+        ) -> i32;
     }
 }
 
@@ -407,6 +636,249 @@ impl CudaDevice {
                 out.as_mut_ptr() as *mut c_void,
                 d_out.as_ptr(),
                 out_len * 4,
+            ))?;
+            Ok(out)
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn causal_conv1d_silu_step(
+        &self,
+        _input: &[f32],
+        _conv_state: &mut [f32],
+        _weight: &[f32],
+        _bias: Option<&[f32]>,
+        _conv_dim: usize,
+        _kernel_size: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn causal_conv1d_silu_step(
+        &self,
+        input: &[f32],
+        conv_state: &mut [f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        conv_dim: usize,
+        kernel_size: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
+        use std::ffi::c_void;
+        let hist = kernel_size.saturating_sub(1);
+        let st_need = conv_dim
+            .checked_mul(hist)
+            .ok_or(CudaError::KernelError(-1))?;
+        let w_need = conv_dim
+            .checked_mul(kernel_size)
+            .ok_or(CudaError::KernelError(-1))?;
+        if conv_dim == 0
+            || kernel_size == 0
+            || input.len() < conv_dim
+            || weight.len() < w_need
+            || conv_state.len() < st_need
+            || bias.is_some_and(|b| b.len() < conv_dim)
+        {
+            return Err(CudaError::KernelError(-1));
+        }
+        let conv_dim_i32 = i32::try_from(conv_dim).map_err(|_| CudaError::KernelError(-1))?;
+        let kernel_size_i32 = i32::try_from(kernel_size).map_err(|_| CudaError::KernelError(-1))?;
+        let conv_bytes = conv_dim.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
+        let st_bytes = st_need.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
+        let w_bytes = w_need.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            let d_in = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                input.as_ptr() as *const u8,
+                conv_bytes,
+            ))?;
+            let d_st = if st_need > 0 {
+                Some(DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                    conv_state.as_ptr() as *const u8,
+                    st_bytes,
+                ))?)
+            } else {
+                None
+            };
+            let d_w = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                weight.as_ptr() as *const u8,
+                w_bytes,
+            ))?;
+            let d_b = if let Some(b) = bias {
+                Some(DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                    b.as_ptr() as *const u8,
+                    conv_bytes,
+                ))?)
+            } else {
+                None
+            };
+            let d_out = DeviceBuf::alloc(conv_bytes)?;
+
+            chk(ffi::oktin_launch_causal_conv1d_silu_f32(
+                d_in.as_f32_ptr(),
+                d_st.as_ref()
+                    .map_or(std::ptr::null_mut(), |buf| buf.as_f32_ptr()),
+                d_w.as_f32_ptr(),
+                d_b.as_ref()
+                    .map_or(std::ptr::null(), |buf| buf.as_f32_ptr()),
+                conv_dim_i32,
+                kernel_size_i32,
+                d_out.as_f32_ptr(),
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+
+            if let Some(st_buf) = d_st {
+                chk(ffi::oktin_cuda_memcpy_d2h(
+                    conv_state.as_mut_ptr() as *mut c_void,
+                    st_buf.as_ptr(),
+                    st_bytes,
+                ))?;
+            }
+            let mut out = vec![0.0f32; conv_dim];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out.as_ptr(),
+                conv_bytes,
+            ))?;
+            Ok(out)
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_recurrent_step(
+        &self,
+        _state: &mut [f32],
+        _q: &[f32],
+        _k: &[f32],
+        _v: &[f32],
+        _a_raw: &[f32],
+        _b_raw: &[f32],
+        _a_log: &[f32],
+        _dt_bias: &[f32],
+        _num_heads: usize,
+        _head_dim: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_recurrent_step(
+        &self,
+        state: &mut [f32],
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        a_raw: &[f32],
+        b_raw: &[f32],
+        a_log: &[f32],
+        dt_bias: &[f32],
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
+        use std::ffi::c_void;
+        let qkv = num_heads
+            .checked_mul(head_dim)
+            .ok_or(CudaError::KernelError(-1))?;
+        let state_elems = qkv
+            .checked_mul(head_dim)
+            .ok_or(CudaError::KernelError(-1))?;
+        if num_heads == 0
+            || head_dim == 0
+            || state.len() < state_elems
+            || q.len() < qkv
+            || k.len() < qkv
+            || v.len() < qkv
+            || a_raw.len() < num_heads
+            || b_raw.len() < num_heads
+            || a_log.len() < num_heads
+            || dt_bias.len() < num_heads
+        {
+            return Err(CudaError::KernelError(-1));
+        }
+        let num_heads_i32 = i32::try_from(num_heads).map_err(|_| CudaError::KernelError(-1))?;
+        let head_dim_i32 = i32::try_from(head_dim).map_err(|_| CudaError::KernelError(-1))?;
+        let state_bytes = state_elems
+            .checked_mul(4)
+            .ok_or(CudaError::KernelError(-1))?;
+        let qkv_bytes = qkv.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
+        let head_bytes = num_heads.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            let d_st = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                state.as_ptr() as *const u8,
+                state_bytes,
+            ))?;
+            let d_q = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                q.as_ptr() as *const u8,
+                qkv_bytes,
+            ))?;
+            let d_k = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                k.as_ptr() as *const u8,
+                qkv_bytes,
+            ))?;
+            let d_v = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                v.as_ptr() as *const u8,
+                qkv_bytes,
+            ))?;
+            let d_ar = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                a_raw.as_ptr() as *const u8,
+                head_bytes,
+            ))?;
+            let d_br = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                b_raw.as_ptr() as *const u8,
+                head_bytes,
+            ))?;
+            let d_al = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                a_log.as_ptr() as *const u8,
+                head_bytes,
+            ))?;
+            let d_dt = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                dt_bias.as_ptr() as *const u8,
+                head_bytes,
+            ))?;
+            let d_out = DeviceBuf::alloc(qkv_bytes)?;
+
+            chk(ffi::oktin_launch_deltanet_recurrent_step_f32(
+                d_st.as_f32_ptr(),
+                d_q.as_f32_ptr(),
+                d_k.as_f32_ptr(),
+                d_v.as_f32_ptr(),
+                d_ar.as_f32_ptr(),
+                d_br.as_f32_ptr(),
+                d_al.as_f32_ptr(),
+                d_dt.as_f32_ptr(),
+                num_heads_i32,
+                head_dim_i32,
+                d_out.as_f32_ptr(),
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                state.as_mut_ptr() as *mut c_void,
+                d_st.as_ptr(),
+                state_bytes,
+            ))?;
+            let mut out = vec![0.0f32; qkv];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out.as_ptr(),
+                qkv_bytes,
             ))?;
             Ok(out)
         }
@@ -684,12 +1156,15 @@ mod tests {
     #[test]
     fn test_vram_budget_and_hybrid_offload_planning() {
         let info = CudaDeviceInfo {
+            device_id: 0,
             available: true,
             name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
             total_vram_mb: 4096,
             free_vram_mb: 3769,
             driver_version: "595.104.02".to_string(),
             compute_cap: "sm_86".to_string(),
+            has_tensor_cores: true,
+            has_dp4a: true,
         };
         let budget = VramBudget::from_info(&info, 512);
         assert_eq!(budget.usable_vram_mb, 3257);
@@ -703,6 +1178,67 @@ mod tests {
         let (gpu_hybrid, cpu_hybrid) = budget.plan_layer_offload(32, 180);
         assert_eq!(gpu_hybrid, 18);
         assert_eq!(cpu_hybrid, 14);
+    }
+
+    #[test]
+    fn test_classify_gpu_caps_and_multi_gpu_split() {
+        // Pascal sm_61: dp4a yes, Tensor Cores no
+        assert_eq!(
+            classify_gpu_caps("NVIDIA GeForce GTX 1080", "sm_61"),
+            (false, true)
+        );
+        // Turing TU116 non-HMMA: dp4a yes, Tensor Cores no
+        assert_eq!(
+            classify_gpu_caps("NVIDIA GeForce GTX 1660 SUPER", "sm_75"),
+            (false, true)
+        );
+        assert_eq!(classify_gpu_caps("NVIDIA T1000", "sm_75"), (false, true));
+        // Turing TU10x RTX 2060: dp4a yes, Tensor Cores yes
+        assert_eq!(
+            classify_gpu_caps("NVIDIA GeForce RTX 2060", "sm_75"),
+            (true, true)
+        );
+        // Ampere RTX 3050: dp4a yes, Tensor Cores yes
+        assert_eq!(
+            classify_gpu_caps("NVIDIA GeForce RTX 3050 Laptop GPU", "sm_86"),
+            (true, true)
+        );
+
+        // Heterogeneous 12 GiB + 6 GiB multi-GPU layer split (36 layers, 180 MB/layer)
+        let gpus = vec![
+            CudaDeviceInfo {
+                device_id: 0,
+                available: true,
+                name: "GPU 0".to_string(),
+                total_vram_mb: 12288,
+                free_vram_mb: 11800,
+                driver_version: "580".to_string(),
+                compute_cap: "sm_86".to_string(),
+                has_tensor_cores: true,
+                has_dp4a: true,
+            },
+            CudaDeviceInfo {
+                device_id: 1,
+                available: true,
+                name: "GPU 1".to_string(),
+                total_vram_mb: 6144,
+                free_vram_mb: 5800,
+                driver_version: "580".to_string(),
+                compute_cap: "sm_75".to_string(),
+                has_tensor_cores: false,
+                has_dp4a: true,
+            },
+        ];
+        let (stages, overflow) = plan_multi_gpu_layer_split(&gpus, 36, 180, 300, 300, None);
+        assert_eq!(overflow, 0);
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].start_layer, 0);
+        assert_eq!(stages[0].end_layer, stages[1].start_layer);
+        assert_eq!(stages[1].end_layer, 36);
+        assert!(
+            stages[0].end_layer > (stages[1].end_layer - stages[1].start_layer),
+            "larger GPU should receive more layers"
+        );
     }
 
     #[cfg(feature = "cuda")]
@@ -753,12 +1289,15 @@ mod tests {
     #[test]
     fn test_vram_budget_rounding_guard_3b_and_7b() {
         let info_4gb = CudaDeviceInfo {
+            device_id: 0,
             available: true,
             name: "RTX 3050 Laptop GPU".to_string(),
-            compute_cap: "8.6".to_string(),
+            compute_cap: "sm_86".to_string(),
             driver_version: "580".to_string(),
             total_vram_mb: 4096,
             free_vram_mb: 3769,
+            has_tensor_cores: true,
+            has_dp4a: true,
         };
         // Qwen2.5-3B Q4_G64 (tied embed, ~41 MB/layer including KV at ctx=2048): must fit 36/0!
         let b_3b = VramBudget::from_info_with_rounding(&info_4gb, 160 + 128);
@@ -828,7 +1367,7 @@ mod tests {
     #[test]
     fn test_rem07_sm_version_l2_reset_and_multi_seq_pool() {
         let (maj, min) = resident::cuda_sm_version().expect("cuda_sm_version");
-        assert!(maj >= 7, "expected sm_7x+, got sm_{maj}{min}");
+        assert!(maj >= 6, "expected sm_6x+, got sm_{maj}{min}");
         assert_eq!(resident::cuda_supports_tma_wgmma(), maj >= 9);
         resident::cuda_l2_reset_window().expect("cuda_l2_reset_window");
 
@@ -865,5 +1404,191 @@ mod tests {
         let u0 = f32::from_bits((unpacked[0] as u32) << 16);
         let u1 = f32::from_bits((unpacked[1] as u32) << 16);
         assert!((u0 - (-0.5)).abs() < 1e-3 && (u1 - 0.5).abs() < 1e-3);
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    #[test]
+    fn test_cuda_gdn_conv1d_and_deltanet_live_parity() {
+        let dev = CudaDevice::new(256).expect("CUDA GPU required for live GDN parity test");
+
+        // --- 1. causal_conv1d_silu_step parity (output + state update) ---
+        let conv_dim = 8usize;
+        let kernel_size = 4usize;
+        let hist = kernel_size - 1;
+        let input: Vec<f32> = (0..conv_dim)
+            .map(|i| ((i as f32) * 0.37 - 1.1).sin())
+            .collect();
+        let weight: Vec<f32> = (0..conv_dim * kernel_size)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.5)
+            .collect();
+        let bias: Vec<f32> = (0..conv_dim).map(|i| (i as f32) * 0.1 - 0.35).collect();
+        let init_conv_state: Vec<f32> = (0..conv_dim * hist)
+            .map(|i| ((i as f32) * 0.19 - 0.4).sin() * 0.7)
+            .collect();
+
+        let mut gpu_conv_state = init_conv_state.clone();
+        let gpu_conv_out = dev
+            .causal_conv1d_silu_step(
+                &input,
+                &mut gpu_conv_state,
+                &weight,
+                Some(&bias),
+                conv_dim,
+                kernel_size,
+            )
+            .expect("causal_conv1d_silu_step failed on GPU");
+
+        let mut cpu_conv_state = init_conv_state;
+        let mut cpu_conv_out = vec![0.0f32; conv_dim];
+        for c in 0..conv_dim {
+            let w_row = &weight[c * kernel_size..(c + 1) * kernel_size];
+            let x_c = input[c];
+            let mut acc = bias[c];
+            let st = &mut cpu_conv_state[c * hist..(c + 1) * hist];
+            for k in 0..hist {
+                acc += st[k] * w_row[k];
+            }
+            for k in 0..hist - 1 {
+                st[k] = st[k + 1];
+            }
+            st[hist - 1] = x_c;
+            acc += x_c * w_row[hist];
+            cpu_conv_out[c] = if acc.is_finite() {
+                acc / (1.0 + (-acc).exp())
+            } else {
+                0.0
+            };
+        }
+
+        fn finite_max_abs_diff(gpu: &[f32], cpu: &[f32], label: &str) -> f32 {
+            assert_eq!(gpu.len(), cpu.len(), "{label} length mismatch");
+            let mut max_diff = 0.0f32;
+            for (idx, (&a, &b)) in gpu.iter().zip(cpu.iter()).enumerate() {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{label}[{idx}] non-finite: gpu={a}, cpu={b}"
+                );
+                let d = (a - b).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+            max_diff
+        }
+
+        let conv_out_max_diff = finite_max_abs_diff(&gpu_conv_out, &cpu_conv_out, "conv_out");
+        let conv_state_max_diff =
+            finite_max_abs_diff(&gpu_conv_state, &cpu_conv_state, "conv_state");
+
+        println!(
+            "GDN causal_conv1d_silu_step: out_max_abs_diff={conv_out_max_diff:.3e}, state_max_abs_diff={conv_state_max_diff:.3e}"
+        );
+        assert!(
+            conv_out_max_diff < 1e-4,
+            "conv1d output max_abs_diff {conv_out_max_diff:.3e} >= 1e-4"
+        );
+        assert!(
+            conv_state_max_diff < 1e-4,
+            "conv1d state max_abs_diff {conv_state_max_diff:.3e} >= 1e-4"
+        );
+
+        // --- 2. deltanet_recurrent_step parity (output + state update) ---
+        let num_heads = 4usize;
+        let head_dim = 16usize;
+        let qkv = num_heads * head_dim;
+        let state_elems = qkv * head_dim;
+
+        let init_dn_state: Vec<f32> = (0..state_elems)
+            .map(|i| ((i as f32) * 0.071).sin() * 0.25)
+            .collect();
+        let q: Vec<f32> = (0..qkv).map(|i| ((i as f32) * 0.29).sin() + 0.1).collect();
+        let k: Vec<f32> = (0..qkv).map(|i| ((i as f32) * 0.17).cos() - 0.05).collect();
+        let v: Vec<f32> = (0..qkv).map(|i| ((i as f32) * 0.43).sin() * 0.8).collect();
+        let a_raw: Vec<f32> = (0..num_heads).map(|h| -0.4 + 0.3 * h as f32).collect();
+        let b_raw: Vec<f32> = (0..num_heads).map(|h| 0.5 - 0.4 * h as f32).collect();
+        let a_log: Vec<f32> = (0..num_heads).map(|h| -1.2 + 0.25 * h as f32).collect();
+        let dt_bias: Vec<f32> = (0..num_heads).map(|h| 0.1 + 0.15 * h as f32).collect();
+
+        let mut gpu_dn_state = init_dn_state.clone();
+        let gpu_dn_out = dev
+            .deltanet_recurrent_step(
+                &mut gpu_dn_state,
+                &q,
+                &k,
+                &v,
+                &a_raw,
+                &b_raw,
+                &a_log,
+                &dt_bias,
+                num_heads,
+                head_dim,
+            )
+            .expect("deltanet_recurrent_step failed on GPU");
+
+        let mut cpu_dn_state = init_dn_state;
+        let mut cpu_dn_out = vec![0.0f32; qkv];
+        for h in 0..num_heads {
+            let off = h * head_dim;
+            let q_sq: f32 = q[off..off + head_dim].iter().map(|x| x * x).sum();
+            let k_sq: f32 = k[off..off + head_dim].iter().map(|x| x * x).sum();
+            let q_inv = 1.0f32 / (q_sq + 1e-6).sqrt() / (head_dim as f32).sqrt();
+            let k_inv = 1.0f32 / (k_sq + 1e-6).sqrt();
+            let q_s: Vec<f32> = q[off..off + head_dim].iter().map(|x| x * q_inv).collect();
+            let k_s: Vec<f32> = k[off..off + head_dim].iter().map(|x| x * k_inv).collect();
+
+            let a_exp = a_log[h].exp();
+            let x_sp = a_raw[h] + dt_bias[h];
+            let sp = if x_sp > 20.0 {
+                x_sp
+            } else {
+                x_sp.exp().ln_1p()
+            };
+            let alpha = if a_exp.is_finite() && sp.is_finite() {
+                let g = -a_exp * sp;
+                if g.is_finite() {
+                    let e = g.exp();
+                    if e.is_finite() {
+                        e.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let beta_raw = 1.0f32 / (1.0 + (-b_raw[h]).exp());
+            let beta = if beta_raw.is_finite() { beta_raw } else { 0.0 };
+
+            let mat = &mut cpu_dn_state[h * head_dim * head_dim..(h + 1) * head_dim * head_dim];
+            for i in 0..head_dim {
+                let row = &mut mat[i * head_dim..(i + 1) * head_dim];
+                let dot: f32 = (0..head_dim).map(|j| row[j] * k_s[j]).sum();
+                let delta_i = beta * (v[off + i] - dot * alpha);
+                let mut o_acc = 0.0f32;
+                for j in 0..head_dim {
+                    let updated = row[j] * alpha + delta_i * k_s[j];
+                    row[j] = updated;
+                    o_acc += updated * q_s[j];
+                }
+                cpu_dn_out[off + i] = o_acc;
+            }
+        }
+
+        let dn_out_max_diff = finite_max_abs_diff(&gpu_dn_out, &cpu_dn_out, "dn_out");
+        let dn_state_max_diff = finite_max_abs_diff(&gpu_dn_state, &cpu_dn_state, "dn_state");
+
+        println!(
+            "GDN deltanet_recurrent_step: out_max_abs_diff={dn_out_max_diff:.3e}, state_max_abs_diff={dn_state_max_diff:.3e}"
+        );
+        assert!(
+            dn_out_max_diff < 1e-4,
+            "deltanet output max_abs_diff {dn_out_max_diff:.3e} >= 1e-4"
+        );
+        assert!(
+            dn_state_max_diff < 1e-4,
+            "deltanet state max_abs_diff {dn_state_max_diff:.3e} >= 1e-4"
+        );
     }
 }
