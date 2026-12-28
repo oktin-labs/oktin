@@ -158,6 +158,12 @@ fn cmd_up(args: &[String]) {
                     "Backend Probe      : {}",
                     oktin_rocm::backend_status_report()
                 );
+                oktin_log!(
+                    LogLevel::Warn,
+                    "oktin-daemon",
+                    "rocm_dispatch_unwired",
+                    "ROCm daemon dispatch is not yet wired to GPU kernels; running on CPU fallback."
+                );
             }
             "metal" => {
                 println!(

@@ -321,7 +321,11 @@ impl RocmPreflight {
                 cur_name.clear();
                 cur_marketing.clear();
             } else if let Some(val) = trimmed.strip_prefix("Name:") {
-                cur_name = val.trim().to_string();
+                let candidate = val.trim();
+                // Ignore ISA Info lines (`amdgcn-amd-amdhsa--gfx*`) that follow the agent's own Name.
+                if !cur_name.starts_with("gfx") && !candidate.starts_with("amdgcn-") {
+                    cur_name = candidate.to_string();
+                }
             } else if let Some(val) = trimmed.strip_prefix("Marketing Name:") {
                 cur_marketing = val.trim().to_string();
             }
@@ -447,5 +451,23 @@ Agent 2
 
         let cpu_only = "Agent 1\n  Name: AMD Ryzen 7\n";
         assert!(!RocmPreflight::parse_rocminfo(cpu_only).available);
+
+        let rdna4_isa_sample = "\
+Agent 1
+  Name:                    AMD Ryzen 9 9950X
+  Marketing Name:          AMD Ryzen 9 9950X 16-Core Processor
+Agent 2
+  Name:                    gfx1201
+  Marketing Name:          AMD Radeon RX 9070 XT
+  ISA Info:
+    ISA 1
+      Name:                    amdgcn-amd-amdhsa--gfx1201
+    ISA 2
+      Name:                    amdgcn-amd-amdhsa--gfx12-generic
+";
+        let rdna4 = RocmPreflight::parse_rocminfo(rdna4_isa_sample);
+        assert!(rdna4.available);
+        assert_eq!(rdna4.gfx_arch, "gfx1201");
+        assert_eq!(rdna4.device_name, "AMD Radeon RX 9070 XT");
     }
 }

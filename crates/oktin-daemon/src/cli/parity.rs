@@ -26,7 +26,7 @@ pub fn cmd_parity(args: &[String]) {
                 "not-compiled"
             },
             if cfg!(feature = "rocm") {
-                "compiled"
+                "compiled (2/18 ops exposed; CPU oracle only)"
             } else {
                 "not-compiled"
             },
