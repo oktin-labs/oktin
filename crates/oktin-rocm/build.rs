@@ -96,7 +96,7 @@ fn detect_gfx_targets() -> Vec<String> {
     ]
 }
 
-fn archive_static_lib(out_dir: &Path, obj_path: &Path) {
+fn archive_static_lib(out_dir: &Path, obj_path: &Path, hip_root: Option<&Path>) {
     let win = is_windows_target();
     if win {
         let lib_path = out_dir.join("oktin_rocm_kernels.lib");
@@ -112,6 +112,11 @@ fn archive_static_lib(out_dir: &Path, obj_path: &Path) {
         }
         let ar = find_on_path("llvm-ar.exe")
             .or_else(|| find_on_path("ar.exe"))
+            .or_else(|| {
+                hip_root
+                    .map(|r| r.join("bin").join("llvm-ar.exe"))
+                    .filter(|p| p.is_file())
+            })
             .expect("neither lib.exe nor llvm-ar.exe found to archive ROCm static lib");
         let status = Command::new(ar)
             .args(["crus"])
@@ -171,14 +176,24 @@ fn main() {
     let status = cmd.status().expect("failed to invoke hipcc");
     assert!(status.success(), "hipcc failed compiling q4_gemv.hip");
 
-    archive_static_lib(&out_dir, &obj_path);
+    let hip_root = env::var("HIP_PATH")
+        .or_else(|_| env::var("ROCM_PATH"))
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            hipcc
+                .parent()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+        });
+
+    archive_static_lib(&out_dir, &obj_path, hip_root.as_deref());
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    let hip_root = env::var("HIP_PATH").or_else(|_| env::var("ROCM_PATH")).ok();
     if let Some(root) = hip_root {
         println!(
             "cargo:rustc-link-search=native={}",
-            Path::new(&root).join("lib").display()
+            root.join("lib").display()
         );
     } else if !win {
         println!("cargo:rustc-link-search=native=/opt/rocm/lib");

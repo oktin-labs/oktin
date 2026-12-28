@@ -1,7 +1,7 @@
 //! Pure-Rust zero-dependency Vision-Language frontend (`--features vision`).
 //!
 //! Includes Base64 decoding, uncompressed PPM (`P6`), 24/32-bit BMP, and 8-bit
-//! uncompressed (stored-zlib) PNG image decoding, bilinear resizing,
+//! RGB/RGBA PNG image decoding (pure-Rust RFC 1951 DEFLATE), bilinear resizing,
 //! ImageNet/SigLIP normalization, and ViT patchification.
 
 /// Decoded interleaved RGB8 image buffer.
@@ -80,7 +80,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decodes a PPM (`P6`), uncompressed 24/32-bit BMP, or 8-bit uncompressed PNG image into [`RgbImage`].
+/// Decodes a PPM (`P6`), uncompressed 24/32-bit BMP, or 8-bit RGB/RGBA PNG image into [`RgbImage`].
 pub fn decode_image_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
     if bytes.starts_with(b"P6") {
         return decode_ppm(bytes);
@@ -92,7 +92,7 @@ pub fn decode_image_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
         return decode_png(bytes);
     }
     Err(
-        "unsupported image format (pure-Rust decoder supports P6 PPM, 24/32-bit BMP, and 8-bit uncompressed PNG)"
+        "unsupported image format (pure-Rust decoder supports P6 PPM, 24/32-bit BMP, and 8-bit RGB/RGBA PNG)"
             .to_string(),
     )
 }
@@ -140,7 +140,235 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn inflate_zlib_stored(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+const MAX_HUFF_BITS: usize = 15;
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+const CL_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+        if n == 0 {
+            return Ok(0);
+        }
+        while self.bits < n && self.pos < self.data.len() {
+            self.buf |= (self.data[self.pos] as u64) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+        if self.bits < n {
+            return Err("truncated deflate bitstream".to_string());
+        }
+        let val = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.buf >>= n;
+        self.bits -= n;
+        Ok(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bits & 7;
+        self.buf >>= drop;
+        self.bits -= drop;
+        let rewind = (self.bits / 8) as usize;
+        self.pos -= rewind;
+        self.buf = 0;
+        self.bits = 0;
+    }
+}
+
+struct Huff {
+    counts: [u16; MAX_HUFF_BITS + 1],
+    symbols: Vec<u16>,
+}
+
+impl Huff {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
+        let mut counts = [0u16; MAX_HUFF_BITS + 1];
+        for &len in lengths {
+            let l = len as usize;
+            if l > MAX_HUFF_BITS {
+                return Err("invalid Huffman code length".to_string());
+            }
+            if l > 0 {
+                counts[l] += 1;
+            }
+        }
+        let mut left = 1i32;
+        for &c in &counts[1..] {
+            left = (left << 1) - c as i32;
+            if left < 0 {
+                return Err("oversubscribed Huffman tree".to_string());
+            }
+        }
+        let mut offsets = [0usize; MAX_HUFF_BITS + 1];
+        let mut total = 0usize;
+        for len in 1..=MAX_HUFF_BITS {
+            offsets[len] = total;
+            total += counts[len] as usize;
+        }
+        let mut symbols = vec![0u16; total];
+        for (sym, &len) in lengths.iter().enumerate() {
+            let l = len as usize;
+            if l > 0 {
+                symbols[offsets[l]] = sym as u16;
+                offsets[l] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0usize;
+        for &c in &self.counts[1..] {
+            code |= br.read_bits(1)? as i32;
+            let count = c as i32;
+            if code - count < first {
+                return Ok(self.symbols[index + (code - first) as usize]);
+            }
+            index += count as usize;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("invalid Huffman code".to_string())
+    }
+}
+
+fn fixed_huff_tables() -> Result<(Huff, Huff), String> {
+    let mut lit_lens = [8u8; 288];
+    lit_lens[144..256].fill(9);
+    lit_lens[256..280].fill(7);
+    let dist_lens = [5u8; 32];
+    Ok((
+        Huff::from_lengths(&lit_lens)?,
+        Huff::from_lengths(&dist_lens)?,
+    ))
+}
+
+fn dynamic_huff_tables(br: &mut BitReader<'_>) -> Result<(Huff, Huff), String> {
+    let hlit = br.read_bits(5)? as usize + 257;
+    let hdist = br.read_bits(5)? as usize + 1;
+    let hclen = br.read_bits(4)? as usize + 4;
+    if hlit > 286 || hdist > 30 {
+        return Err("invalid dynamic Huffman table size".to_string());
+    }
+    let mut cl_lens = [0u8; 19];
+    for &idx in &CL_ORDER[..hclen] {
+        cl_lens[idx] = br.read_bits(3)? as u8;
+    }
+    let cl_huff = Huff::from_lengths(&cl_lens)?;
+    let total = hlit + hdist;
+    let mut lens = Vec::with_capacity(total);
+    while lens.len() < total {
+        let sym = cl_huff.decode(br)?;
+        match sym {
+            0..=15 => lens.push(sym as u8),
+            16 => {
+                let &last = lens.last().ok_or("invalid Huffman repeat code")?;
+                let rep = br.read_bits(2)? as usize + 3;
+                if lens.len() + rep > total {
+                    return Err("Huffman code length repeat overflow".to_string());
+                }
+                lens.resize(lens.len() + rep, last);
+            }
+            17 => {
+                let rep = br.read_bits(3)? as usize + 3;
+                if lens.len() + rep > total {
+                    return Err("Huffman zero repeat overflow".to_string());
+                }
+                lens.resize(lens.len() + rep, 0);
+            }
+            18 => {
+                let rep = br.read_bits(7)? as usize + 11;
+                if lens.len() + rep > total {
+                    return Err("Huffman zero repeat overflow".to_string());
+                }
+                lens.resize(lens.len() + rep, 0);
+            }
+            _ => return Err("invalid code length symbol".to_string()),
+        }
+    }
+    if lens[256] == 0 {
+        return Err("dynamic Huffman table missing EOB symbol".to_string());
+    }
+    Ok((
+        Huff::from_lengths(&lens[..hlit])?,
+        Huff::from_lengths(&lens[hlit..])?,
+    ))
+}
+
+fn inflate_codes(
+    br: &mut BitReader<'_>,
+    lit_huff: &Huff,
+    dist_huff: &Huff,
+    out: &mut Vec<u8>,
+    expected_len: usize,
+) -> Result<(), String> {
+    loop {
+        let sym = lit_huff.decode(br)?;
+        if sym < 256 {
+            if out.len() >= expected_len {
+                return Err("PNG inflated data exceeds expected scanline size".to_string());
+            }
+            out.push(sym as u8);
+        } else if sym == 256 {
+            return Ok(());
+        } else if sym <= 285 {
+            let lidx = (sym - 257) as usize;
+            let len = LEN_BASE[lidx] as usize + br.read_bits(LEN_EXTRA[lidx] as u32)? as usize;
+            let dsym = dist_huff.decode(br)? as usize;
+            if dsym >= 30 {
+                return Err("invalid deflate distance symbol".to_string());
+            }
+            let dist = DIST_BASE[dsym] as usize + br.read_bits(DIST_EXTRA[dsym] as u32)? as usize;
+            if dist == 0 || dist > 32768 || dist > out.len() {
+                return Err("invalid deflate back-reference distance".to_string());
+            }
+            if out.len().checked_add(len).is_none_or(|n| n > expected_len) {
+                return Err("PNG inflated data exceeds expected scanline size".to_string());
+            }
+            for _ in 0..len {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
+        } else {
+            return Err("invalid deflate length symbol".to_string());
+        }
+    }
+}
+
+fn inflate_zlib(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 {
         return Err("truncated PNG zlib stream".to_string());
     }
@@ -163,46 +391,49 @@ fn inflate_zlib_stored(data: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
         data[data.len() - 1],
     ]);
 
-    let mut out = Vec::with_capacity(expected_len.min(payload.len()));
-    let mut pos = 0usize;
-    let mut saw_final = false;
-    while pos < payload.len() {
-        let hdr = payload[pos];
-        pos += 1;
-        let bfinal = hdr & 0x01;
-        let btype = (hdr >> 1) & 0x03;
-        if btype != 0 {
-            return Err(format!(
-                "compressed PNG deflate block (BTYPE={btype:02b}) is not supported"
-            ));
+    let mut out = Vec::with_capacity(expected_len.min(payload.len().saturating_mul(4)));
+    let mut br = BitReader::new(payload);
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                if payload.len() - br.pos < 4 {
+                    return Err("truncated PNG stored deflate block header".to_string());
+                }
+                let len = u16::from_le_bytes([payload[br.pos], payload[br.pos + 1]]);
+                let nlen = u16::from_le_bytes([payload[br.pos + 2], payload[br.pos + 3]]);
+                br.pos += 4;
+                if (len ^ nlen) != 0xFFFF {
+                    return Err("corrupt PNG stored deflate block length check".to_string());
+                }
+                let len = len as usize;
+                if payload.len() - br.pos < len {
+                    return Err("truncated PNG stored deflate block data".to_string());
+                }
+                if out.len().checked_add(len).is_none_or(|n| n > expected_len) {
+                    return Err("PNG inflated data exceeds expected scanline size".to_string());
+                }
+                out.extend_from_slice(&payload[br.pos..br.pos + len]);
+                br.pos += len;
+            }
+            1 => {
+                let (lit, dist) = fixed_huff_tables()?;
+                inflate_codes(&mut br, &lit, &dist, &mut out, expected_len)?;
+            }
+            2 => {
+                let (lit, dist) = dynamic_huff_tables(&mut br)?;
+                inflate_codes(&mut br, &lit, &dist, &mut out, expected_len)?;
+            }
+            _ => return Err("reserved deflate block type (BTYPE=11)".to_string()),
         }
-        if payload.len() - pos < 4 {
-            return Err("truncated PNG stored deflate block header".to_string());
-        }
-        let len = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
-        let nlen = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]);
-        pos += 4;
-        if (len ^ nlen) != 0xFFFF {
-            return Err("corrupt PNG stored deflate block length check".to_string());
-        }
-        let len = len as usize;
-        if payload.len() - pos < len {
-            return Err("truncated PNG stored deflate block data".to_string());
-        }
-        if out.len().checked_add(len).is_none_or(|n| n > expected_len) {
-            return Err("PNG inflated data exceeds expected scanline size".to_string());
-        }
-        out.extend_from_slice(&payload[pos..pos + len]);
-        pos += len;
         if bfinal == 1 {
-            saw_final = true;
             break;
         }
     }
-    if !saw_final {
-        return Err("PNG zlib stream missing final deflate block".to_string());
-    }
-    if pos != payload.len() {
+    br.align_byte();
+    if br.pos != payload.len() {
         return Err("trailing bytes after final PNG deflate block".to_string());
     }
     if out.len() != expected_len {
@@ -329,7 +560,7 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
     let row_bytes = width.checked_mul(ch).ok_or("PNG row overflow")?;
     let stride = row_bytes.checked_add(1).ok_or("PNG stride overflow")?;
     let expected_raw = height.checked_mul(stride).ok_or("PNG size overflow")?;
-    let inflated = inflate_zlib_stored(&idat, expected_raw)?;
+    let inflated = inflate_zlib(&idat, expected_raw)?;
 
     let raw_len = height.checked_mul(row_bytes).ok_or("PNG pixel overflow")?;
     let mut raw = vec![0u8; raw_len];
@@ -839,12 +1070,12 @@ mod tests {
         out
     }
 
-    fn build_png(
+    fn build_png_raw(
         width: u32,
         height: u32,
         color_type: u8,
         interlace: u8,
-        scanlines: &[u8],
+        zlib_bytes: &[u8],
     ) -> Vec<u8> {
         let mut png = PNG_SIG.to_vec();
         let mut ihdr = Vec::with_capacity(13);
@@ -856,21 +1087,33 @@ mod tests {
         ihdr.push(0); // filter method
         ihdr.push(interlace);
         png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-        let zlib = zlib_stored(scanlines);
         // Split across two IDAT chunks to exercise concatenation.
-        let mid = zlib.len() / 2;
-        png.extend_from_slice(&png_chunk(b"IDAT", &zlib[..mid]));
-        png.extend_from_slice(&png_chunk(b"IDAT", &zlib[mid..]));
+        let mid = zlib_bytes.len() / 2;
+        png.extend_from_slice(&png_chunk(b"IDAT", &zlib_bytes[..mid]));
+        png.extend_from_slice(&png_chunk(b"IDAT", &zlib_bytes[mid..]));
         png.extend_from_slice(&png_chunk(b"IEND", &[]));
         png
     }
 
+    fn build_png(
+        width: u32,
+        height: u32,
+        color_type: u8,
+        interlace: u8,
+        scanlines: &[u8],
+    ) -> Vec<u8> {
+        build_png_raw(
+            width,
+            height,
+            color_type,
+            interlace,
+            &zlib_stored(scanlines),
+        )
+    }
+
     #[test]
-    fn test_decode_png_rgb_filters_rgba_and_errors() {
-        // Expected 2x2 RGB pixels:
-        // row 0: (10, 20, 30), (40, 50, 60)
-        // row 1: (70, 80, 90), (100, 110, 120)
-        // Row 0 uses Sub filter (1); Row 1 uses Paeth filter (4).
+    fn test_decode_png_rgb_filters_rgba_and_deflate_modes() {
+        // 1) Stored deflate (BTYPE=00), 2x2 RGB with Sub (1) and Paeth (4).
         let r0 = [10u8, 20, 30, 40, 50, 60];
         let r1 = [70u8, 80, 90, 100, 110, 120];
         let mut scanlines = Vec::new();
@@ -887,42 +1130,134 @@ mod tests {
             scanlines.push(r1[x].wrapping_sub(paeth_predictor(a, b, c)));
         }
         let png = build_png(2, 2, 2, 0, &scanlines);
-        let img = decode_image_rgb(&png).expect("valid RGB PNG");
-        assert_eq!(img.width, 2);
-        assert_eq!(img.height, 2);
+        let img = decode_image_rgb(&png).expect("valid stored RGB PNG");
+        assert_eq!((img.width, img.height), (2, 2));
         assert_eq!(
             img.pixels,
             [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
         );
 
-        // RGBA (color_type=6) drops alpha channel cleanly.
+        // 2) Fixed Huffman deflate (BTYPE=01), 4x5 RGB exercising all 5 filters (0, 1, 2, 3, 4).
+        let z_fixed: &[u8] = &[
+            120, 1, 99, 224, 18, 145, 211, 48, 178, 113, 11, 136, 74, 201, 171, 96, 228, 151, 84,
+            150, 131, 1, 38, 86, 36, 192, 204, 47, 34, 41, 4, 3, 44, 200, 50, 0, 5, 20, 5, 198,
+        ];
+        assert_eq!((z_fixed[2] >> 1) & 3, 1);
+        let png_fixed = build_png_raw(4, 5, 2, 0, z_fixed);
+        let img_fixed = decode_image_rgb(&png_fixed).expect("valid fixed-Huffman RGB PNG");
+        assert_eq!((img_fixed.width, img_fixed.height), (4, 5));
+        let expected_fixed: Vec<u8> = vec![
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 15, 25, 35, 45, 55, 65, 75, 85, 95,
+            105, 115, 125, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 25, 35, 45, 55, 65,
+            75, 85, 95, 105, 115, 125, 135, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140,
+        ];
+        assert_eq!(img_fixed.pixels, expected_fixed);
+
+        // 3) Dynamic Huffman deflate (BTYPE=10), 16x16 RGB exercising all 5 filters.
+        let z_dyn: &[u8] = &[
+            120, 218, 133, 145, 209, 106, 131, 64, 20, 68, 71, 83, 87, 136, 213, 218, 226, 166, 68,
+            37, 1, 205, 133, 172, 144, 11, 154, 135, 107, 193, 224, 215, 47, 125, 200, 103, 180,
+            31, 210, 164, 148, 180, 73, 213, 192, 176, 236, 14, 59, 15, 103, 6, 0, 124, 120, 17,
+            230, 26, 79, 57, 146, 18, 203, 10, 171, 26, 101, 139, 109, 143, 157, 66, 19, 66, 18,
+            116, 25, 156, 2, 202, 32, 112, 16, 120, 167, 192, 152, 222, 127, 46, 246, 226, 184,
+            167, 192, 61, 217, 191, 207, 25, 22, 243, 7, 229, 141, 233, 83, 217, 91, 243, 156, 195,
+            152, 236, 144, 41, 75, 95, 86, 145, 148, 90, 182, 185, 236, 74, 105, 42, 145, 90, 186,
+            86, 156, 94, 148, 146, 32, 148, 56, 17, 157, 73, 90, 200, 218, 200, 198, 129, 187, 26,
+            194, 181, 215, 208, 222, 52, 180, 157, 232, 96, 134, 151, 215, 107, 44, 123, 13, 237,
+            77, 67, 219, 241, 2, 46, 226, 198, 103, 137, 184, 211, 236, 228, 172, 74, 14, 42, 142,
+            107, 214, 45, 167, 61, 175, 21, 111, 66, 54, 9, 115, 198, 251, 130, 91, 195, 7, 7, 111,
+            114, 179, 229, 208, 210, 191, 101, 184, 56, 122, 56, 218, 239, 243, 174, 206, 223, 102,
+            8, 63, 38, 151, 254, 87, 198, 228, 210, 131, 101, 80, 224, 83, 28, 145, 214, 148, 230,
+            180, 46, 105, 83, 145, 169, 137, 91, 218, 247, 212, 42, 58, 132, 228, 38, 228, 103,
+            244, 88, 208, 179, 161, 197, 23, 121, 62, 61, 104,
+        ];
+        assert_eq!((z_dyn[2] >> 1) & 3, 2);
+        let png_dyn = build_png_raw(16, 16, 2, 0, z_dyn);
+        let img_dyn = decode_image_rgb(&png_dyn).expect("valid dynamic-Huffman RGB PNG");
+        assert_eq!((img_dyn.width, img_dyn.height), (16, 16));
+        let mut expected_dyn = Vec::with_capacity(16 * 16 * 3);
+        for y in 0..16u8 {
+            for x in 0..16u8 {
+                expected_dyn.extend_from_slice(&[
+                    (x * 7) % 64,
+                    (y * 11) % 64,
+                    (x.wrapping_add(y).wrapping_mul(5)) % 64,
+                ]);
+            }
+        }
+        assert_eq!(img_dyn.pixels, expected_dyn);
+
+        // 4) RGBA (color_type=6) drops alpha channel cleanly.
         let rgba_scan = [0u8, 1, 2, 3, 255, 4, 5, 6, 128];
         let rgba_png = build_png(2, 1, 6, 0, &rgba_scan);
         let img_rgba = decode_image_rgb(&rgba_png).expect("valid RGBA PNG");
         assert_eq!(img_rgba.pixels, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn test_decode_png_rejects_corrupt_streams() {
+        let scan = [0u8, 10, 20, 30]; // 1x1 RGB
 
         // Interlaced PNG rejected.
-        let interlaced = build_png(2, 2, 2, 1, &scanlines);
+        let interlaced = build_png(1, 1, 2, 1, &scan);
         assert!(decode_image_rgb(&interlaced).is_err());
 
-        // Compressed deflate block (BTYPE=01) rejected cleanly.
-        let mut comp_png = PNG_SIG.to_vec();
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&1u32.to_be_bytes());
-        ihdr.extend_from_slice(&1u32.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-        comp_png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-        // BFINAL=1, BTYPE=01 => 0x03
-        let bad_zlib = [0x78u8, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
-        comp_png.extend_from_slice(&png_chunk(b"IDAT", &bad_zlib));
-        comp_png.extend_from_slice(&png_chunk(b"IEND", &[]));
-        let err = decode_image_rgb(&comp_png).expect_err("compressed PNG must fail");
-        assert!(err.contains("BTYPE=01"));
+        // Bad chunk CRC32 rejected.
+        let mut bad_crc = build_png(1, 1, 2, 0, &scan);
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xFF;
+        assert!(decode_image_rgb(&bad_crc).unwrap_err().contains("CRC32"));
 
-        // Unsupported format message mentions P6 PPM, 24/32-bit BMP, and 8-bit uncompressed PNG.
+        // Bad Adler-32 rejected.
+        let mut bad_adler_z = zlib_stored(&scan);
+        let last_z = bad_adler_z.len() - 1;
+        bad_adler_z[last_z] ^= 0xFF;
+        let bad_adler = build_png_raw(1, 1, 2, 0, &bad_adler_z);
+        assert!(
+            decode_image_rgb(&bad_adler)
+                .unwrap_err()
+                .contains("Adler-32")
+        );
+
+        // Trailing bytes after BFINAL=1 rejected.
+        let mut trailing_z = zlib_stored(&scan);
+        let insert_at = trailing_z.len() - 4;
+        trailing_z.insert(insert_at, 0x00);
+        let trailing_png = build_png_raw(1, 1, 2, 0, &trailing_z);
+        assert!(
+            decode_image_rgb(&trailing_png)
+                .unwrap_err()
+                .contains("trailing")
+        );
+
+        // Reserved deflate block type (BTYPE=11) rejected.
+        let reserved_z = [0x78u8, 0x01, 0x07, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let reserved_png = build_png_raw(1, 1, 2, 0, &reserved_z);
+        assert!(
+            decode_image_rgb(&reserved_png)
+                .unwrap_err()
+                .contains("BTYPE=11")
+        );
+
+        // Invalid back-reference distance (dist=1 at out.len()==0) in fixed Huffman block:
+        // BFINAL=1 (1b), BTYPE=01 (2b), sym=257/len=3 (7b: 0000001 -> reversed 1000000),
+        // dist sym=0/dist=1 (5b: 00000) => bits LSB-first: 1, 1,0, 0,0,0,0,0,0,1, 0,0,0,0,0, 0,0
+        // Packed: byte0 = 0b0000_0011 = 0x03, byte1 = 0b0000_0010 = 0x02, byte2 = 0x00
+        let bad_dist_z = [0x78u8, 0x01, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let bad_dist_png = build_png_raw(1, 1, 2, 0, &bad_dist_z);
+        assert!(
+            decode_image_rgb(&bad_dist_png)
+                .unwrap_err()
+                .contains("distance")
+        );
+
+        // Oversubscribed Huffman tree rejected directly.
+        assert!(Huff::from_lengths(&[1, 1, 1]).is_err());
+
+        // Unsupported format message mentions P6 PPM, 24/32-bit BMP, and 8-bit RGB/RGBA PNG.
         let uerr = decode_image_rgb(b"GIF89a").expect_err("GIF must fail");
         assert!(uerr.contains("P6 PPM"));
         assert!(uerr.contains("24/32-bit BMP"));
-        assert!(uerr.contains("8-bit uncompressed PNG"));
+        assert!(uerr.contains("8-bit RGB/RGBA PNG"));
     }
 }

@@ -488,6 +488,7 @@ impl HostWeight {
     pub fn from_bf16(raw: &[u8], out_dim: usize, in_dim: usize, use_q4: bool) -> Self {
         let tier = if use_q4 { Some(QuantTier::Q4G64) } else { None };
         Self::from_bf16_with_tier(raw, out_dim, in_dim, tier)
+            .expect("invalid or truncated BF16 weight")
     }
 
     /// Builds a host weight using an explicit `.oktin` ladder tier (or BF16 when `None`).
@@ -497,26 +498,36 @@ impl HostWeight {
         out_dim: usize,
         in_dim: usize,
         tier: Option<QuantTier>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let need = out_dim
+            .checked_mul(in_dim)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| format!("BF16 weight size overflow ({out_dim}x{in_dim})"))?;
+        if raw.len() < need {
+            return Err(format!(
+                "BF16 weight truncated: got {} bytes, need {need} ({out_dim}x{in_dim})",
+                raw.len()
+            ));
+        }
+        let raw = &raw[..need];
         match tier {
             Some(QuantTier::Q4G64) if in_dim.is_multiple_of(Q4_GROUP_SIZE) => {
                 if let Some(m) = Q4Matrix::from_bf16_bytes(raw, out_dim, in_dim) {
-                    return Self::Q4(m);
+                    return Ok(Self::Q4(m));
                 }
             }
             Some(t) if in_dim.is_multiple_of(Q4_GROUP_SIZE) => {
                 if let Some(m) = LadderMatrix::from_bf16_bytes(t, raw, out_dim, in_dim) {
-                    return Self::Ladder(m);
+                    return Ok(Self::Ladder(m));
                 }
             }
             _ => {}
         }
-        let need = out_dim.saturating_mul(in_dim).saturating_mul(2);
-        Self::Bf16 {
-            data: raw.get(..need).unwrap_or(raw).to_vec(),
+        Ok(Self::Bf16 {
+            data: raw.to_vec(),
             out_dim,
             in_dim,
-        }
+        })
     }
 
     /// Converts this weight matrix into native BitNet b1.58 ternary format (`{-1, 0, +1}`)
@@ -1279,6 +1290,8 @@ impl CpuMoeBlock {
 /// CPU Gated DeltaNet (`Qwen3.5` / SSM) linear-attention layer with constant `O(1)` state.
 pub struct CpuLinearAttn {
     pub in_proj_qkv: HostWeight,
+    pub in_proj_a: Option<HostWeight>,
+    pub in_proj_b: Option<HostWeight>,
     pub conv1d_w: Vec<f32>,
     pub conv1d_b: Option<Vec<f32>>,
     pub out_proj: HostWeight,
@@ -1291,6 +1304,8 @@ pub struct CpuLinearAttn {
 impl CpuLinearAttn {
     pub fn memory_bytes(&self) -> usize {
         self.in_proj_qkv.memory_bytes()
+            + self.in_proj_a.as_ref().map_or(0, HostWeight::memory_bytes)
+            + self.in_proj_b.as_ref().map_or(0, HostWeight::memory_bytes)
             + self.out_proj.memory_bytes()
             + (self.conv1d_w.len()
                 + self.conv1d_b.as_ref().map_or(0, Vec::len)
@@ -1341,13 +1356,38 @@ impl CpuLinearAttn {
         let mut conv_out = vec![0.0f32; conv_dim];
         let mut attn_out = vec![0.0f32; qkv_dim];
         let mut proj = vec![0.0f32; hidden_dim];
-        let zeros_nh = vec![0.0f32; nh];
+        let mut a_raw = vec![0.0f32; nh];
+        let mut b_raw = vec![0.0f32; nh];
         let need_qkv_prep = self.in_proj_qkv.needs_q4_prep();
+        let need_a_prep = self
+            .in_proj_a
+            .as_ref()
+            .is_some_and(HostWeight::needs_q4_prep);
+        let need_b_prep = self
+            .in_proj_b
+            .as_ref()
+            .is_some_and(HostWeight::needs_q4_prep);
         let need_o_prep = self.out_proj.needs_q4_prep();
         for j in 0..t {
             let n_row = &normed[j * hidden_dim..(j + 1) * hidden_dim];
             let inp = [PreparedInput::new_for(n_row.to_vec(), need_qkv_prep)];
             self.in_proj_qkv.matmul(&inp, &mut qkv);
+            if let Some(ref wa) = self.in_proj_a {
+                if need_a_prep == need_qkv_prep {
+                    wa.matmul(&inp, &mut a_raw);
+                } else {
+                    let a_inp = [PreparedInput::new_for(n_row.to_vec(), need_a_prep)];
+                    wa.matmul(&a_inp, &mut a_raw);
+                }
+            }
+            if let Some(ref wb) = self.in_proj_b {
+                if need_b_prep == need_qkv_prep {
+                    wb.matmul(&inp, &mut b_raw);
+                } else {
+                    let b_inp = [PreparedInput::new_for(n_row.to_vec(), need_b_prep)];
+                    wb.matmul(&b_inp, &mut b_raw);
+                }
+            }
             crate::linear_attn::causal_conv1d_silu_step(
                 &qkv,
                 &mut self.state.conv_state,
@@ -1365,8 +1405,8 @@ impl CpuLinearAttn {
                 q,
                 k,
                 v,
-                &zeros_nh,
-                &zeros_nh,
+                &a_raw,
+                &b_raw,
                 &self.a_log,
                 &self.dt_bias,
                 &mut attn_out,
@@ -1383,6 +1423,8 @@ impl CpuLinearAttn {
             oktin_protocol::zeroize_f32(&mut conv_out);
             oktin_protocol::zeroize_f32(&mut attn_out);
             oktin_protocol::zeroize_f32(&mut proj);
+            oktin_protocol::zeroize_f32(&mut a_raw);
+            oktin_protocol::zeroize_f32(&mut b_raw);
         }
     }
 }
@@ -1511,7 +1553,7 @@ impl CpuLayer {
                 [o, i] => (*o, *i),
                 _ => (1, bf16.len() / 2),
             };
-            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier);
+            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
             if let (Some(writer), HostWeight::Q4(m)) = (cache_writer.as_deref_mut(), &w) {
                 let scales_bf16 = m.scales_to_bf16_bytes();
                 let _ = writer.write_entry(&oktin_loader::q4_cache::Q4CacheEntry {
@@ -1621,13 +1663,54 @@ impl CpuLayer {
                 ));
             }
             let qkv_dim = conv_dim / 3;
-            let head_dim = out_proj.in_dim().min(qkv_dim);
+            let head_dim = if let Some(hd) = meta.head_dim
+                && hd > 0
+                && qkv_dim.is_multiple_of(hd)
+            {
+                hd
+            } else if meta.num_attention_heads > 0
+                && qkv_dim.is_multiple_of(meta.num_attention_heads as usize)
+            {
+                qkv_dim / (meta.num_attention_heads as usize)
+            } else {
+                out_proj.in_dim().min(qkv_dim)
+            };
             if head_dim == 0 || !qkv_dim.is_multiple_of(head_dim) {
                 return Err(format!(
                     "invalid GDN head dimensions: qkv_dim={qkv_dim}, head_dim={head_dim}"
                 ));
             }
             let num_heads = qkv_dim / head_dim;
+            let in_proj_a = if entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.in_proj_a.weight"))
+            {
+                let w = weight("linear_attn.in_proj_a.weight")?;
+                if w.out_dim() != num_heads {
+                    return Err(format!(
+                        "GDN in_proj_a out_dim={} != num_heads={num_heads}",
+                        w.out_dim()
+                    ));
+                }
+                Some(w)
+            } else {
+                None
+            };
+            let in_proj_b = if entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.in_proj_b.weight"))
+            {
+                let w = weight("linear_attn.in_proj_b.weight")?;
+                if w.out_dim() != num_heads {
+                    return Err(format!(
+                        "GDN in_proj_b out_dim={} != num_heads={num_heads}",
+                        w.out_dim()
+                    ));
+                }
+                Some(w)
+            } else {
+                None
+            };
             let conv_w_need = conv_dim
                 .checked_mul(conv_kernel)
                 .ok_or_else(|| format!("GDN conv1d weight overflow in {c_name}"))?;
@@ -1643,6 +1726,8 @@ impl CpuLayer {
             }
             Some(CpuLinearAttn {
                 in_proj_qkv,
+                in_proj_a,
+                in_proj_b,
                 conv1d_w,
                 conv1d_b,
                 out_proj,
@@ -1734,7 +1819,10 @@ impl CpuLayer {
             );
             let qkv_b = vec_opt("self_attn.qkv_proj.bias")?;
             let (qb, kb, vb) = if let Some(b) = qkv_b {
-                let total_b = qd + 2 * kvd;
+                let total_b = kvd
+                    .checked_mul(2)
+                    .and_then(|v| qd.checked_add(v))
+                    .ok_or_else(|| "fused qkv_proj.bias size overflow".to_string())?;
                 if b.len() < total_b {
                     return Err(format!(
                         "fused qkv_proj.bias too short: got {}, need {total_b}",
@@ -1751,11 +1839,11 @@ impl CpuLayer {
             };
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             (
-                HostWeight::from_bf16_with_tier(q_slice, qd, hidden, q_t),
+                HostWeight::from_bf16_with_tier(q_slice, qd, hidden, q_t)?,
                 qb,
-                HostWeight::from_bf16_with_tier(k_slice, kvd, hidden, k_t),
+                HostWeight::from_bf16_with_tier(k_slice, kvd, hidden, k_t)?,
                 kb,
-                HostWeight::from_bf16_with_tier(v_slice, kvd, hidden, v_t),
+                HostWeight::from_bf16_with_tier(v_slice, kvd, hidden, v_t)?,
                 vb,
             )
         };
@@ -1807,8 +1895,8 @@ impl CpuLayer {
                 policy.resolve_tensor(&format!("{layer_base}mlp.up_proj.weight"), total_layers);
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             (
-                HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt),
-                HostWeight::from_bf16_with_tier(&bf16[mid..total_b], id, in_dim, ut),
+                HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt)?,
+                HostWeight::from_bf16_with_tier(&bf16[mid..total_b], id, in_dim, ut)?,
                 weight("mlp.down_proj.weight")?,
                 None,
             )
@@ -2657,9 +2745,9 @@ mod v014_arch_tests {
             .flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes())
             .collect();
         let make_ex = |w: &[u8], d: &[u8]| CpuMoeExpert {
-            gate_w: HostWeight::from_bf16_with_tier(w, inter, hidden, None),
-            up_w: HostWeight::from_bf16_with_tier(w, inter, hidden, None),
-            down_w: HostWeight::from_bf16_with_tier(d, hidden, inter, None),
+            gate_w: HostWeight::from_bf16_with_tier(w, inter, hidden, None).expect("gate_w"),
+            up_w: HostWeight::from_bf16_with_tier(w, inter, hidden, None).expect("up_w"),
+            down_w: HostWeight::from_bf16_with_tier(d, hidden, inter, None).expect("down_w"),
         };
         // Router strongly selects experts 1 and 2 over expert 0
         let router = vec![
@@ -2793,7 +2881,7 @@ mod v014_arch_tests {
             out
         };
         let eye = make_eye(h);
-        let mk_w = || HostWeight::from_bf16_with_tier(&eye, h, h, None);
+        let mk_w = || HostWeight::from_bf16_with_tier(&eye, h, h, None).expect("eye");
         let mut layer = CpuLayer {
             in_norm: vec![1.0; h],
             in_norm_b: None,
@@ -2899,6 +2987,8 @@ mod v014_arch_tests {
         };
         let mut gdn = CpuLinearAttn {
             in_proj_qkv: qkv_w,
+            in_proj_a: None,
+            in_proj_b: None,
             conv1d_w: vec![0.1; 12 * 2],
             conv1d_b: None,
             out_proj: out_w,

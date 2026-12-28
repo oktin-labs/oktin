@@ -78,11 +78,16 @@ impl CpuResidentEngine {
             .architectures
             .iter()
             .any(|a| crate::bitnet_158::is_native_ternary_arch(a))
-            || crate::bitnet_158::is_native_ternary_arch(&loader.metadata().model_type);
+            || crate::bitnet_158::is_native_ternary_arch(&loader.metadata().model_type)
+            || loader
+                .metadata()
+                .quantization_method
+                .as_deref()
+                .is_some_and(crate::bitnet_158::is_native_ternary_arch);
         let total_model_bytes: usize = entries
             .iter()
             .map(|e| loader.weights_slice(&e.name).map(|b| b.len()).unwrap_or(0))
-            .sum();
+            .fold(0usize, usize::saturating_add);
         let budget_mb = hot_ram_budget_mb_override
             .unwrap_or_else(|| oktin_hw::HardwareProfile::detect().budget.hot_ram_budget_mb);
         let hot_ram_budget = (budget_mb as usize).saturating_mul(1024 * 1024);
@@ -129,7 +134,7 @@ impl CpuResidentEngine {
                 .map_err(|err| format!("read {name}: {err}"))?;
             let bf16 = to_bf16_bytes(name, e.dtype, bytes)?;
             let tier = policy.resolve_tensor(name, n_layers);
-            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier);
+            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(w)
         };
@@ -483,6 +488,9 @@ impl CpuResidentEngine {
             return Vec::new();
         }
         let n_prefix = prefix_embeds.len() / h;
+        if n_prefix == 0 && prompt_tokens.is_empty() {
+            return Vec::new();
+        }
         let embed_scale = if self.cfg.scale_embeddings {
             (h as f32).sqrt()
         } else {

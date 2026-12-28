@@ -320,15 +320,26 @@ impl SafeTensorsLoader {
                 }
 
                 let byte_len = rel_end - rel_start;
-                if let Some(elem_count) =
-                    shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                    && let Some(expected_bytes) = elem_count.checked_mul(dtype.element_size())
-                    && dtype.element_size() > 0
-                    && byte_len != expected_bytes
-                {
-                    return Err(LoaderError::InvalidFormat(format!(
-                        "'{name}' byte length mismatch: got {byte_len}, expected {expected_bytes}"
-                    )));
+                let elem_count = shape
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| {
+                        LoaderError::InvalidFormat(format!("'{name}' shape element count overflow"))
+                    })?;
+                if dtype.element_size() > 0 {
+                    let expected_bytes =
+                        elem_count
+                            .checked_mul(dtype.element_size())
+                            .ok_or_else(|| {
+                                LoaderError::InvalidFormat(format!(
+                                    "'{name}' expected byte length overflow"
+                                ))
+                            })?;
+                    if byte_len != expected_bytes {
+                        return Err(LoaderError::InvalidFormat(format!(
+                            "'{name}' byte length mismatch: got {byte_len}, expected {expected_bytes}"
+                        )));
+                    }
                 }
                 if entry_index.contains_key(name.as_str()) {
                     return Err(LoaderError::InvalidFormat(format!(

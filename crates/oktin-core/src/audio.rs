@@ -1236,6 +1236,31 @@ impl WhisperModel {
         if self.d_model == 0 || self.vocab == 0 || self.n_mels == 0 {
             return Err("invalid whisper model dimensions".to_string());
         }
+        if max_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        struct ZeroizeVecOnDrop {
+            buf: Vec<f32>,
+            zeroize: bool,
+        }
+        impl std::ops::Deref for ZeroizeVecOnDrop {
+            type Target = Vec<f32>;
+            fn deref(&self) -> &Self::Target {
+                &self.buf
+            }
+        }
+        impl std::ops::DerefMut for ZeroizeVecOnDrop {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.buf
+            }
+        }
+        impl Drop for ZeroizeVecOnDrop {
+            fn drop(&mut self) {
+                if self.zeroize {
+                    oktin_protocol::zeroize_f32(&mut self.buf);
+                }
+            }
+        }
         let (mut pcm, sr) = decode_wav_pcm_f32(wav_bytes)?;
         let mut pcm16 = if sr != 16000 {
             let r = resample_linear(&pcm, sr, 16000);
@@ -1270,7 +1295,7 @@ impl WhisperModel {
         if zeroize {
             oktin_protocol::zeroize_f32(&mut mel);
         }
-        let (mut enc, enc_frames) = conv1d_gelu(
+        let (enc_buf, enc_frames) = conv1d_gelu(
             &h1,
             f1,
             self.d_model,
@@ -1283,10 +1308,11 @@ impl WhisperModel {
         if zeroize {
             oktin_protocol::zeroize_f32(&mut h1);
         }
+        let mut enc = ZeroizeVecOnDrop {
+            buf: enc_buf,
+            zeroize,
+        };
         if enc_frames == 0 {
-            if zeroize {
-                oktin_protocol::zeroize_f32(&mut enc);
-            }
             return Err("whisper encoder produced 0 frames".to_string());
         }
         if let Some(ref pos) = self.enc_pos {
@@ -1300,7 +1326,7 @@ impl WhisperModel {
             if zeroize {
                 oktin_protocol::zeroize_f32(&mut enc);
             }
-            enc = next;
+            enc.buf = next;
         }
         if let Some((ref w, ref b)) = self.enc_norm {
             for row in enc.chunks_exact_mut(self.d_model) {
@@ -1312,11 +1338,20 @@ impl WhisperModel {
         let mut tokens = Vec::new();
         if !self.decoder_layers.is_empty() {
             let mut history = vec![self.bos_token as usize];
-            for step in 0..max_tokens.max(1) {
+            for step in 0..max_tokens {
                 let dec_len = history.len();
-                let mut dec_h = vec![0.0f32; dec_len * self.d_model];
+                let mut dec_h = ZeroizeVecOnDrop {
+                    buf: vec![0.0f32; dec_len * self.d_model],
+                    zeroize,
+                };
                 for (pos_idx, &tok) in history.iter().enumerate() {
-                    let ebase = (tok % self.vocab) * self.d_model;
+                    if tok >= self.vocab {
+                        return Err(format!(
+                            "whisper token id {tok} out of bounds for vocab {}",
+                            self.vocab
+                        ));
+                    }
+                    let ebase = tok * self.d_model;
                     let dst = &mut dec_h[pos_idx * self.d_model..(pos_idx + 1) * self.d_model];
                     dst.copy_from_slice(&self.dec_embed[ebase..ebase + self.d_model]);
                     if let Some(ref pos) = self.dec_pos
@@ -1334,12 +1369,13 @@ impl WhisperModel {
                     if zeroize {
                         oktin_protocol::zeroize_f32(&mut dec_h);
                     }
-                    dec_h = next;
+                    dec_h.buf = next;
                 }
-                let mut h = dec_h[(dec_len - 1) * self.d_model..].to_vec();
-                if zeroize {
-                    oktin_protocol::zeroize_f32(&mut dec_h);
-                }
+                let mut h = ZeroizeVecOnDrop {
+                    buf: dec_h[(dec_len - 1) * self.d_model..].to_vec(),
+                    zeroize,
+                };
+                drop(dec_h);
                 if let Some((ref w, ref b)) = self.dec_norm {
                     apply_layernorm_checked(&mut h, w, b.as_deref(), 1e-5)?;
                 }
@@ -1351,37 +1387,46 @@ impl WhisperModel {
                     .map(|(i, _)| i as u32)
                     .unwrap_or(self.eos_token);
                 if zeroize {
-                    oktin_protocol::zeroize_f32(&mut h);
                     oktin_protocol::zeroize_f32(&mut logits);
                 }
+                drop(h);
                 if next == self.eos_token && step > 0 {
                     break;
                 }
                 tokens.push(next);
                 history.push(next as usize);
             }
-            if zeroize {
-                oktin_protocol::zeroize_f32(&mut enc);
-            }
             return Ok(tokens);
         }
 
         // Stem-only fallback when no decoder transformer layers are loaded.
-        let mut ctx = vec![0.0f32; self.d_model];
+        let mut ctx = ZeroizeVecOnDrop {
+            buf: vec![0.0f32; self.d_model],
+            zeroize,
+        };
         for row in enc.chunks_exact(self.d_model) {
             for (c, &v) in ctx.iter_mut().zip(row) {
                 *c += v;
             }
         }
         let inv_f = 1.0 / enc_frames as f32;
-        for c in &mut ctx {
+        for c in ctx.iter_mut() {
             *c *= inv_f;
         }
         let mut prev = self.bos_token as usize;
-        for step in 0..max_tokens.max(1) {
-            let base = (prev % self.vocab) * self.d_model;
-            let mut h = self.dec_embed[base..base + self.d_model].to_vec();
-            for (dst, &cv) in h.iter_mut().zip(&ctx) {
+        for step in 0..max_tokens {
+            if prev >= self.vocab {
+                return Err(format!(
+                    "whisper token id {prev} out of bounds for vocab {}",
+                    self.vocab
+                ));
+            }
+            let base = prev * self.d_model;
+            let mut h = ZeroizeVecOnDrop {
+                buf: self.dec_embed[base..base + self.d_model].to_vec(),
+                zeroize,
+            };
+            for (dst, &cv) in h.iter_mut().zip(ctx.iter()) {
                 *dst += cv;
             }
             if let Some(ref pos) = self.dec_pos
@@ -1404,18 +1449,14 @@ impl WhisperModel {
                 .map(|(i, _)| i as u32)
                 .unwrap_or(self.eos_token);
             if zeroize {
-                oktin_protocol::zeroize_f32(&mut h);
                 oktin_protocol::zeroize_f32(&mut logits);
             }
+            drop(h);
             if next == self.eos_token && step > 0 {
                 break;
             }
             tokens.push(next);
             prev = next as usize;
-        }
-        if zeroize {
-            oktin_protocol::zeroize_f32(&mut enc);
-            oktin_protocol::zeroize_f32(&mut ctx);
         }
         Ok(tokens)
     }

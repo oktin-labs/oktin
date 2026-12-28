@@ -133,6 +133,10 @@ static inline cudaStream_t decode_stream() {
     return g_decode_stream;
 }
 
+void* oktin_cuda_get_active_stream(void) {
+    return (void*)g_decode_stream;
+}
+
 void oktin_cuda_set_active_stream(void* stream) {
     g_decode_stream = (cudaStream_t)stream;
 }
@@ -4367,7 +4371,7 @@ int oktin_launch_causal_conv1d_silu_f32(
         return (int)cudaErrorInvalidValue;
     }
     int threads = 256;
-    int blocks = (conv_dim + threads - 1) / threads;
+    int blocks = (int)(((size_t)conv_dim + threads - 1) / threads);
     oktin_causal_conv1d_silu_f32<<<blocks, threads, 0, decode_stream()>>>(
         d_input, d_conv_state, d_weight, d_bias, conv_dim, kernel_size, d_out
     );

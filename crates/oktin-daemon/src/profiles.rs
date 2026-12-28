@@ -9,6 +9,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 const MAX_ALIAS_HOPS: usize = 8;
+const MAX_PROFILES_CONFIG_BYTES: usize = 256 * 1024;
 
 /// Pure inference-time overrides attached to a model alias or named profile.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -53,6 +54,79 @@ pub struct ResolvedProfile {
     pub base_model: String,
     pub profile: Option<String>,
     pub overrides: ProfileOverrides,
+}
+
+fn parse_profile_spec(name: &str, spec: &str) -> Result<ModelProfile, ProfileError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ProfileError::InvalidIdentifier);
+    }
+
+    let mut target_model = String::new();
+    let mut overrides = ProfileOverrides::default();
+    let mut pinned = false;
+    let mut ttl = None;
+
+    for raw_seg in spec.split('|') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = seg.split_once('=') {
+            let val = val.trim();
+            match key.trim() {
+                "max_tokens" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        overrides.max_tokens = Some(n);
+                    }
+                }
+                "temperature" => {
+                    if let Ok(f) = val.parse::<f32>()
+                        && f.is_finite()
+                    {
+                        overrides.temperature = Some(f);
+                    }
+                }
+                "top_p" => {
+                    if let Ok(f) = val.parse::<f32>()
+                        && f.is_finite()
+                    {
+                        overrides.top_p = Some(f);
+                    }
+                }
+                "context_hint" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        overrides.context_hint = Some(n);
+                    }
+                }
+                "pin" | "pinned" => {
+                    pinned = matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    );
+                }
+                "ttl" => {
+                    if let Ok(secs) = val.parse::<u64>() {
+                        ttl = Some(Duration::from_secs(secs));
+                    }
+                }
+                "system" | "system_hint" if !val.is_empty() => {
+                    overrides.system_hint = Some(val.to_string());
+                }
+                _ => {}
+            }
+        } else if target_model.is_empty() {
+            target_model = seg.to_string();
+        }
+    }
+
+    Ok(ModelProfile {
+        name: name.to_string(),
+        target_model,
+        overrides,
+        pinned,
+        ttl,
+    })
 }
 
 /// Errors returned by [`ModelProfileRegistry`] operations.
@@ -274,6 +348,69 @@ impl ModelProfileRegistry {
     /// Removes an entry explicitly, returning it if present.
     pub fn remove(&mut self, name: &str) -> Option<ModelProfile> {
         self.entries.remove(name.trim()).map(|e| e.profile)
+    }
+
+    /// Returns all registered profiles sorted deterministically by name.
+    pub fn list_profiles(&self) -> Vec<&ModelProfile> {
+        let mut out: Vec<&ModelProfile> = self.entries.values().map(|e| &e.profile).collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Parses and registers a profile/alias from a `spec` string of the form:
+    /// `target_model|max_tokens=...|temperature=...|top_p=...|pin=true|ttl=300|system=...`
+    pub fn register_spec(&mut self, name: &str, spec: &str) -> Result<(), ProfileError> {
+        let profile = parse_profile_spec(name, spec)?;
+        self.register_profile(profile)
+    }
+
+    /// Parses line-oriented profile definitions (`name=spec`), ignoring empty lines
+    /// and `#` comments. Returns the number of entries successfully registered.
+    pub fn parse_config_str(&mut self, text: &str) -> usize {
+        let mut loaded = 0usize;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((name, spec)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if self.register_spec(name, spec).is_ok() {
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    /// Loads profile definitions from `path` with a strict 256 KiB size bound.
+    /// Returns `0` for missing, unreadable, non-file, non-UTF-8, or oversized files.
+    pub fn load_from_file(&mut self, path: &std::path::Path) -> usize {
+        use std::io::Read;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return 0;
+        };
+        if !meta.is_file() || meta.len() > MAX_PROFILES_CONFIG_BYTES as u64 {
+            return 0;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return 0;
+        };
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_PROFILES_CONFIG_BYTES));
+        if file
+            .take(MAX_PROFILES_CONFIG_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return 0;
+        }
+        if buf.len() > MAX_PROFILES_CONFIG_BYTES {
+            return 0;
+        }
+        let Ok(text) = String::from_utf8(buf) else {
+            return 0;
+        };
+        self.parse_config_str(&text)
     }
 
     /// Evicts all expired unpinned entries using `Instant::now()`.
@@ -568,6 +705,67 @@ mod tests {
             reg.get("m1").map(|p| p.target_model.as_str()),
             Some("t1-v2")
         );
+    }
+
+    #[test]
+    fn parse_config_str_register_spec_and_sorted_list() {
+        let mut reg = ModelProfileRegistry::new(16, None);
+        let cfg = r#"
+# comment line
+
+zeta=qwen3-8b|max_tokens=256|temperature=0.25|top_p=0.85|pin=true|ttl=300|system=Be concise.
+alpha=llama3-8b|max_tokens=128
+coding=|max_tokens=2048|temperature=0.1|context_hint=8192
+malformed_no_equals
+=missing_name
+"#;
+        let count = reg.parse_config_str(cfg);
+        assert_eq!(count, 3);
+
+        let names: Vec<&str> = reg
+            .list_profiles()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha", "coding", "zeta"]);
+
+        let zeta = reg.get("zeta").expect("zeta profile");
+        assert_eq!(zeta.target_model, "qwen3-8b");
+        assert_eq!(zeta.overrides.max_tokens, Some(256));
+        assert_eq!(zeta.overrides.temperature, Some(0.25));
+        assert_eq!(zeta.overrides.top_p, Some(0.85));
+        assert_eq!(zeta.overrides.system_hint.as_deref(), Some("Be concise."));
+        assert!(zeta.pinned);
+        assert_eq!(zeta.ttl, Some(Duration::from_secs(300)));
+
+        let coding = reg.get("coding").expect("coding profile");
+        assert_eq!(coding.target_model, "");
+        assert_eq!(coding.overrides.context_hint, Some(8192));
+
+        assert_eq!(
+            reg.register_spec("   ", "qwen3-8b"),
+            Err(ProfileError::InvalidIdentifier)
+        );
+    }
+
+    #[test]
+    fn load_from_file_enforces_size_bound_and_missing_file() {
+        let mut reg = ModelProfileRegistry::new(16, None);
+        let base = std::env::temp_dir().join(format!("oktin_profiles_test_{}", std::process::id()));
+        let missing = base.with_extension("missing.conf");
+        assert_eq!(reg.load_from_file(&missing), 0);
+
+        let ok_path = base.with_extension("ok.conf");
+        std::fs::write(&ok_path, "fast=qwen3-4b|max_tokens=64|pin=true\n").expect("write ok");
+        assert_eq!(reg.load_from_file(&ok_path), 1);
+        assert!(reg.get("fast").is_some());
+        let _ = std::fs::remove_file(&ok_path);
+
+        let big_path = base.with_extension("big.conf");
+        let big_data = vec![b'#'; MAX_PROFILES_CONFIG_BYTES + 1];
+        std::fs::write(&big_path, &big_data).expect("write big");
+        assert_eq!(reg.load_from_file(&big_path), 0);
+        let _ = std::fs::remove_file(&big_path);
     }
 
     #[test]

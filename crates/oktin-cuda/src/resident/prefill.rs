@@ -36,6 +36,9 @@ impl ResidentCudaEngine {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
+        if tokens.len() > self.cfg.max_seq {
+            return Err(CudaError::KernelError(-1));
+        }
         self.ensure_kv_allocated()?;
         self.clear_kv();
         let mut out_hidden = Vec::with_capacity(tokens.len().saturating_mul(self.cfg.hidden));

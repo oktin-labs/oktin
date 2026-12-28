@@ -33,6 +33,8 @@ pub enum Method {
     Transcribe,
     Tokenize,
     Detokenize,
+    ProfileSet,
+    ProfileList,
     Unknown(String),
 }
 
@@ -56,6 +58,8 @@ impl Method {
             "transcribe" => Method::Transcribe,
             "tokenize" => Method::Tokenize,
             "detokenize" => Method::Detokenize,
+            "profile.set" => Method::ProfileSet,
+            "profile.list" => Method::ProfileList,
             other => Method::Unknown(other.to_string()),
         }
     }
@@ -79,6 +83,8 @@ impl Method {
             Method::Transcribe => "transcribe",
             Method::Tokenize => "tokenize",
             Method::Detokenize => "detokenize",
+            Method::ProfileSet => "profile.set",
+            Method::ProfileList => "profile.list",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -957,6 +963,34 @@ mod tests {
         assert_eq!(Method::parse("score"), Method::Score);
         assert_eq!(Method::parse("classify"), Method::Classify);
         assert_eq!(Method::parse("transcribe"), Method::Transcribe);
+        assert_eq!(Method::parse("profile.set"), Method::ProfileSet);
+        assert_eq!(Method::parse("profile.list"), Method::ProfileList);
+        assert_eq!(Method::ProfileSet.as_str(), "profile.set");
+        assert_eq!(Method::ProfileList.as_str(), "profile.list");
+
+        let profile_set_req = Request {
+            id: "ps-1".to_string(),
+            method: Method::ProfileSet,
+            model: Some("fast".to_string()),
+            prompt: Some("qwen3-8b|max_tokens=128|temperature=0.2".to_string()),
+            system: None,
+            target_id: None,
+        };
+        let profile_set_parsed = Request::parse_ndjson_line(&profile_set_req.to_ndjson_line())
+            .expect("parse profile.set");
+        assert_eq!(profile_set_parsed, profile_set_req);
+
+        let profile_list_req = Request {
+            id: "pl-1".to_string(),
+            method: Method::ProfileList,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        };
+        let profile_list_parsed = Request::parse_ndjson_line(&profile_list_req.to_ndjson_line())
+            .expect("parse profile.list");
+        assert_eq!(profile_list_parsed, profile_list_req);
 
         let emb = format_embedding("e1", &[0.5, -0.25, f32::NAN], 4);
         assert!(emb.contains("\"event\":\"embedding\""));

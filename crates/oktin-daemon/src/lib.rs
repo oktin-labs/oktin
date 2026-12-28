@@ -103,6 +103,18 @@ impl DaemonState {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 16))
             .unwrap_or(1);
+        let mut profile_registry = profiles::ModelProfileRegistry::default();
+        if let Some(cfg_path) = std::env::var_os("OKTIN_PROFILES_FILE")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|home| Path::new(&home).join(".oktin").join("profiles.conf"))
+            })
+        {
+            let _ = profile_registry.load_from_file(&cfg_path);
+        }
         Self {
             profile,
             model,
@@ -121,7 +133,7 @@ impl DaemonState {
             live_trim_level: AtomicU8::new(0),
             active_requests: Mutex::new(HashMap::new()),
             batch_scheduler: BatchScheduler::new(max_concurrent, 32),
-            profiles: Mutex::new(profiles::ModelProfileRegistry::default()),
+            profiles: Mutex::new(profile_registry),
             arch_desc,
             zdr: ZdrPolicy::strict(),
             load_ms: AtomicU64::new(0),

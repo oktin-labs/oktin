@@ -193,7 +193,10 @@ impl QuantizedPayload {
                 data,
             } => data
                 .iter()
-                .map(|&q| (*zero_point as f64 + (q as f64) * (*scale as f64)) as f32)
+                .map(|&q| {
+                    (*zero_point as f64 + (q as f64) * (*scale as f64))
+                        .clamp(f32::MIN as f64, f32::MAX as f64) as f32
+                })
                 .collect(),
             QuantizedPayload::Affine4 {
                 scale,
@@ -206,11 +209,11 @@ impl QuantizedPayload {
                 for &byte in packed {
                     if out.len() < *len {
                         let q0 = (byte & 0x0F) as f64;
-                        out.push((zp + q0 * sc) as f32);
+                        out.push((zp + q0 * sc).clamp(f32::MIN as f64, f32::MAX as f64) as f32);
                     }
                     if out.len() < *len {
                         let q1 = ((byte >> 4) & 0x0F) as f64;
-                        out.push((zp + q1 * sc) as f32);
+                        out.push((zp + q1 * sc).clamp(f32::MIN as f64, f32::MAX as f64) as f32);
                     }
                 }
                 out

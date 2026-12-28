@@ -682,6 +682,11 @@ impl CudaDevice {
         {
             return Err(CudaError::KernelError(-1));
         }
+        let conv_dim_i32 = i32::try_from(conv_dim).map_err(|_| CudaError::KernelError(-1))?;
+        let kernel_size_i32 = i32::try_from(kernel_size).map_err(|_| CudaError::KernelError(-1))?;
+        let conv_bytes = conv_dim.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
+        let st_bytes = st_need.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
+        let w_bytes = w_need.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
         unsafe {
             let chk = |rc: i32| {
                 if rc == 0 {
@@ -692,29 +697,29 @@ impl CudaDevice {
             };
             let d_in = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 input.as_ptr() as *const u8,
-                conv_dim * 4,
+                conv_bytes,
             ))?;
             let d_st = if st_need > 0 {
                 Some(DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                     conv_state.as_ptr() as *const u8,
-                    st_need * 4,
+                    st_bytes,
                 ))?)
             } else {
                 None
             };
             let d_w = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 weight.as_ptr() as *const u8,
-                w_need * 4,
+                w_bytes,
             ))?;
             let d_b = if let Some(b) = bias {
                 Some(DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                     b.as_ptr() as *const u8,
-                    conv_dim * 4,
+                    conv_bytes,
                 ))?)
             } else {
                 None
             };
-            let d_out = DeviceBuf::alloc(conv_dim * 4)?;
+            let d_out = DeviceBuf::alloc(conv_bytes)?;
 
             chk(ffi::oktin_launch_causal_conv1d_silu_f32(
                 d_in.as_f32_ptr(),
@@ -723,8 +728,8 @@ impl CudaDevice {
                 d_w.as_f32_ptr(),
                 d_b.as_ref()
                     .map_or(std::ptr::null(), |buf| buf.as_f32_ptr()),
-                conv_dim as i32,
-                kernel_size as i32,
+                conv_dim_i32,
+                kernel_size_i32,
                 d_out.as_f32_ptr(),
             ))?;
             chk(ffi::oktin_cuda_synchronize())?;
@@ -733,14 +738,14 @@ impl CudaDevice {
                 chk(ffi::oktin_cuda_memcpy_d2h(
                     conv_state.as_mut_ptr() as *mut c_void,
                     st_buf.as_ptr(),
-                    st_need * 4,
+                    st_bytes,
                 ))?;
             }
             let mut out = vec![0.0f32; conv_dim];
             chk(ffi::oktin_cuda_memcpy_d2h(
                 out.as_mut_ptr() as *mut c_void,
                 d_out.as_ptr(),
-                conv_dim * 4,
+                conv_bytes,
             ))?;
             Ok(out)
         }
@@ -800,6 +805,13 @@ impl CudaDevice {
         {
             return Err(CudaError::KernelError(-1));
         }
+        let num_heads_i32 = i32::try_from(num_heads).map_err(|_| CudaError::KernelError(-1))?;
+        let head_dim_i32 = i32::try_from(head_dim).map_err(|_| CudaError::KernelError(-1))?;
+        let state_bytes = state_elems
+            .checked_mul(4)
+            .ok_or(CudaError::KernelError(-1))?;
+        let qkv_bytes = qkv.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
+        let head_bytes = num_heads.checked_mul(4).ok_or(CudaError::KernelError(-1))?;
         unsafe {
             let chk = |rc: i32| {
                 if rc == 0 {
@@ -810,37 +822,37 @@ impl CudaDevice {
             };
             let d_st = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 state.as_ptr() as *const u8,
-                state_elems * 4,
+                state_bytes,
             ))?;
             let d_q = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 q.as_ptr() as *const u8,
-                qkv * 4,
+                qkv_bytes,
             ))?;
             let d_k = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 k.as_ptr() as *const u8,
-                qkv * 4,
+                qkv_bytes,
             ))?;
             let d_v = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 v.as_ptr() as *const u8,
-                qkv * 4,
+                qkv_bytes,
             ))?;
             let d_ar = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 a_raw.as_ptr() as *const u8,
-                num_heads * 4,
+                head_bytes,
             ))?;
             let d_br = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 b_raw.as_ptr() as *const u8,
-                num_heads * 4,
+                head_bytes,
             ))?;
             let d_al = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 a_log.as_ptr() as *const u8,
-                num_heads * 4,
+                head_bytes,
             ))?;
             let d_dt = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
                 dt_bias.as_ptr() as *const u8,
-                num_heads * 4,
+                head_bytes,
             ))?;
-            let d_out = DeviceBuf::alloc(qkv * 4)?;
+            let d_out = DeviceBuf::alloc(qkv_bytes)?;
 
             chk(ffi::oktin_launch_deltanet_recurrent_step_f32(
                 d_st.as_f32_ptr(),
@@ -851,8 +863,8 @@ impl CudaDevice {
                 d_br.as_f32_ptr(),
                 d_al.as_f32_ptr(),
                 d_dt.as_f32_ptr(),
-                num_heads as i32,
-                head_dim as i32,
+                num_heads_i32,
+                head_dim_i32,
                 d_out.as_f32_ptr(),
             ))?;
             chk(ffi::oktin_cuda_synchronize())?;
@@ -860,13 +872,13 @@ impl CudaDevice {
             chk(ffi::oktin_cuda_memcpy_d2h(
                 state.as_mut_ptr() as *mut c_void,
                 d_st.as_ptr(),
-                state_elems * 4,
+                state_bytes,
             ))?;
             let mut out = vec![0.0f32; qkv];
             chk(ffi::oktin_cuda_memcpy_d2h(
                 out.as_mut_ptr() as *mut c_void,
                 d_out.as_ptr(),
-                qkv * 4,
+                qkv_bytes,
             ))?;
             Ok(out)
         }

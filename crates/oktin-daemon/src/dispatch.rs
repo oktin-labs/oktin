@@ -124,8 +124,10 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 && let Some(spec) = req.prompt.as_deref()
             {
                 if let Ok(mut map) = state.pending_session_configs.lock() {
-                    if map.len() >= 256 {
-                        map.clear();
+                    if map.len() >= 256
+                        && let Some(evict_key) = map.keys().next().cloned()
+                    {
+                        map.remove(&evict_key);
                     }
                     map.insert(tid.to_string(), spec.to_string());
                 }
@@ -295,8 +297,8 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
 
             if let Some(loader) = &state.model {
                 apply_sampling_to_engines(state, effective_cfg);
-                let use_json_mode =
-                    req_json_mode.unwrap_or_else(|| state.json_mode.swap(false, Ordering::SeqCst));
+                let global_json_mode = state.json_mode.swap(false, Ordering::SeqCst);
+                let use_json_mode = req_json_mode.unwrap_or(global_json_mode);
                 #[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
                 let mut json_constraint =
                     use_json_mode.then(oktin_core::grammar::JsonConstraint::object);
@@ -1187,7 +1189,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 }
                                 let _ = write_ndjson_line(
                                     writer,
-                                    &format_error(&req.id, "rerank_cuda_error", &err.to_string()),
+                                    &format_error(&req.id, "rerank_cpu_error", &err.to_string()),
                                 );
                                 return;
                             }
@@ -1409,7 +1411,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     oktin_protocol::zeroize_bytes(&mut wav_bytes);
                 }
                 match res {
-                    Ok(toks) => {
+                    Ok(mut toks) => {
                         let text = if let Some(ref tok) = state.tokenizer {
                             tok.decode(&toks)
                         } else {
@@ -1418,6 +1420,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 .collect::<Vec<_>>()
                                 .join(" ")
                         };
+                        if zeroize {
+                            oktin_protocol::zeroize_u32(&mut toks);
+                        }
                         let line = oktin_ipc::format_transcription(&req.id, &text, None);
                         let _ = write_ndjson_line(writer, &line);
                     }
@@ -1458,6 +1463,107 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             if state.zdr.mode != ZdrMode::Standard {
                 oktin_protocol::zeroize_u32(&mut toks);
             }
+            let _ = write_ndjson_line(writer, &line);
+        }
+        Method::ProfileSet => {
+            let name = req.model.as_deref().unwrap_or("").trim();
+            let spec = req.prompt.as_deref().unwrap_or("");
+            if name.is_empty() {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(
+                        &req.id,
+                        "missing_profile_name",
+                        "model field (profile name) is required",
+                    ),
+                );
+                return;
+            }
+            let result = match state.profiles.lock() {
+                Ok(mut reg) => reg.register_spec(name, spec),
+                Err(_) => {
+                    let _ = write_ndjson_line(
+                        writer,
+                        &format_error(
+                            &req.id,
+                            "profile_lock_error",
+                            "failed to acquire profile registry",
+                        ),
+                    );
+                    return;
+                }
+            };
+            match result {
+                Ok(()) => {
+                    let line = format!(
+                        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"profile_set\",\"name\":\"{}\"}}",
+                        oktin_ipc::escape_json(&req.id),
+                        oktin_ipc::escape_json(name),
+                    );
+                    let _ = write_ndjson_line(writer, &line);
+                }
+                Err(err) => {
+                    let _ = write_ndjson_line(
+                        writer,
+                        &format_error(&req.id, "profile_set_failed", &err.to_string()),
+                    );
+                }
+            }
+        }
+        Method::ProfileList => {
+            let line = match state.profiles.lock() {
+                Ok(reg) => {
+                    let items: Vec<String> = reg
+                        .list_profiles()
+                        .into_iter()
+                        .map(|p| {
+                            let ttl = p
+                                .ttl
+                                .map(|d| d.as_secs().to_string())
+                                .unwrap_or_else(|| "null".to_string());
+                            let max_tokens = p
+                                .overrides
+                                .max_tokens
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "null".to_string());
+                            let temperature = p
+                                .overrides
+                                .temperature
+                                .filter(|v| v.is_finite())
+                                .map(|v| format!("{v}"))
+                                .unwrap_or_else(|| "null".to_string());
+                            let top_p = p
+                                .overrides
+                                .top_p
+                                .filter(|v| v.is_finite())
+                                .map(|v| format!("{v}"))
+                                .unwrap_or_else(|| "null".to_string());
+                            let system_hint = p
+                                .overrides
+                                .system_hint
+                                .as_deref()
+                                .map(|s| format!("\"{}\"", oktin_ipc::escape_json(s)))
+                                .unwrap_or_else(|| "null".to_string());
+                            format!(
+                                "{{\"name\":\"{}\",\"target_model\":\"{}\",\"pinned\":{},\"ttl_secs\":{ttl},\"max_tokens\":{max_tokens},\"temperature\":{temperature},\"top_p\":{top_p},\"system_hint\":{system_hint}}}",
+                                oktin_ipc::escape_json(&p.name),
+                                oktin_ipc::escape_json(&p.target_model),
+                                p.pinned,
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"profiles\",\"profiles\":[{}]}}",
+                        oktin_ipc::escape_json(&req.id),
+                        items.join(","),
+                    )
+                }
+                Err(_) => format_error(
+                    &req.id,
+                    "profile_lock_error",
+                    "failed to acquire profile registry",
+                ),
+            };
             let _ = write_ndjson_line(writer, &line);
         }
         Method::Unknown(other) => {

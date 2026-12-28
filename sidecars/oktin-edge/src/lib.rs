@@ -1022,32 +1022,127 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
-        let mut context_window = 2048u64;
-        if let Ok(mut ipc) = IpcClient::connect_at(gw.oktin_socket()) {
-            let _ = ipc.send_request(&Request {
-                id: "edge-model-get".to_string(),
-                method: Method::ModelsList,
-                model: None,
-                prompt: None,
-                system: None,
-                target_id: None,
-            });
-            if let Ok(Some(line)) = ipc.read_line() {
-                if line.contains("\"models\":[")
-                    && !line.contains(&format!("\"{}\"", oktin_ipc::escape_json(model_id)))
-                {
-                    write_http_response(
-                        &mut stream,
-                        404,
-                        "Not Found",
-                        "application/json",
-                        b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
-                    )?;
-                    return Ok(());
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body = format!(
+                    "{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {}\",\"type\":\"api_error\"}}}}",
+                    oktin_ipc::escape_json(&e.to_string())
+                );
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        if let Err(e) = ipc.send_request(&Request {
+            id: "edge-model-get".to_string(),
+            method: Method::ModelsList,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        }) {
+            let body = format!(
+                "{{\"error\":{{\"message\":\"IPC models request failed: {}\",\"type\":\"api_error\"}}}}",
+                oktin_ipc::escape_json(&e.to_string())
+            );
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        let Some(line) = ipc.read_line().ok().flatten() else {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"Empty daemon models response\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        };
+        let mut found_model = false;
+        let mut has_models_array = false;
+        if let Some(arr_rest) = find_top_level_key(&line, "models")
+            && arr_rest.starts_with('[')
+        {
+            has_models_array = true;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut obj_start: Option<usize> = None;
+            for (i, ch) in arr_rest.char_indices() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
                 }
-                context_window = extract_model_context_window(&line, model_id);
+                match ch {
+                    '"' => in_str = true,
+                    '{' => {
+                        if depth == 1 {
+                            obj_start = Some(i);
+                        }
+                        depth += 1;
+                    }
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 1
+                            && let Some(start) = obj_start.take()
+                        {
+                            let obj = &arr_rest[start..=i];
+                            if extract_json_string(obj, "id").as_deref() == Some(model_id) {
+                                found_model = true;
+                                break;
+                            }
+                        }
+                    }
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+        if !has_models_array {
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"Malformed daemon models response\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        }
+        if !found_model {
+            write_http_response(
+                &mut stream,
+                404,
+                "Not Found",
+                "application/json",
+                b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let context_window = extract_model_context_window(&line, model_id);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1126,7 +1221,7 @@ fn handle_http_connection(
             return Ok(());
         };
         if resp_line.contains("\"ok\":false") {
-            let msg = extract_json_string(&resp_line, "error")
+            let msg = extract_json_string(&resp_line, "message")
                 .unwrap_or_else(|| "tokenize failed".to_string());
             let body = format!(
                 "{{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}",
@@ -1178,8 +1273,7 @@ fn handle_http_connection(
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
         let model = extract_json_string(&body_str, "model");
-        let tokens_raw = body_str.find("\"tokens\":").and_then(|start| {
-            let rest = body_str[start + 9..].trim_start();
+        let tokens_raw = find_top_level_key(&body_str, "tokens").and_then(|rest| {
             let rest = rest.strip_prefix('[')?;
             let end = rest.find(']')?;
             Some(rest[..end].trim())
@@ -1247,7 +1341,7 @@ fn handle_http_connection(
             return Ok(());
         };
         if resp_line.contains("\"ok\":false") {
-            let msg = extract_json_string(&resp_line, "error")
+            let msg = extract_json_string(&resp_line, "message")
                 .unwrap_or_else(|| "detokenize failed".to_string());
             let body = format!(
                 "{{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}",
@@ -2207,14 +2301,18 @@ fn handle_http_connection(
                 return Ok(());
             }
         };
-        let _ = ipc.send_request(&Request {
+        let mut asr_req = Request {
             id: next_req_id("asr"),
             method: Method::Transcribe,
             model: None,
             prompt: audio_b64.take(),
             system: None,
             target_id: None,
-        });
+        };
+        let _ = ipc.send_request(&asr_req);
+        if let Some(ref mut s) = asr_req.prompt {
+            oktin_protocol::zeroize_bytes(unsafe { s.as_bytes_mut() });
+        }
         let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
             "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
         });
@@ -2254,6 +2352,45 @@ fn handle_http_connection(
 
 mod helpers;
 use helpers::*;
+
+fn find_top_level_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let target = format!("\"{key}\"");
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                if depth == 1 && json[i..].starts_with(&target) {
+                    let after = json[i + target.len()..].trim_start();
+                    if let Some(rest) = after.strip_prefix(':') {
+                        return Some(rest.trim_start());
+                    }
+                }
+                in_str = true;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
 
 fn encode_base64_simple(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
