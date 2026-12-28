@@ -232,21 +232,13 @@ oktin doctor --reprobe --json | python3 -m json.tool
 
 ## Contributors
 
-Thanks to everyone who has contributed to Oktin through code, pull requests, bug reports, and hardware receipts (auto-updated daily, sorted by contributions, top 20):
+Thanks to everyone who has contributed to Oktin! GitHub automatically tracks commit authors on `main`:
 
-<!-- CONTRIBUTORS:START -->
-<table>
-  <tr>
-    <td align="center" width="110"><a href="https://github.com/alifakbxr"><img src="https://avatars.githubusercontent.com/u/65815803?v=4&s=64" width="64" height="64" alt="@alifakbxr" /><br /><sub><b>@alifakbxr</b></sub></a><br /><sub>PR</sub></td>
-    <td align="center" width="110"><a href="https://github.com/tuwchia"><img src="https://avatars.githubusercontent.com/u/13282807?v=4&s=64" width="64" height="64" alt="@tuwchia" /><br /><sub><b>@tuwchia</b></sub></a><br /><sub>Issue · PR</sub></td>
-    <td align="center" width="110"><a href="https://github.com/AnandaAp"><img src="https://avatars.githubusercontent.com/u/42529423?v=4&s=64" width="64" height="64" alt="@AnandaAp" /><br /><sub><b>@AnandaAp</b></sub></a><br /><sub>PR</sub></td>
-    <td align="center" width="110"><a href="https://github.com/mf450s"><img src="https://avatars.githubusercontent.com/u/85843054?v=4&s=64" width="64" height="64" alt="@mf450s" /><br /><sub><b>@mf450s</b></sub></a><br /><sub>Issue · PR</sub></td>
-    <td align="center" width="110"><a href="https://github.com/mhndayesh"><img src="https://avatars.githubusercontent.com/u/206111602?v=4&s=64" width="64" height="64" alt="@mhndayesh" /><br /><sub><b>@mhndayesh</b></sub></a><br /><sub>Issue</sub></td>
-  </tr>
-</table>
-<!-- CONTRIBUTORS:END -->
+<a href="https://github.com/oktin-labs/oktin/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=oktin-labs/oktin&max=20&columns=10" alt="Oktin Contributors" />
+</a>
 
-See code commit history on [GitHub Contributors](https://github.com/oktin-labs/oktin/graphs/contributors).
+See the full list on [GitHub Contributors](https://github.com/oktin-labs/oktin/graphs/contributors).
 
 ---
 
