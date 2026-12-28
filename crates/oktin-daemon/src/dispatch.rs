@@ -611,34 +611,50 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     let mut cancelled = false;
                     let max_new = ce.sampling.max_tokens.clamp(1, 2048);
                     #[cfg(feature = "vision")]
-                    let vis_prefix: Option<(Vec<f32>, Vec<u32>)> =
-                        req.prompt.as_deref().and_then(|raw| {
-                            let start = raw.find("[image:data:image/")?;
-                            let end_rel = raw[start..].find(']')?;
-                            let loader = state.model.as_ref()?;
-                            if !oktin_core::vision::VisionProjector::is_vision_loader(
-                                loader.as_ref(),
-                            ) {
-                                return None;
+                    let vis_prefix: Option<(Vec<f32>, Vec<u32>)> = if let Some(raw) =
+                        req.prompt.as_deref()
+                        && let Some(start) = raw.find("[image:data:image/")
+                        && let Some(end_rel) = raw[start..].find(']')
+                        && let Some(loader) = state.model.as_ref()
+                        && oktin_core::vision::VisionProjector::is_vision_loader(loader.as_ref())
+                    {
+                        let uri = &raw[start + 7..start + end_rel];
+                        let zeroize = state.zdr.mode != ZdrMode::Standard;
+                        let vp = match oktin_core::vision::VisionProjector::from_loader(
+                            loader.as_ref(),
+                            ce.cfg.hidden,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = write_ndjson_line(
+                                    writer,
+                                    &format_error(&req.id, "vision_error", &e),
+                                );
+                                return;
                             }
-                            let uri = &raw[start + 7..start + end_rel];
-                            let zeroize = state.zdr.mode != ZdrMode::Standard;
-                            let vp = oktin_core::vision::VisionProjector::from_loader(
-                                loader.as_ref(),
-                                ce.cfg.hidden,
-                            )
-                            .ok()?;
-                            let (vis_embeds, _np) = vp.encode_image_base64(uri, zeroize).ok()?;
-                            let mut stripped = String::with_capacity(raw.len());
-                            stripped.push_str(&raw[..start]);
-                            stripped.push_str(&raw[start + end_rel + 1..]);
-                            let clean_toks = if let Some(ref tok) = state.tokenizer {
-                                tok.encode_with_special(stripped.trim())
-                            } else {
-                                tokenize_words(stripped.trim())
-                            };
-                            Some((vis_embeds, clean_toks))
-                        });
+                        };
+                        let (vis_embeds, _np) = match vp.encode_image_base64(uri, zeroize) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = write_ndjson_line(
+                                    writer,
+                                    &format_error(&req.id, "vision_error", &e),
+                                );
+                                return;
+                            }
+                        };
+                        let mut stripped = String::with_capacity(raw.len());
+                        stripped.push_str(&raw[..start]);
+                        stripped.push_str(&raw[start + end_rel + 1..]);
+                        let clean_toks = if let Some(ref tok) = state.tokenizer {
+                            tok.encode_with_special(stripped.trim())
+                        } else {
+                            tokenize_words(stripped.trim())
+                        };
+                        Some((vis_embeds, clean_toks))
+                    } else {
+                        None
+                    };
                     #[cfg(feature = "vision")]
                     let (cached_tokens, _new_prefill, output_tokens) =
                         if let Some((mut vis_embeds, mut clean_toks)) = vis_prefix {
@@ -1454,11 +1470,21 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 .split([',', ' ', '\n', '\t'])
                 .filter_map(|s| s.trim().parse::<u32>().ok())
                 .collect();
-            let text = if let Some(ref tok) = state.tokenizer {
-                tok.decode(&toks)
-            } else {
-                String::new()
+            let Some(ref tok) = state.tokenizer else {
+                if state.zdr.mode != ZdrMode::Standard {
+                    oktin_protocol::zeroize_u32(&mut toks);
+                }
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(
+                        &req.id,
+                        "tokenizer_unavailable",
+                        "no tokenizer is loaded for detokenize",
+                    ),
+                );
+                return;
             };
+            let text = tok.decode(&toks);
             let line = oktin_ipc::format_detokenize(&req.id, &text);
             if state.zdr.mode != ZdrMode::Standard {
                 oktin_protocol::zeroize_u32(&mut toks);
@@ -1608,12 +1634,16 @@ fn parse_sampling_spec_with_base(
         if let Some((k, v)) = pair.split_once('=') {
             match k.trim() {
                 "temperature" => {
-                    if let Ok(f) = v.trim().parse::<f32>() {
+                    if let Ok(f) = v.trim().parse::<f32>()
+                        && f.is_finite()
+                    {
                         cfg.temperature = f.clamp(0.0, 2.0);
                     }
                 }
                 "top_p" => {
-                    if let Ok(f) = v.trim().parse::<f32>() {
+                    if let Ok(f) = v.trim().parse::<f32>()
+                        && f.is_finite()
+                    {
                         cfg.top_p = f.clamp(0.01, 1.0);
                     }
                 }
@@ -1623,7 +1653,9 @@ fn parse_sampling_spec_with_base(
                     }
                 }
                 "repeat_penalty" => {
-                    if let Ok(f) = v.trim().parse::<f32>() {
+                    if let Ok(f) = v.trim().parse::<f32>()
+                        && f.is_finite()
+                    {
                         cfg.repeat_penalty = f.clamp(1.0, 2.0);
                     }
                 }

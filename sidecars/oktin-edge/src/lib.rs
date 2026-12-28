@@ -1194,7 +1194,7 @@ fn handle_http_connection(
             .send_request(&Request {
                 id: next_req_id("tok"),
                 method: Method::Tokenize,
-                model,
+                model: model.clone(),
                 prompt: Some(text),
                 system: None,
                 target_id: None,
@@ -1251,8 +1251,25 @@ fn handle_http_connection(
                 tokens_slice.split(',').count() as u64
             }
         });
-        let resp =
-            format!("{{\"tokens\":[{tokens_slice}],\"count\":{count},\"max_model_len\":2048}}");
+        let mut max_model_len = 2048u64;
+        if let Some(ref mid) = model
+            && ipc
+                .send_request(&Request {
+                    id: next_req_id("tok-ctx"),
+                    method: Method::ModelsList,
+                    model: None,
+                    prompt: None,
+                    system: None,
+                    target_id: None,
+                })
+                .is_ok()
+            && let Ok(Some(list_line)) = ipc.read_line()
+        {
+            max_model_len = extract_model_context_window(&list_line, mid);
+        }
+        let resp = format!(
+            "{{\"tokens\":[{tokens_slice}],\"count\":{count},\"max_model_len\":{max_model_len}}}"
+        );
         write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
         return Ok(());
     }
@@ -2309,9 +2326,23 @@ fn handle_http_connection(
             system: None,
             target_id: None,
         };
-        let _ = ipc.send_request(&asr_req);
+        let send_res = ipc.send_request(&asr_req);
         if let Some(ref mut s) = asr_req.prompt {
             oktin_protocol::zeroize_bytes(unsafe { s.as_bytes_mut() });
+        }
+        if let Err(e) = send_res {
+            let body = format!(
+                "{{\"error\":{{\"message\":\"IPC transcribe send failed: {}\",\"type\":\"api_error\"}}}}",
+                oktin_ipc::escape_json(&e.to_string())
+            );
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
         }
         let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
             "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()

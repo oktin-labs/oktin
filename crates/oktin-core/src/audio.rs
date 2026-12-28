@@ -1220,8 +1220,16 @@ impl WhisperModel {
             decoder_layers,
             dec_norm,
             proj_out,
-            bos_token: 50258.min(vocab.saturating_sub(1) as u32),
-            eos_token: 50257.min(vocab.saturating_sub(1) as u32),
+            bos_token: loader
+                .metadata()
+                .bos_token_id
+                .unwrap_or(50258)
+                .min(vocab.saturating_sub(1) as u32),
+            eos_token: loader
+                .metadata()
+                .eos_token_id
+                .unwrap_or(50257)
+                .min(vocab.saturating_sub(1) as u32),
         })
     }
 
