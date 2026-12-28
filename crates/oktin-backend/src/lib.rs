@@ -132,8 +132,8 @@ pub trait ComputeBackend: Send + Sync {
     }
 
     /// Returns which model capabilities this backend advertises (default: text generation).
-    fn supported_capabilities(&self) -> &'static [oktin_protocol::ModelCapability] {
-        &[oktin_protocol::ModelCapability::TextGeneration]
+    fn supported_capabilities(&self) -> Vec<oktin_protocol::ModelCapability> {
+        vec![oktin_protocol::ModelCapability::TextGeneration]
     }
 
     /// Optional final-layer hidden-state extraction without `lm_head` projection.

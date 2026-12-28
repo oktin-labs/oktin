@@ -124,6 +124,12 @@ impl ResidentCudaEngine {
             if let Some(ref b) = l.v_b {
                 sum += b.bytes();
             }
+            if let Some(ref n) = l.q_norm {
+                sum += n.bytes();
+            }
+            if let Some(ref n) = l.k_norm {
+                sum += n.bytes();
+            }
         }
         for c in &self.k_caches {
             sum += c.bytes();

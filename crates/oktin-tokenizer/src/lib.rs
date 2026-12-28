@@ -102,10 +102,20 @@ impl BpeTokenizer {
                         vocab_to_id.insert(content.to_string(), id);
                         id_to_vocab.insert(id, content.to_string());
                         match content {
-                            "<|im_start|>" | "<s>" | "<|begin_of_text|>" => bos_token_id = Some(id),
+                            "<|im_start|>" | "<s>" | "<|begin_of_text|>" | "<bos>"
+                                if bos_token_id.is_none() =>
+                            {
+                                bos_token_id = Some(id);
+                            }
                             "<|im_end|>" | "<|endoftext|>" | "</s>" | "<|end_of_text|>"
-                            | "<eos>" => eos_token_id = Some(id),
-                            "<|pad|>" | "<pad>" => pad_token_id = Some(id),
+                            | "<eos>" | "<|eot_id|>" | "<end_of_turn>" | "<|end|>"
+                                if eos_token_id.is_none() =>
+                            {
+                                eos_token_id = Some(id);
+                            }
+                            "<|pad|>" | "<pad>" if pad_token_id.is_none() => {
+                                pad_token_id = Some(id);
+                            }
                             _ => {}
                         }
                     }
@@ -227,18 +237,38 @@ impl BpeTokenizer {
     pub fn decode(&self, tokens: &[u32]) -> String {
         let uses_gpt2_space = self.uses_gpt2_space;
         let mut raw_bytes = Vec::new();
-        for (i, &tok) in tokens.iter().enumerate() {
+        for &tok in tokens {
             if Some(tok) == self.eos_token_id {
                 break;
             }
             if let Some(piece) = self.id_to_vocab.get(&tok) {
-                if piece.starts_with("<|") && piece.ends_with("|>") {
+                if (piece.starts_with("<|") && piece.ends_with("|>"))
+                    || matches!(
+                        piece.as_str(),
+                        "<start_of_turn>"
+                            | "<end_of_turn>"
+                            | "<bos>"
+                            | "<eos>"
+                            | "<s>"
+                            | "</s>"
+                            | "<pad>"
+                    )
+                {
                     continue;
                 }
-                if !uses_gpt2_space && i > 0 {
-                    raw_bytes.push(b' ');
+                if piece.len() == 6
+                    && piece.starts_with("<0x")
+                    && piece.ends_with('>')
+                    && let Ok(byte) = u8::from_str_radix(&piece[3..5], 16)
+                {
+                    raw_bytes.push(byte);
+                    continue;
                 }
                 for ch in piece.chars() {
+                    if !uses_gpt2_space && ch == '▁' {
+                        raw_bytes.push(b' ');
+                        continue;
+                    }
                     if uses_gpt2_space && let Some(b) = gpt2_char_to_byte(ch) {
                         raw_bytes.push(b);
                         continue;
@@ -283,10 +313,22 @@ impl BpeTokenizer {
             "<|start_header_id|>",
             "<|end_header_id|>",
             "<|eot_id|>",
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|pad|>",
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<s>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "<｜User｜>",
+            "<｜Assistant｜>",
         ];
 
         while !remaining.is_empty() {
-            let mut earliest = None;
+            let mut earliest: Option<(usize, &str)> = None;
             for &sp in SPECIALS {
                 if !self.vocab_to_id.contains_key(sp) {
                     continue;
@@ -294,7 +336,11 @@ impl BpeTokenizer {
                 if let Some(pos) = remaining.find(sp) {
                     match earliest {
                         None => earliest = Some((pos, sp)),
-                        Some((cur_pos, _)) if pos < cur_pos => earliest = Some((pos, sp)),
+                        Some((cur_pos, cur_sp))
+                            if pos < cur_pos || (pos == cur_pos && sp.len() > cur_sp.len()) =>
+                        {
+                            earliest = Some((pos, sp));
+                        }
                         _ => {}
                     }
                 }

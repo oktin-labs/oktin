@@ -171,12 +171,12 @@ fn main() {
         .ok()
         .filter(|s| !s.trim().is_empty())
     {
-        Some(val) if val.trim().eq_ignore_ascii_case("all") => {
-            ["sm_50", "sm_61", "sm_75", "sm_80", "sm_86", "sm_89"]
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        }
+        Some(val) if val.trim().eq_ignore_ascii_case("all") => [
+            "sm_50", "sm_61", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
         Some(val) => val
             .split(',')
             .map(str::trim)
@@ -209,6 +209,11 @@ fn main() {
             );
         }
     }
+    arch_list.sort_by_key(|a| {
+        a.strip_prefix("sm_")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0)
+    });
     if arch_list.is_empty() {
         let fallback = supported
             .first()

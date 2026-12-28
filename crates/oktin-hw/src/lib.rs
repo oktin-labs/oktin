@@ -539,7 +539,7 @@ pub fn check_load_headroom_with_mem(
     layer_idx: usize,
     total_layers: usize,
 ) -> Result<(), String> {
-    if mem.available_mb == 0 {
+    if mem.total_mb == 0 && mem.available_mb == 0 {
         return Ok(());
     }
     let floor_mb = if mem.total_mb >= 4096 {

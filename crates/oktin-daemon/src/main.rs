@@ -667,6 +667,54 @@ fn cmd_mode(args: &[String]) {
     }
 }
 
+/// Connects to an existing daemon only when both the loaded model and required device match;
+/// otherwise stops the mismatched daemon and starts one with `(model_arg, device_opt, quant_opt)`.
+fn ensure_daemon_for_task(
+    socket_path: &Path,
+    model_arg: &str,
+    device_opt: &str,
+    quant_opt: &str,
+) -> Result<IpcClient, String> {
+    if let Ok(mut c) = IpcClient::connect_at(socket_path) {
+        let mut matches_model = false;
+        if c.send_request(&Request {
+            id: "task-check-model".to_string(),
+            method: Method::ModelsList,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        })
+        .is_ok()
+            && let Ok(Some(line)) = c.read_line()
+        {
+            let models_slice = line
+                .find("\"models\":")
+                .map(|i| &line[i..])
+                .unwrap_or(&line);
+            if let Some(loaded) = extract_json_string(models_slice, "id")
+                && loaded.eq_ignore_ascii_case(model_arg)
+            {
+                matches_model = true;
+            }
+        }
+        let req_dev = oktin_daemon::normalize_device_label(device_opt).unwrap_or("cpu");
+        let device_path = oktin_daemon::daemon_device_path(socket_path);
+        let matches_device = oktin_daemon::read_sidecar_bounded(&device_path, 64)
+            .and_then(|s| oktin_daemon::normalize_device_label(&s))
+            .map(|active| active == req_dev)
+            .unwrap_or(false);
+        if matches_model && matches_device {
+            return Ok(c);
+        }
+        drop(c);
+        let _ = stop_daemon_at_socket(socket_path);
+        #[cfg(windows)]
+        thread::sleep(Duration::from_millis(250));
+    }
+    ensure_daemon_running(socket_path, model_arg, device_opt, quant_opt)
+}
+
 fn ensure_daemon_running(
     socket_path: &Path,
     model_arg: &str,
@@ -854,6 +902,59 @@ fn stream_prompt(
     }
 
     let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
+    let mut tag_buf = String::new();
+    const JSON_STOP_TAGS: &[&str] = &[
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<|eot_id|>",
+    ];
+    const PLAIN_STRIP_TAGS: &[&str] = &[
+        "<think>",
+        "</think>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<|eot_id|>",
+    ];
+    let strip_streaming =
+        |buf: &mut String, incoming: &str, tags: &[&str], flush: bool| -> String {
+            buf.push_str(incoming);
+            loop {
+                let mut changed = false;
+                for tag in tags {
+                    if buf.contains(tag) {
+                        *buf = buf.replace(tag, "");
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if flush {
+                return std::mem::take(buf);
+            }
+            // Hold back the longest trailing suffix that is a proper prefix of any strip tag.
+            let mut hold = 0usize;
+            for tag in tags {
+                let max_check = buf.len().min(tag.len().saturating_sub(1));
+                for len in (1..=max_check).rev() {
+                    if buf.is_char_boundary(buf.len() - len)
+                        && tag.starts_with(&buf[buf.len() - len..])
+                    {
+                        hold = hold.max(len);
+                        break;
+                    }
+                }
+            }
+            let emit_len = buf.len().saturating_sub(hold);
+            let emit = buf[..emit_len].to_string();
+            buf.drain(..emit_len);
+            emit
+        };
     while let Ok(Some(line)) = client.read_line() {
         match extract_json_string(&line, "event").as_deref() {
             Some("delta") => {
@@ -861,21 +962,18 @@ fn stream_prompt(
                     if opts.json_stream {
                         // Preserve <think>, </think>, <tool_call>, and [TOOL_CALLS] tags so
                         // StructuredStreamParser separates reasoning and tool calls accurately,
-                        // while stripping model stop tags across all architectures.
-                        let cleaned = text
-                            .replace("<|im_end|>", "")
-                            .replace("<|endoftext|>", "")
-                            .replace("<|end|>", "")
-                            .replace("<end_of_turn>", "")
-                            .replace("<|eot_id|>", "");
-                        for ev in parser.push(&cleaned) {
-                            if !emit_parsed_event(ev, true) {
-                                return true;
+                        // while stripping model stop tags across delta boundaries.
+                        let cleaned = strip_streaming(&mut tag_buf, &text, JSON_STOP_TAGS, false);
+                        if !cleaned.is_empty() {
+                            for ev in parser.push(&cleaned) {
+                                if !emit_parsed_event(ev, true) {
+                                    return true;
+                                }
                             }
                         }
                     } else {
-                        let cleaned = clean_debug_tags(&text);
-                        if !write_stdout_or_broken_pipe(&cleaned) {
+                        let cleaned = strip_streaming(&mut tag_buf, &text, PLAIN_STRIP_TAGS, false);
+                        if !cleaned.is_empty() && !write_stdout_or_broken_pipe(&cleaned) {
                             return true;
                         }
                     }
@@ -883,6 +981,14 @@ fn stream_prompt(
             }
             Some("done") => {
                 if opts.json_stream {
+                    let tail = strip_streaming(&mut tag_buf, "", JSON_STOP_TAGS, true);
+                    if !tail.is_empty() {
+                        for ev in parser.push(&tail) {
+                            if !emit_parsed_event(ev, true) {
+                                return true;
+                            }
+                        }
+                    }
                     for ev in parser.finish() {
                         if !emit_parsed_event(ev, true) {
                             return true;
@@ -890,6 +996,15 @@ fn stream_prompt(
                     }
                     let _ = write_stdout_or_broken_pipe(&format!("{line}\n"));
                 } else {
+                    let tail = clean_debug_tags(&strip_streaming(
+                        &mut tag_buf,
+                        "",
+                        PLAIN_STRIP_TAGS,
+                        true,
+                    ));
+                    if !tail.is_empty() {
+                        let _ = write_stdout_or_broken_pipe(&tail);
+                    }
                     let _ = write_stdout_or_broken_pipe("\n");
                 }
                 return true;
@@ -1092,7 +1207,7 @@ fn cmd_run(args: &[String]) {
                 let device_path = oktin_daemon::daemon_device_path(&socket_path);
                 oktin_daemon::read_sidecar_bounded(&device_path, 64)
                     .and_then(|s| oktin_daemon::normalize_device_label(&s))
-                    .map(|active| active == req_dev)
+                    .map(|active| active == req_dev || (req_dev == "gpu" && active == "hybrid"))
                     .unwrap_or(false)
             }
         };
@@ -1375,7 +1490,7 @@ fn main() {
             let pooling =
                 parse_flag_value(&args[3..], "--pooling").unwrap_or_else(|| "mean".to_string());
             let normalize = !args[3..].iter().any(|a| a == "--no-normalize");
-            let mut client = match ensure_daemon_running(&socket_path, model, "cpu", "q4") {
+            let mut client = match ensure_daemon_for_task(&socket_path, model, "cpu", "q4") {
                 Ok(c) => c,
                 Err(e) => {
                     oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
@@ -1448,7 +1563,7 @@ fn main() {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let mut client = match ensure_daemon_running(&socket_path, model, "cpu", "q4") {
+            let mut client = match ensure_daemon_for_task(&socket_path, model, "cpu", "q4") {
                 Ok(c) => c,
                 Err(e) => {
                     oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
@@ -1503,7 +1618,7 @@ fn main() {
             let socket_path = parse_flag_value(&args[3..], "--socket")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_socket_path);
-            let mut client = match ensure_daemon_running(&socket_path, model, "cpu", "q4") {
+            let mut client = match ensure_daemon_for_task(&socket_path, model, "cpu", "q4") {
                 Ok(c) => c,
                 Err(e) => {
                     oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");

@@ -10,7 +10,8 @@ pub const OKTIN_ABI_VERSION: u32 = 1;
 
 pub struct OktinEngineHandle {
     engine: OktinEngine,
-    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    next_cancel_id: std::sync::atomic::AtomicU64,
+    active_cancels: Mutex<Vec<(u64, Arc<AtomicBool>)>>,
 }
 
 pub type OktinTokenCb =
@@ -75,7 +76,8 @@ pub unsafe extern "C" fn oktin_engine_load(
             {
                 Ok(engine) => Box::into_raw(Box::new(OktinEngineHandle {
                     engine,
-                    active_cancel: Mutex::new(None),
+                    next_cancel_id: std::sync::atomic::AtomicU64::new(1),
+                    active_cancels: Mutex::new(Vec::new()),
                 })),
                 Err(_) => std::ptr::null_mut(),
             },
@@ -85,13 +87,14 @@ pub unsafe extern "C" fn oktin_engine_load(
 }
 
 struct ActiveCancelGuard<'a> {
-    slot: &'a Mutex<Option<Arc<AtomicBool>>>,
+    slots: &'a Mutex<Vec<(u64, Arc<AtomicBool>)>>,
+    id: u64,
 }
 
 impl Drop for ActiveCancelGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.slots.lock() {
+            guard.retain(|(id, _)| *id != self.id);
         }
     }
 }
@@ -115,12 +118,14 @@ where
     unsafe {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let h = &*handle;
+            let call_id = h.next_cancel_id.fetch_add(1, Ordering::Relaxed);
             let call_cancel = Arc::new(AtomicBool::new(false));
-            if let Ok(mut guard) = h.active_cancel.lock() {
-                *guard = Some(Arc::clone(&call_cancel));
+            if let Ok(mut guard) = h.active_cancels.lock() {
+                guard.push((call_id, Arc::clone(&call_cancel)));
             }
             let _cancel_guard = ActiveCancelGuard {
-                slot: &h.active_cancel,
+                slots: &h.active_cancels,
+                id: call_id,
             };
             let params = GenerateParams {
                 max_tokens,
@@ -228,10 +233,10 @@ pub unsafe extern "C" fn oktin_engine_cancel(handle: *mut OktinEngineHandle) {
     unsafe {
         if let Some(h) = handle.as_ref() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Ok(guard) = h.active_cancel.lock()
-                    && let Some(ref flag) = *guard
-                {
-                    flag.store(true, Ordering::SeqCst);
+                if let Ok(guard) = h.active_cancels.lock() {
+                    for (_, flag) in guard.iter() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
                 }
             }));
         }

@@ -240,7 +240,10 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             let token_ids = if let Some(tok) = &state.tokenizer {
                 let rs = state.arch_desc.chat_role_start;
                 let sys = req.system.as_deref().filter(|s| !s.is_empty());
-                if (!rs.is_empty() && prompt.contains(rs)) || prompt.contains("<|im_start|>") {
+                let p_trimmed = prompt.trim_start();
+                if (!rs.is_empty() && p_trimmed.starts_with(rs))
+                    || p_trimmed.starts_with("<|im_start|>")
+                {
                     // Already formatted as multi-turn chat prompt; do not double-wrap.
                     tok.encode_with_special(prompt)
                 } else {

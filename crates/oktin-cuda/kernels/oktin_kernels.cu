@@ -122,8 +122,12 @@ int oktin_cuda_reset_device() {
     return (int)cudaDeviceReset();
 }
 
-// Stream & CUDA Graph lifecycle for full-GPU single-launch decode
-static cudaStream_t g_decode_stream = 0;
+// Thread-local active stream for CUDA Graph capture and concurrent engine safety
+#if defined(_MSC_VER)
+static __declspec(thread) cudaStream_t g_decode_stream = 0;
+#else
+static thread_local cudaStream_t g_decode_stream = 0;
+#endif
 
 static inline cudaStream_t decode_stream() {
     return g_decode_stream;

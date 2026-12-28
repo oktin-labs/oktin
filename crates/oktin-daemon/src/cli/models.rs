@@ -473,6 +473,28 @@ fn terminate_daemon_by_pid(pid: u32) -> bool {
     }
 }
 
+fn cmdline_matches_socket(cmdline: &str, sock: &str) -> bool {
+    let mut rest = cmdline;
+    while let Some(idx) = rest.find(sock) {
+        let before_ok = idx == 0
+            || rest[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == '=' || c == '"' || c == '\'');
+        let after = &rest[idx + sock.len()..];
+        let after_ok = after.is_empty()
+            || after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '"' || c == '\'');
+        if before_ok && after_ok {
+            return true;
+        }
+        rest = &rest[idx + sock.len()..];
+    }
+    false
+}
+
 fn terminate_daemon_fallback(socket_path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -483,9 +505,9 @@ fn terminate_daemon_fallback(socket_path: &Path) -> bool {
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("powershell.exe"));
         let script = format!(
-            "$sock = '{sock_escaped}'; \
+            "$sock = [regex]::Escape('{sock_escaped}'); \
              Get-CimInstance Win32_Process -Filter \"Name = 'oktin.exe'\" | \
-             Where-Object {{ $_.ProcessId -ne {self_pid} -and $_.CommandLine -match '\\s(up|serve)(\\s|$)' -and $_.CommandLine.Contains($sock) }} | \
+             Where-Object {{ $_.ProcessId -ne {self_pid} -and $_.CommandLine -match '\\s(up|serve)(\\s|$)' -and $_.CommandLine -match ('(^|[\\s=\"''])' + $sock + '([\\s\"'']|$)') }} | \
              ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; 'stopped' }}"
         );
         Command::new(ps_exe)
@@ -496,46 +518,87 @@ fn terminate_daemon_fallback(socket_path: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = socket_path;
-        let term_ok = Command::new("pkill")
-            .args(["-TERM", "-f", "oktin (up|serve)"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
         let my_pid = std::process::id();
-        let has_other_daemon = || -> bool {
-            let Ok(out) = Command::new("pgrep")
-                .args(["-f", "oktin (up|serve)"])
-                .output()
-            else {
-                return false;
-            };
-            if !out.status.success() {
-                return false;
+        let sock_str = socket_path.to_string_lossy();
+        let matching_pids = || -> Vec<u32> {
+            let mut pids = Vec::new();
+            #[cfg(target_os = "linux")]
+            if let Ok(entries) = fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let Some(pid) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                    else {
+                        continue;
+                    };
+                    if pid == my_pid || !verify_pid_is_oktin(pid) {
+                        continue;
+                    }
+                    if let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) {
+                        let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+                        if cmdline_matches_socket(&cmdline, sock_str.as_ref()) {
+                            pids.push(pid);
+                        }
+                    }
+                }
             }
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|l| l.trim().parse::<u32>().ok())
-                .any(|pid| pid != my_pid)
+            #[cfg(all(unix, not(target_os = "linux")))]
+            if let Ok(out) = Command::new("ps")
+                .args(["-ax", "-o", "pid=,command="])
+                .output()
+                && out.status.success()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let trimmed = line.trim_start();
+                    let Some((pid_str, cmdline)) = trimmed.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    let Ok(pid) = pid_str.parse::<u32>() else {
+                        continue;
+                    };
+                    let lower = cmdline.to_ascii_lowercase();
+                    if pid != my_pid
+                        && lower.contains("oktin")
+                        && (lower.contains(" up") || lower.contains(" serve"))
+                        && cmdline_matches_socket(cmdline, sock_str.as_ref())
+                    {
+                        pids.push(pid);
+                    }
+                }
+            }
+            pids
         };
+        let pids = matching_pids();
+        if pids.is_empty() {
+            return false;
+        }
+        let mut any_sent = false;
+        for pid in &pids {
+            any_sent |= Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
         for _ in 0..50 {
-            if !has_other_daemon() {
+            if matching_pids().is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if has_other_daemon() {
-            let _ = Command::new("pkill")
-                .args(["-KILL", "-f", "oktin (up|serve)"])
+        for pid in matching_pids() {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
                 .status();
-            for _ in 0..20 {
-                if !has_other_daemon() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
         }
-        term_ok
+        for _ in 0..20 {
+            if matching_pids().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        any_sent
     }
 }
 
@@ -544,20 +607,22 @@ pub(crate) fn stop_daemon_at_socket(socket_path: &Path) -> (bool, bool) {
     let device_path = oktin_daemon::daemon_device_path(socket_path);
     let had_socket = socket_path.exists();
 
-    let stopped = oktin_daemon::read_sidecar_bounded(&pid_path, 64)
-        .and_then(|s| oktin_daemon::parse_pid(&s))
-        .map(terminate_daemon_by_pid)
-        .unwrap_or(false)
+    let pid_opt =
+        oktin_daemon::read_sidecar_bounded(&pid_path, 64).and_then(|s| oktin_daemon::parse_pid(&s));
+    let stopped = pid_opt.map(terminate_daemon_by_pid).unwrap_or(false)
         || terminate_daemon_fallback(socket_path);
+    let pid_still_alive_oktin = pid_opt.is_some_and(verify_pid_is_oktin);
 
-    if pid_path.exists() {
-        let _ = fs::remove_file(&pid_path);
-    }
-    if device_path.exists() {
-        let _ = fs::remove_file(&device_path);
-    }
-    if socket_path.exists() {
-        let _ = fs::remove_file(socket_path);
+    if stopped || !pid_still_alive_oktin {
+        if pid_path.exists() {
+            let _ = fs::remove_file(&pid_path);
+        }
+        if device_path.exists() {
+            let _ = fs::remove_file(&device_path);
+        }
+        if socket_path.exists() {
+            let _ = fs::remove_file(socket_path);
+        }
     }
     (stopped, had_socket)
 }
@@ -579,6 +644,8 @@ pub(crate) fn cmd_stop(args: &[String]) {
 
 fn is_safe_model_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && !name.starts_with('.')
         && !name.contains("..")
         && !name.contains('/')
         && !name.contains('\\')
@@ -949,9 +1016,14 @@ pub(crate) fn cmd_pull(args: &[String]) {
         }
         let index_path = dest_dir.join("model.safetensors.index.json");
         let index_text = fs::read_to_string(&index_path).unwrap_or_default();
+        let weight_map_slice = index_text
+            .find("\"weight_map\"")
+            .and_then(|i| index_text[i..].find('{').map(|b| &index_text[i + b..]))
+            .and_then(|s| s.find('}').map(|e| &s[..e]))
+            .unwrap_or("");
         let mut shards: Vec<String> = Vec::new();
-        // Extract unique safe shard filenames matching `model-*.safetensors`
-        for token in index_text.split('"') {
+        // Extract unique safe shard filenames strictly from `"weight_map"`
+        for token in weight_map_slice.split('"') {
             if is_safe_shard_filename(token) && !shards.iter().any(|s| s == token) {
                 shards.push(token.to_string());
             }

@@ -18,10 +18,15 @@ pub struct CpuResidentEngine {
     prefill_chunk: usize,
     yield_ms: u64,
     rng_state: u64,
+    /// Planning/telemetry cache for sparse MoE expert residency (not yet hooked into `forward_token`).
     pub moe_cache: crate::moe_cache::MoeExpertCache,
+    /// Records opt-in TurboQuant KV preference (CPU `CpuLayer` currently stores FP16/BF16 KV).
     pub use_turbo_kv: bool,
+    /// True when the loaded architecture matches a native ternary (BitNet 1.58b) model.
     pub is_native_ternary: bool,
+    /// Advisory SSD/flash cold-layer streaming plan when model exceeds hot RAM budget.
     pub cold_stream_plan: Option<crate::flash_stream::NeuronBundlePlan>,
+    has_linear_attention: bool,
 }
 
 impl CpuResidentEngine {
@@ -55,9 +60,10 @@ impl CpuResidentEngine {
         });
         let is_native_ternary = loader
             .metadata()
-            .quantization_method
-            .as_deref()
-            .is_some_and(crate::bitnet_158::is_native_ternary_arch);
+            .architectures
+            .iter()
+            .any(|a| crate::bitnet_158::is_native_ternary_arch(a))
+            || crate::bitnet_158::is_native_ternary_arch(&loader.metadata().model_type);
         let total_model_bytes: usize = entries
             .iter()
             .map(|e| loader.weights_slice(&e.name).map(|b| b.len()).unwrap_or(0))
@@ -177,11 +183,20 @@ impl CpuResidentEngine {
             use_turbo_kv: false,
             is_native_ternary,
             cold_stream_plan,
+            has_linear_attention: loader.metadata().has_linear_attention,
         })
     }
 
     /// Enables or disables opt-in `Fast-TurboQuant` FWHT KV rotation over `k8v4`.
     pub fn set_turbo_kv(&mut self, enabled: bool) {
+        if enabled && !self.use_turbo_kv {
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Warn,
+                "oktin-core",
+                "turbo_kv_cpu_unwired",
+                "TurboQuant KV rotation is not yet wired into CpuLayer attention; keeping standard KV cache on CPU."
+            );
+        }
         self.use_turbo_kv = enabled;
     }
 
@@ -599,25 +614,36 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
         }
     }
 
-    fn supported_capabilities(&self) -> &'static [oktin_protocol::ModelCapability] {
-        &[
+    fn supported_capabilities(&self) -> Vec<oktin_protocol::ModelCapability> {
+        let mut caps = vec![
             oktin_protocol::ModelCapability::TextGeneration,
             oktin_protocol::ModelCapability::Embedding,
-            oktin_protocol::ModelCapability::Rerank,
-            oktin_protocol::ModelCapability::Classification,
-            oktin_protocol::ModelCapability::HybridLinear,
-        ]
+        ];
+        if self.score_head.is_some() {
+            caps.push(oktin_protocol::ModelCapability::Rerank);
+            caps.push(oktin_protocol::ModelCapability::Classification);
+        }
+        if self.has_linear_attention {
+            caps.push(oktin_protocol::ModelCapability::HybridLinear);
+        }
+        caps
     }
 
     fn forward_hidden(
         &mut self,
         tokens: &[u32],
-        _causal: bool,
+        causal: bool,
     ) -> Result<(Vec<f32>, usize, usize), oktin_protocol::EngineError> {
         if tokens.is_empty() {
             return Err(oktin_protocol::EngineError::new(
                 "empty_prompt",
                 "forward_hidden requires at least 1 token",
+            ));
+        }
+        if !causal {
+            return Err(oktin_protocol::EngineError::new(
+                "bidirectional_unsupported",
+                "CpuResidentEngine layers only execute causal attention",
             ));
         }
         let hidden = self.forward_hidden_all(tokens);

@@ -380,7 +380,7 @@ pub fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     None
 }
 
-/// Extracts a JSON array of strings for `key` (supports escaped quotes and unicode).
+/// Extracts a JSON array of strings for `key` (supports escaped quotes, `\b`, `\f`, and `\uXXXX`).
 pub fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
     let pattern = format!("\"{key}\"");
     let mut out = Vec::new();
@@ -398,36 +398,11 @@ pub fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
                     return out;
                 }
                 if let Some(body) = rest.strip_prefix('"') {
-                    let mut s = String::new();
-                    let mut chars = body.char_indices();
-                    let mut closed_at = None;
-                    while let Some((idx, ch)) = chars.next() {
-                        match ch {
-                            '"' => {
-                                closed_at = Some(idx + 1);
-                                break;
-                            }
-                            '\\' => {
-                                if let Some((_, esc)) = chars.next() {
-                                    match esc {
-                                        '"' => s.push('"'),
-                                        '\\' => s.push('\\'),
-                                        '/' => s.push('/'),
-                                        'n' => s.push('\n'),
-                                        'r' => s.push('\r'),
-                                        't' => s.push('\t'),
-                                        other => s.push(other),
-                                    }
-                                }
-                            }
-                            c => s.push(c),
-                        }
-                    }
-                    out.push(s);
-                    let Some(next) = closed_at else {
+                    let Some((s, consumed)) = parse_json_string_body_with_len(body) else {
                         return out;
                     };
-                    rest = body[next..].trim_start();
+                    out.push(s);
+                    rest = body[consumed..].trim_start();
                     if let Some(after_comma) = rest.strip_prefix(',') {
                         rest = after_comma;
                     } else {
@@ -792,23 +767,28 @@ impl IpcClient {
 /// Maximum allowed NDJSON IPC frame size (32 MiB) to prevent unbounded memory allocation.
 pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
-fn read_bounded_ipc_line<R: BufRead>(
+pub fn read_bounded_ipc_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>, IpcError> {
-    let mut buf = String::new();
-    let bytes = io::Read::take(reader, max_bytes as u64 + 1).read_line(&mut buf)?;
+    let mut raw = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(2);
+    let bytes = io::Read::take(reader, limit).read_until(b'\n', &mut raw)?;
     if bytes == 0 {
         return Ok(None);
     }
-    if bytes > max_bytes {
+    while matches!(raw.last(), Some(b'\n' | b'\r')) {
+        raw.pop();
+    }
+    if raw.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "IPC frame exceeds maximum allowed size",
         )
         .into());
     }
-    Ok(Some(buf.trim_end_matches(['\r', '\n']).to_string()))
+    let line = String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(line))
 }
 
 pub fn escape_json(input: &str) -> String {
@@ -849,13 +829,17 @@ pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
 }
 
 fn parse_json_string_body(s: &str) -> Option<String> {
+    parse_json_string_body_with_len(s).map(|(out, _)| out)
+}
+
+fn parse_json_string_body_with_len(s: &str) -> Option<(String, usize)> {
     let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
+    let mut chars = s.char_indices();
+    while let Some((idx, ch)) = chars.next() {
         match ch {
-            '"' => return Some(out),
+            '"' => return Some((out, idx + 1)),
             '\\' => {
-                let esc = chars.next()?;
+                let (_, esc) = chars.next()?;
                 match esc {
                     '"' => out.push('"'),
                     '\\' => out.push('\\'),
@@ -866,12 +850,28 @@ fn parse_json_string_body(s: &str) -> Option<String> {
                     'b' => out.push('\u{0008}'),
                     'f' => out.push('\u{000c}'),
                     'u' => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        if hex.len() != 4 {
-                            return None;
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            hex.push(chars.next()?.1);
                         }
                         let code = u32::from_str_radix(&hex, 16).ok()?;
-                        out.push(char::from_u32(code)?);
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if chars.next()?.1 != '\\' || chars.next()?.1 != 'u' {
+                                return None;
+                            }
+                            let mut low_hex = String::with_capacity(4);
+                            for _ in 0..4 {
+                                low_hex.push(chars.next()?.1);
+                            }
+                            let low = u32::from_str_radix(&low_hex, 16).ok()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            out.push(char::from_u32(combined)?);
+                        } else {
+                            out.push(char::from_u32(code)?);
+                        }
                     }
                     other => out.push(other),
                 }

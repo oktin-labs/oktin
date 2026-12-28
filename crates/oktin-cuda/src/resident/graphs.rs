@@ -8,6 +8,25 @@ use crate::CudaError;
 use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
+struct CaptureGuard(*mut c_void, bool);
+
+#[cfg(feature = "cuda")]
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        if self.1 {
+            let mut g: *mut c_void = std::ptr::null_mut();
+            let mut e: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                let _ = oktin_cuda_graph_end_and_instantiate(self.0, &mut g, &mut e);
+                if !g.is_null() || !e.is_null() {
+                    let _ = oktin_cuda_graph_destroy(g, e);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
     /// Pre-captures CUDA Graphs at model load time so the very first user request incurs zero
     /// graph-instantiation latency.
@@ -53,6 +72,7 @@ impl ResidentCudaEngine {
             }
             oktin_cuda_set_active_stream(self.decode_stream);
             chk(oktin_cuda_graph_begin_capture(self.decode_stream))?;
+            let mut capture_guard = CaptureGuard(self.decode_stream, true);
 
             match self.embed_w {
                 DeviceWeight::Bf16(ref b) => chk(oktin_embed_lookup_bf16_g(
@@ -697,6 +717,7 @@ impl ResidentCudaEngine {
                     self.d_argmax_idxs.as_ptr() as *mut u32,
                     self.d_tok_out.as_ptr() as *mut u32,
                 ))?;
+                capture_guard.1 = false;
                 chk(oktin_cuda_graph_end_and_instantiate(
                     self.decode_stream,
                     &mut self.cuda_graph,
@@ -710,6 +731,7 @@ impl ResidentCudaEngine {
                         cfg.hidden as i32,
                     ))?;
                 }
+                capture_guard.1 = false;
                 chk(oktin_cuda_graph_end_and_instantiate(
                     self.decode_stream,
                     &mut self.cuda_graph_kv,
@@ -738,6 +760,7 @@ impl ResidentCudaEngine {
             }
             oktin_cuda_set_active_stream(self.decode_stream);
             chk(oktin_cuda_graph_begin_capture(self.decode_stream))?;
+            let mut capture_guard = CaptureGuard(self.decode_stream, true);
             chk(oktin_residual_add_rmsnorm(
                 self.d_hidden.as_f32_ptr(),
                 std::ptr::null(),
@@ -800,6 +823,7 @@ impl ResidentCudaEngine {
                 self.d_argmax_idxs.as_ptr() as *mut u32,
                 self.d_tok_out.as_ptr() as *mut u32,
             ))?;
+            capture_guard.1 = false;
             chk(oktin_cuda_graph_end_and_instantiate(
                 self.decode_stream,
                 &mut self.cuda_graph_head,

@@ -351,8 +351,9 @@ pub fn pool_hidden_states(
             }
         }
         oktin_protocol::PoolingMode::WeightedMean => {
-            let weight_sum = (seq_len * (seq_len + 1)) as f32 * 0.5;
-            let inv = 1.0 / weight_sum.max(1e-12);
+            let n = seq_len as f64;
+            let weight_sum = n * (n + 1.0) * 0.5;
+            let inv = (1.0 / weight_sum.max(1e-12)) as f32;
             for t in 0..seq_len {
                 let w = (t + 1) as f32;
                 let row = &hidden[t * hidden_dim..(t + 1) * hidden_dim];

@@ -319,13 +319,30 @@ impl SafeTensorsLoader {
                     });
                 }
 
+                let byte_len = rel_end - rel_start;
+                if let Some(elem_count) =
+                    shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    && let Some(expected_bytes) = elem_count.checked_mul(dtype.element_size())
+                    && dtype.element_size() > 0
+                    && byte_len != expected_bytes
+                {
+                    return Err(LoaderError::InvalidFormat(format!(
+                        "'{name}' byte length mismatch: got {byte_len}, expected {expected_bytes}"
+                    )));
+                }
+                if entry_index.contains_key(name.as_str()) {
+                    return Err(LoaderError::InvalidFormat(format!(
+                        "duplicate tensor name '{name}' across shards"
+                    )));
+                }
+
                 let entry_idx = entries.len();
                 entries.push(TensorEntry {
                     name: name.clone(),
                     dtype,
                     shape,
                     data_offset: (data_base + rel_start) as u64,
-                    byte_len: rel_end - rel_start,
+                    byte_len,
                     quant_meta: None,
                 });
                 entry_index.insert(name.clone(), (shard_idx, entry_idx));
@@ -344,9 +361,9 @@ impl SafeTensorsLoader {
             && let Some(parent) = first_shard.parent()
         {
             let config_path = parent.join("config.json");
-            if let Ok(cfg_text) = fs::read_to_string(config_path)
-                && let Ok(cfg_val) = parse_json(&cfg_text)
-            {
+            if config_path.exists() {
+                let cfg_text = fs::read_to_string(&config_path).map_err(LoaderError::Io)?;
+                let cfg_val = parse_json(&cfg_text).map_err(LoaderError::InvalidFormat)?;
                 let detected = detect_config_capabilities(&cfg_val)?;
                 if let JsonValue::Object(cfg) = cfg_val {
                     let text_cfg = cfg.get("text_config").and_then(JsonValue::as_object);

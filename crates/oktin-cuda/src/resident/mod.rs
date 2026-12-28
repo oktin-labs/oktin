@@ -130,6 +130,7 @@ impl Drop for ResidentCudaEngine {
                 self.pinned_tok_out = std::ptr::null_mut();
             }
             if !self.decode_stream.is_null() {
+                oktin_cuda_set_active_stream(std::ptr::null_mut());
                 let _ = oktin_cuda_stream_destroy(self.decode_stream);
                 self.decode_stream = std::ptr::null_mut();
             }

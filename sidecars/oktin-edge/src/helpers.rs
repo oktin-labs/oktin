@@ -146,18 +146,123 @@ pub(crate) fn extract_prompt_from_messages(json: &str) -> String {
     if let Some(p) = extract_json_string(json, "prompt") {
         return p;
     }
-    // Reverse scan for last user message (handles both compact and spaced JSON, plus multipart text arrays)
-    let user_pos = json
-        .rfind("\"role\":\"user\"")
-        .or_else(|| json.rfind("\"role\": \"user\""));
-    if let Some(pos) = user_pos {
-        let slice = &json[pos..];
-        if let Some(content) = extract_json_string(slice, "content") {
-            return content;
+    // Parse top-level `"messages": [...]` to preserve multi-turn history and system instructions
+    // without matching `"messages"` inside string literals.
+    // Single user-only turn returns raw content so `dispatch.rs` applies the model's native template.
+    let mut turns: Vec<(String, String)> = Vec::new();
+    let msg_arr = {
+        let mut found = None;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut str_start: Option<usize> = None;
+        for (i, ch) in json.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                    if depth == 1
+                        && let Some(start) = str_start.take()
+                        && &json[start..i] == "messages"
+                    {
+                        let after_key = json[i + 1..].trim_start();
+                        if let Some(after_colon) = after_key.strip_prefix(':') {
+                            let arr = after_colon.trim_start();
+                            if arr.starts_with('[') {
+                                found = Some(arr);
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            match ch {
+                '"' => {
+                    in_str = true;
+                    if depth == 1 {
+                        str_start = Some(i + 1);
+                    }
+                }
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
         }
-        if let Some(text) = extract_json_string(slice, "text") {
-            return text;
+        found
+    };
+    if let Some(arr) = msg_arr {
+        {
+            {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut esc = false;
+                let mut obj_start: Option<usize> = None;
+                for (i, ch) in arr.char_indices() {
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if ch == '\\' {
+                            esc = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' => in_str = true,
+                        '{' => {
+                            if depth == 1 {
+                                obj_start = Some(i);
+                            }
+                            depth += 1;
+                        }
+                        '}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 1
+                                && let Some(start) = obj_start.take()
+                            {
+                                let obj = &arr[start..=i];
+                                let role = extract_json_string(obj, "role")
+                                    .unwrap_or_else(|| "user".to_string());
+                                let content = extract_json_string(obj, "content")
+                                    .or_else(|| extract_json_string(obj, "text"))
+                                    .unwrap_or_default();
+                                if !content.is_empty() {
+                                    turns.push((role, content));
+                                }
+                            }
+                        }
+                        '[' => depth += 1,
+                        ']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
+    }
+    if turns.len() == 1 && turns[0].0.eq_ignore_ascii_case("user") {
+        return turns.remove(0).1;
+    }
+    if !turns.is_empty() {
+        let mut out = String::new();
+        for (role, content) in turns {
+            out.push_str("<|im_start|>");
+            out.push_str(&role);
+            out.push('\n');
+            out.push_str(&content);
+            out.push_str("<|im_end|>\n");
+        }
+        out.push_str("<|im_start|>assistant\n");
+        return out;
     }
     // Fallback: last text or content field anywhere in the payload
     extract_json_string(json, "content")
@@ -226,7 +331,7 @@ pub(crate) fn parse_num_field(json: &str, key: &str) -> Option<String> {
     let rest = json[pos + pattern.len()..].trim_start();
     let num_str: String = rest
         .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .take_while(|c| c.is_ascii_digit() || matches!(*c, '.' | '-' | '+' | 'e' | 'E'))
         .collect();
     if num_str.is_empty() {
         None

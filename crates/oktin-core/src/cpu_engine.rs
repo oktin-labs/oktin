@@ -504,8 +504,9 @@ impl HostWeight {
             }
             _ => {}
         }
+        let need = out_dim.saturating_mul(in_dim).saturating_mul(2);
         Self::Bf16 {
-            data: raw[..out_dim * in_dim * 2].to_vec(),
+            data: raw.get(..need).unwrap_or(raw).to_vec(),
             out_dim,
             in_dim,
         }
@@ -707,16 +708,25 @@ impl HostWeight {
                     if let Self::Q4(m) = self
                         && has_avx512_vnni()
                     {
-                        while i + 4 <= rows_in_chunk {
-                            for (j, x) in xs.iter().enumerate() {
-                                let mut tmp4 = [0.0f32; 4];
-                                // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`.
-                                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp4) };
-                                for (k, &v) in tmp4.iter().enumerate() {
-                                    chunk[(i + k) * t + j] = v;
+                        let gpr = m.in_dim / Q4_GROUP_SIZE;
+                        let all_prep_ok = xs.iter().all(|x| {
+                            x.q8_eo.len() >= m.in_dim
+                                && x.q8_scales.len() >= gpr
+                                && x.q8_bias.len() >= gpr
+                        });
+                        if all_prep_ok {
+                            while i + 4 <= rows_in_chunk {
+                                for (j, x) in xs.iter().enumerate() {
+                                    let mut tmp4 = [0.0f32; 4];
+                                    // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`;
+                                    // Q8 input buffer lengths checked above.
+                                    unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp4) };
+                                    for (k, &v) in tmp4.iter().enumerate() {
+                                        chunk[(i + k) * t + j] = v;
+                                    }
                                 }
+                                i += 4;
                             }
-                            i += 4;
                         }
                     }
                     while i < rows_in_chunk {
@@ -1248,10 +1258,29 @@ impl CpuLayer {
             let hd = meta.head_dim.unwrap_or_else(|| (hidden / nh.max(1)).max(1));
             let qd = nh * hd;
             let kvd = nkv * hd;
-            let row_b = hidden * 2;
-            let q_slice = &bf16[0..qd * row_b];
-            let k_slice = &bf16[qd * row_b..(qd + kvd) * row_b];
-            let v_slice = &bf16[(qd + kvd) * row_b..(qd + 2 * kvd) * row_b];
+            let row_b = hidden
+                .checked_mul(2)
+                .ok_or_else(|| "hidden*2 overflow".to_string())?;
+            let q_end = qd
+                .checked_mul(row_b)
+                .ok_or_else(|| "qkv q_end overflow".to_string())?;
+            let k_end = qd
+                .checked_add(kvd)
+                .and_then(|s| s.checked_mul(row_b))
+                .ok_or_else(|| "qkv k_end overflow".to_string())?;
+            let v_end = qd
+                .checked_add(kvd.saturating_mul(2))
+                .and_then(|s| s.checked_mul(row_b))
+                .ok_or_else(|| "qkv v_end overflow".to_string())?;
+            if bf16.len() < v_end {
+                return Err(format!(
+                    "fused qkv_proj {name} too short: got {} bytes, need {v_end}",
+                    bf16.len()
+                ));
+            }
+            let q_slice = &bf16[0..q_end];
+            let k_slice = &bf16[q_end..k_end];
+            let v_slice = &bf16[k_end..v_end];
             let q_t = policy.resolve_tensor(
                 &format!("{layer_base}self_attn.q_proj.weight"),
                 total_layers,
@@ -1266,10 +1295,17 @@ impl CpuLayer {
             );
             let qkv_b = vec_opt("self_attn.qkv_proj.bias")?;
             let (qb, kb, vb) = if let Some(b) = qkv_b {
+                let total_b = qd + 2 * kvd;
+                if b.len() < total_b {
+                    return Err(format!(
+                        "fused qkv_proj.bias too short: got {}, need {total_b}",
+                        b.len()
+                    ));
+                }
                 (
                     Some(b[0..qd].to_vec()),
                     Some(b[qd..qd + kvd].to_vec()),
-                    Some(b[qd + kvd..qd + 2 * kvd].to_vec()),
+                    Some(b[qd + kvd..total_b].to_vec()),
                 )
             } else {
                 (None, None, None)
@@ -1313,7 +1349,19 @@ impl CpuLayer {
                 _ => return Err(format!("invalid gate_up_proj shape in {name}")),
             };
             let id = total_rows / 2;
-            let mid = id * in_dim * 2;
+            let mid = id
+                .checked_mul(in_dim)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| format!("gate_up_proj size overflow in {name}"))?;
+            let total_b = mid
+                .checked_mul(2)
+                .ok_or_else(|| format!("gate_up_proj total overflow in {name}"))?;
+            if bf16.len() < total_b {
+                return Err(format!(
+                    "fused gate_up_proj {name} too short: got {} bytes, need {total_b}",
+                    bf16.len()
+                ));
+            }
             let gt =
                 policy.resolve_tensor(&format!("{layer_base}mlp.gate_proj.weight"), total_layers);
             let ut =
@@ -1321,7 +1369,7 @@ impl CpuLayer {
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             (
                 HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt),
-                HostWeight::from_bf16_with_tier(&bf16[mid..], id, in_dim, ut),
+                HostWeight::from_bf16_with_tier(&bf16[mid..total_b], id, in_dim, ut),
                 weight("mlp.down_proj.weight")?,
                 None,
             )
@@ -1669,7 +1717,10 @@ impl CpuLayer {
         if let Some(ref moe_block) = self.moe {
             for row in hidden.chunks_exact_mut(h) {
                 let normed_row = rmsnorm(row, mlp_norm, cfg.rms_eps);
-                let (e_out, _active) = moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
+                let (mut e_out, _active) = moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
+                if let Some(ref pfn) = self.post_ffn_norm {
+                    rmsnorm_inplace(&mut e_out, pfn, cfg.rms_eps);
+                }
                 for (x, p) in row.iter_mut().zip(&e_out) {
                     *x += p;
                 }

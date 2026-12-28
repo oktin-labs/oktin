@@ -749,11 +749,28 @@ fn handle_http_connection(
                     }
                     Some("done") => {
                         for ev_item in parser.finish() {
-                            if let oktin_protocol::structured::ParsedEvent::Content(c) = ev_item {
-                                let ev = format!(
-                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
-                                    oktin_ipc::escape_json(&c)
-                                );
+                            let ev = match ev_item {
+                                oktin_protocol::structured::ParsedEvent::Content(c) => {
+                                    Some(format!(
+                                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                                        oktin_ipc::escape_json(&c)
+                                    ))
+                                }
+                                oktin_protocol::structured::ParsedEvent::Reasoning(r) => {
+                                    Some(format!(
+                                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}\n\n",
+                                        oktin_ipc::escape_json(&r)
+                                    ))
+                                }
+                                oktin_protocol::structured::ParsedEvent::ToolCall {
+                                    arguments,
+                                    ..
+                                } => Some(format!(
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}\n\n",
+                                    oktin_ipc::escape_json(&arguments)
+                                )),
+                            };
+                            if let Some(ev) = ev {
                                 let _ = stream.write_all(ev.as_bytes());
                             }
                         }
@@ -835,9 +852,20 @@ fn handle_http_connection(
                 return Ok(());
             }
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
+            let mut msg_parser = oktin_protocol::structured::StructuredStreamParser::new();
+            let mut visible_text = String::new();
+            for ev_item in msg_parser
+                .push(&full_text)
+                .into_iter()
+                .chain(msg_parser.finish())
+            {
+                if let oktin_protocol::structured::ParsedEvent::Content(c) = ev_item {
+                    visible_text.push_str(&c);
+                }
+            }
             let resp_json = format!(
                 "{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok}}}}}",
-                oktin_ipc::escape_json(&full_text)
+                oktin_ipc::escape_json(&visible_text)
             );
             write_http_response(
                 &mut stream,
@@ -925,9 +953,39 @@ fn handle_http_connection(
         let mut models_json = "[]".to_string();
         if let Ok(Some(line)) = ipc.read_line()
             && let Some(idx) = line.find("\"models\":[")
-            && let Some(end) = line.rfind(']')
         {
-            models_json = line[idx + 9..=end].to_string();
+            let arr_start = idx + 9;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut arr_end = None;
+            for (rel, ch) in line[arr_start..].char_indices() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            arr_end = Some(arr_start + rel);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = arr_end {
+                models_json = line[arr_start..=end].to_string();
+            }
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -945,7 +1003,7 @@ fn handle_http_connection(
             .unwrap_or_default();
         let body = format!(
             "{{\"tenant_id\":\"{}\",\"total_requests\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"output_tokens\":{},\"billed_usd\":{:.6}}}",
-            tenant.tenant_id,
+            oktin_ipc::escape_json(&tenant.tenant_id),
             usage.total_requests,
             usage.prompt_tokens,
             usage.cached_tokens,
@@ -974,13 +1032,12 @@ fn handle_http_connection(
         let body_str = String::from_utf8_lossy(&body_bytes);
 
         let model = extract_json_string(&body_str, "model");
-        let is_stream =
-            body_str.contains("\"stream\":true") || body_str.contains("\"stream\": true");
+        let is_stream = oktin_ipc::extract_json_bool(&body_str, "stream").unwrap_or(false);
         let parse_reasoning = extract_json_string(&body_str, "reasoning_format")
             .map(|v| !v.eq_ignore_ascii_case("none"))
             .unwrap_or(true);
-        let parse_tool_calls = !(body_str.contains("\"parse_tool_calls\":false")
-            || body_str.contains("\"parse_tool_calls\": false"));
+        let parse_tool_calls =
+            oktin_ipc::extract_json_bool(&body_str, "parse_tool_calls").unwrap_or(true);
         let prompt = extract_prompt_from_messages(&body_str);
 
         if prompt.is_empty() {
@@ -1424,10 +1481,19 @@ fn handle_http_connection(
                 return Ok(());
             };
             if line.contains("\"ok\":false") {
+                let code = extract_json_string(&line, "code").unwrap_or_default();
+                let (status, status_text) =
+                    if code.starts_with("missing_") || code == "invalid_request" {
+                        (400, "Bad Request")
+                    } else if code.contains("unsupported") || code == "feature_disabled" {
+                        (501, "Not Implemented")
+                    } else {
+                        (502, "Bad Gateway")
+                    };
                 write_http_response(
                     &mut stream,
-                    502,
-                    "Bad Gateway",
+                    status,
+                    status_text,
                     "application/json",
                     line.as_bytes(),
                 )?;
@@ -1686,15 +1752,17 @@ fn handle_http_connection(
         let resp_line = ipc.read_line().ok().flatten().unwrap_or_else(|| {
             "{\"ok\":false,\"error\":{\"message\":\"no reply from daemon\"}}".to_string()
         });
-        let status = if resp_line.contains("\"ok\":false") {
-            501
+        let (status, status_text) = if resp_line.contains("\"ok\":false") {
+            let code = extract_json_string(&resp_line, "code").unwrap_or_default();
+            if code.starts_with("missing_") || code == "invalid_request" {
+                (400, "Bad Request")
+            } else if code.contains("unsupported") || code == "feature_disabled" {
+                (501, "Not Implemented")
+            } else {
+                (502, "Bad Gateway")
+            }
         } else {
-            200
-        };
-        let status_text = if status == 200 {
-            "OK"
-        } else {
-            "Not Implemented"
+            (200, "OK")
         };
         write_http_response(
             &mut stream,

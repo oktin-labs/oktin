@@ -213,7 +213,7 @@ pub fn cmd_bench(
                 let device_path = oktin_daemon::daemon_device_path(&socket_path);
                 oktin_daemon::read_sidecar_bounded(&device_path, 64)
                     .and_then(|s| oktin_daemon::normalize_device_label(&s))
-                    .map(|active| active == req_dev)
+                    .map(|active| active == req_dev || (req_dev == "gpu" && active == "hybrid"))
                     .unwrap_or(false)
             }
         };

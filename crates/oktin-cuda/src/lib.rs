@@ -234,7 +234,8 @@ impl CudaDeviceInfo {
                 for dev in 0..count {
                     let mut free_b: usize = 0;
                     let mut total_b: usize = 0;
-                    let _ = unsafe { ffi::oktin_cuda_mem_info(&mut free_b, &mut total_b) };
+                    let _ =
+                        unsafe { ffi::oktin_cuda_mem_info_device(dev, &mut free_b, &mut total_b) };
                     let smi = smi_list.get(dev as usize);
                     let name = smi
                         .map(|s| s.0.clone())
@@ -462,7 +463,11 @@ mod ffi {
     unsafe extern "C" {
         pub fn oktin_cuda_device_count() -> i32;
         pub fn oktin_cuda_enable_blocking_sync() -> i32;
-        pub fn oktin_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        pub fn oktin_cuda_mem_info_device(
+            dev: i32,
+            free_bytes: *mut usize,
+            total_bytes: *mut usize,
+        ) -> i32;
         pub fn oktin_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn oktin_cuda_synchronize() -> i32;
         pub fn oktin_cuda_reset_device() -> i32;

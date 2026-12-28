@@ -64,6 +64,16 @@ impl TensorDtype {
             _ => None,
         }
     }
+
+    /// Exact byte width per tensor shape element for SafeTensors validation, or `0` if variable-packed.
+    pub fn element_size(self) -> usize {
+        match self {
+            Self::F32 | Self::Int4Awq | Self::Int4Gptq => 4,
+            Self::F16 | Self::BF16 => 2,
+            Self::Q8_0 | Self::Q4_0 => 1,
+            Self::MlxQ4 => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

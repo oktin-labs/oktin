@@ -39,7 +39,8 @@ struct SchedulerState {
     total_admitted: u64,
     total_completed: u64,
     total_rejected: u64,
-    queue: VecDeque<BatchTicket>,
+    next_ticket_seq: u64,
+    queue: VecDeque<(u64, BatchTicket)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +78,9 @@ impl BatchScheduler {
             st.total_rejected += 1;
             return Err("scheduler queue full (429 backpressure)");
         }
-        st.queue.push_back(ticket);
+        let seq = st.next_ticket_seq;
+        st.next_ticket_seq = st.next_ticket_seq.wrapping_add(1);
+        st.queue.push_back((seq, ticket));
         Ok(())
     }
 
@@ -88,20 +91,25 @@ impl BatchScheduler {
             st.total_rejected += 1;
             return Err("scheduler queue full (429 backpressure)");
         }
-        st.queue.push_back(ticket);
-        let my_id = st
-            .queue
-            .back()
-            .map(|t| t.request_id.clone())
-            .unwrap_or_default();
+        let my_seq = st.next_ticket_seq;
+        st.next_ticket_seq = st.next_ticket_seq.wrapping_add(1);
+        st.queue.push_back((my_seq, ticket));
         loop {
-            let is_head = st.queue.front().is_some_and(|t| t.request_id == my_id);
+            // If an external `admit_next_batch()` already popped our ticket, fail cleanly
+            // instead of blocking forever.
+            if !st.queue.iter().any(|(seq, _)| *seq == my_seq) {
+                return Err("scheduler ticket already consumed by admit_next_batch");
+            }
+            let is_head = st.queue.front().is_some_and(|(seq, _)| *seq == my_seq);
             if is_head
                 && st.active_slots < st.max_batch_size
-                && let Some(t) = st.queue.pop_front()
+                && let Some((_, t)) = st.queue.pop_front()
             {
                 st.active_slots += 1;
                 st.total_admitted += 1;
+                if st.active_slots < st.max_batch_size && !st.queue.is_empty() {
+                    self.inner.1.notify_all();
+                }
                 return Ok(ActiveSlotGuard {
                     inner: Arc::clone(&self.inner),
                     ticket: t,
@@ -116,7 +124,7 @@ impl BatchScheduler {
         let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut guards = Vec::new();
         while st.active_slots < st.max_batch_size {
-            let Some(ticket) = st.queue.pop_front() else {
+            let Some((_, ticket)) = st.queue.pop_front() else {
                 break;
             };
             st.active_slots += 1;
@@ -126,6 +134,7 @@ impl BatchScheduler {
                 ticket,
             });
         }
+        self.inner.1.notify_all();
         guards
     }
 

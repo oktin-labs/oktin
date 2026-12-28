@@ -295,7 +295,9 @@ impl Q4CacheWriter {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp_path = path.with_extension(format!("oktin.{}.tmp", std::process::id()));
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("oktin.{}.{nonce}.tmp", std::process::id()));
         let file = File::create(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
         writer.write_all(&[0u8; Q4_CACHE_HEADER_SIZE])?;
@@ -584,10 +586,11 @@ mod tests {
 
         // Unfinished streaming writer removes its temp file on drop
         let aborted_path = dir.join("aborted.oktin");
-        let tmp_path = aborted_path.with_extension(format!("oktin.{}.tmp", std::process::id()));
+        let tmp_path;
         {
             let mut w = Q4CacheWriter::create(&aborted_path, fp, Q4CacheMetadata::default())
                 .expect("create streaming writer");
+            tmp_path = w.tmp_path.clone();
             w.write_entry(&entries[0]).expect("write streaming entry");
             assert!(tmp_path.exists());
         }

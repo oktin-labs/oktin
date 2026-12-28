@@ -13,7 +13,7 @@ use oktin_protocol::{LogLevel, RunReceipt, ZdrMode, ZdrPolicy, oktin_log};
 use oktin_scheduler::{BatchScheduler, BatchTicket};
 use oktin_tokenizer::BpeTokenizer;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -359,8 +359,10 @@ pub fn read_sidecar_bounded(path: &Path, max_bytes: usize) -> Option<String> {
 
 /// Atomically writes a small private sidecar file (`0600` on Unix) without following symlinks.
 pub fn write_sidecar_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    static SIDECAR_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = SIDECAR_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    tmp_os.push(format!(".tmp.{}.{nonce}", std::process::id()));
     let tmp_path = std::path::PathBuf::from(tmp_os);
     let _ = std::fs::remove_file(&tmp_path);
 
@@ -402,13 +404,10 @@ pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
     };
     let mut reader = BufReader::new(stream);
     let writer = Arc::new(Mutex::new(writer_stream));
-    let mut line = String::new();
-
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {
+        match oktin_ipc::read_bounded_ipc_line(&mut reader, oktin_ipc::MAX_IPC_FRAME_BYTES) {
+            Ok(None) => break, // EOF
+            Ok(Some(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
