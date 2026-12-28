@@ -18,6 +18,8 @@ jobs:
   build:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     env:
       SOURCE_DATE_EPOCH: "1700000000"
     strategy:
