@@ -28,6 +28,28 @@ extern "C" int oktin_hip_mem_info(size_t* free_bytes, size_t* total_bytes) {
     return (int)hipMemGetInfo(free_bytes, total_bytes);
 }
 
+static void oktin_copy_cstr(char* dst, size_t cap, const char* src) {
+    if (cap == 0) return;
+    size_t i = 0;
+    for (; i + 1 < cap && src[i] != '\0'; ++i) {
+        dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+// Device 0 honors HIP_VISIBLE_DEVICES; rocminfo ignores it and always reports the first gfx agent.
+extern "C" int oktin_hip_device_info(char* name_buf, size_t name_cap, char* arch_buf, size_t arch_cap, size_t* total_global_mem) {
+    hipDeviceProp_t prop;
+    hipError_t err = hipGetDeviceProperties(&prop, 0);
+    if (err != hipSuccess) return (int)err;
+    oktin_copy_cstr(name_buf, name_cap, prop.name);
+    oktin_copy_cstr(arch_buf, arch_cap, prop.gcnArchName);
+    if (total_global_mem != nullptr) {
+        *total_global_mem = prop.totalGlobalMem;
+    }
+    return 0;
+}
+
 extern "C" int oktin_hip_malloc(void** dev_ptr, size_t bytes) {
     return (int)hipMalloc(dev_ptr, bytes == 0 ? 4 : bytes);
 }

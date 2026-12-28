@@ -41,6 +41,13 @@ mod ffi {
     unsafe extern "C" {
         pub fn oktin_hip_device_count() -> i32;
         pub fn oktin_hip_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        pub fn oktin_hip_device_info(
+            name_buf: *mut i8,
+            name_cap: usize,
+            arch_buf: *mut i8,
+            arch_cap: usize,
+            total_global_mem: *mut usize,
+        ) -> i32;
         pub fn oktin_hip_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
         pub fn oktin_hip_free(dev_ptr: *mut c_void) -> i32;
         pub fn oktin_hip_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -73,6 +80,69 @@ pub fn device_count() -> usize {
     #[cfg(not(feature = "rocm"))]
     {
         0
+    }
+}
+
+/// `hipDeviceProp_t` carries no driver version, so callers get an explicit placeholder instead.
+#[cfg_attr(not(feature = "rocm"), allow(dead_code))]
+const DRIVER_VERSION_UNKNOWN: &str = "unknown";
+
+/// Only unit tests reference this helper without the `rocm` feature, so it would warn as dead code otherwise.
+#[cfg_attr(not(feature = "rocm"), allow(dead_code))]
+fn nul_terminated_to_string(buf: &[i8]) -> String {
+    // SAFETY: i8 and u8 have identical layout and alignment; the slice lives for the call.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+#[derive(Debug)]
+pub struct RocmDeviceInfo {
+    pub name: String,
+    pub gfx_arch: String,
+    pub total_vram_bytes: usize,
+    pub free_vram_bytes: usize,
+    pub driver_version: String,
+}
+
+pub fn device_info() -> Result<RocmDeviceInfo, RocmError> {
+    #[cfg(feature = "rocm")]
+    {
+        if device_count() == 0 {
+            return Err(RocmError::NoDeviceFound);
+        }
+        let mut name_buf = [0i8; 256];
+        let mut arch_buf = [0i8; 256];
+        let mut total_global = 0usize;
+        let rc = unsafe {
+            // SAFETY: the buffers are initialized, zeroed 256-byte allocations owned by this
+            // frame; caps match their lengths; total_global points to a valid usize.
+            ffi::oktin_hip_device_info(
+                name_buf.as_mut_ptr(),
+                name_buf.len(),
+                arch_buf.as_mut_ptr(),
+                arch_buf.len(),
+                &mut total_global,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let (total_vram_bytes, free_vram_bytes) = match mem_info() {
+            Ok((free, total)) => (total, free),
+            Err(_) => (total_global, 0),
+        };
+        Ok(RocmDeviceInfo {
+            name: nul_terminated_to_string(&name_buf),
+            gfx_arch: nul_terminated_to_string(&arch_buf),
+            total_vram_bytes,
+            free_vram_bytes,
+            driver_version: DRIVER_VERSION_UNKNOWN.to_string(),
+        })
+    }
+    #[cfg(not(feature = "rocm"))]
+    {
+        Err(RocmError::NotCompiledWithRocm)
     }
 }
 
@@ -504,8 +574,27 @@ mod tests {
         if !is_compiled() {
             assert_eq!(device_count(), 0);
             assert_eq!(mem_info().unwrap_err(), RocmError::NotCompiledWithRocm);
+            assert_eq!(device_info().unwrap_err(), RocmError::NotCompiledWithRocm);
         }
         assert!(backend_status_report().contains("ROCm/HIP"));
+    }
+
+    #[test]
+    fn test_nul_terminated_to_string_parses_prefix() {
+        fn as_i8(s: &[u8]) -> &[i8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const i8, s.len()) }
+        }
+        assert_eq!(
+            nul_terminated_to_string(as_i8(b"gfx1100\0garbage\0")),
+            "gfx1100"
+        );
+        assert_eq!(nul_terminated_to_string(as_i8(b"\0garbage")), "");
+        assert_eq!(nul_terminated_to_string(&[0]), "");
+        assert_eq!(
+            nul_terminated_to_string(as_i8(b"unterminated")),
+            "unterminated"
+        );
+        assert_eq!(nul_terminated_to_string(as_i8(b"")), "");
     }
 
     #[test]
@@ -533,6 +622,7 @@ mod tests {
             "oktin_hip_moe_route_gather",
             "oktin_hip_rep_penalty",
             "oktin_hip_argmax_sample",
+            "oktin_hip_device_info",
         ];
         for sym in required_symbols {
             assert!(

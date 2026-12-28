@@ -8,7 +8,7 @@ pub(crate) fn cmd_profile() {
 pub(crate) fn cmd_doctor() {
     let as_json = std::env::args().any(|a| a == "--json");
     let profile = HardwareProfile::detect();
-    let gpu = CudaDeviceInfo::detect();
+    let gpu = gpu_info_with_rocm_fallback();
     let vram = VramBudget::from_info(&gpu, 512);
     let models = discover_installed_models();
     let sock = default_socket_path();
@@ -194,6 +194,29 @@ pub(crate) fn cmd_doctor() {
     );
 }
 
+fn gpu_info_with_rocm_fallback() -> CudaDeviceInfo {
+    let cuda = CudaDeviceInfo::detect();
+    if cuda.available {
+        return cuda;
+    }
+    match oktin_rocm::device_info() {
+        Ok(rocm) => CudaDeviceInfo {
+            device_id: 0,
+            available: true,
+            name: rocm.name,
+            total_vram_mb: (rocm.total_vram_bytes / (1024 * 1024)) as u64,
+            free_vram_mb: (rocm.free_vram_bytes / (1024 * 1024)) as u64,
+            driver_version: rocm.driver_version,
+            compute_cap: rocm.gfx_arch,
+            // Tensor cores and dp4a are NVIDIA kernel capabilities, so they are never
+            // present on AMD hardware; classify_gpu_caps yields false for non-sm_ archs (AMD gfx*).
+            has_tensor_cores: false,
+            has_dp4a: false,
+        },
+        Err(_) => cuda,
+    }
+}
+
 pub(crate) fn recommended_run_tip(gpu_available: bool, usable_vram_mb: u64) -> &'static str {
     if gpu_available && usable_vram_mb >= 3000 {
         "oktin run <model> --device gpu --quant q4 (add --mode shared for zero-freeze laptop/desktop coexistence)"
@@ -346,6 +369,24 @@ mod tests {
         assert!(json.contains(
             "\"daemon\":{\"online\":false,\"socket\":\"/run/user/1000/oktin/oktin.sock\"}"
         ));
+    }
+
+    #[test]
+    fn rocm_fallback_is_noop_without_rocm_feature() {
+        if oktin_rocm::is_compiled() {
+            return;
+        }
+        let cuda = CudaDeviceInfo::detect();
+        let fallback = gpu_info_with_rocm_fallback();
+        assert_eq!(fallback.device_id, cuda.device_id);
+        assert_eq!(fallback.available, cuda.available);
+        assert_eq!(fallback.name, cuda.name);
+        assert_eq!(fallback.total_vram_mb, cuda.total_vram_mb);
+        assert_eq!(fallback.free_vram_mb, cuda.free_vram_mb);
+        assert_eq!(fallback.driver_version, cuda.driver_version);
+        assert_eq!(fallback.compute_cap, cuda.compute_cap);
+        assert_eq!(fallback.has_tensor_cores, cuda.has_tensor_cores);
+        assert_eq!(fallback.has_dp4a, cuda.has_dp4a);
     }
 
     #[test]
