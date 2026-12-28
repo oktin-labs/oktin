@@ -22,6 +22,7 @@ By itself, local inference already keeps your prompts off external servers. ZDR 
 ## Technical Guarantees
 
 - **Private local socket:** Resolved in order `OKTIN_SOCKET` → `$XDG_RUNTIME_DIR/oktin/oktin.sock` (`0700` dir) → private per-UID `$TMPDIR/oktin-<uid>/oktin.sock` (no hardcoded `/tmp/oktin.sock`). Directories are checked to reject symlinks, wrong owner UID, and open permissions (`mode & 0o077 == 0`). Socket files are bound `0600`.
+- **Gateway hardening (`oktin-edge`):** Refuses to bind non-loopback addresses (`0.0.0.0`/LAN) without an API key, wipes POST request bodies automatically on drop via `ZeroizeBuf`, and enforces `Origin:` CSRF checks in `--no-auth-loopback` mode.
 - **Safe structured logs (`oktin_protocol::oktin_log!`):** Writes sanitized `key=value` or JSON (`OKTIN_LOG_FORMAT=json`) to `stderr`, stripping `\r`, `\n`, and control characters (and escaping `< 0x20` in `escape_json`). Prompts, completions, API keys, token IDs, and raw request payloads are never logged at any level.
 
 ## How to Check Yourself
