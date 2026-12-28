@@ -1252,6 +1252,107 @@ impl CpuMoeBlock {
     }
 }
 
+/// CPU Gated DeltaNet (`Qwen3.5` / SSM) linear-attention layer with constant `O(1)` state.
+pub struct CpuLinearAttn {
+    pub in_proj_qkv: HostWeight,
+    pub conv1d_w: Vec<f32>,
+    pub conv1d_b: Option<Vec<f32>>,
+    pub out_proj: HostWeight,
+    pub a_log: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    pub state: crate::linear_attn::GatedDeltaNetState,
+    pub snapshot: Option<crate::linear_attn::GatedDeltaNetState>,
+}
+
+impl CpuLinearAttn {
+    pub fn memory_bytes(&self) -> usize {
+        self.in_proj_qkv.memory_bytes()
+            + self.out_proj.memory_bytes()
+            + (self.conv1d_w.len()
+                + self.conv1d_b.as_ref().map_or(0, Vec::len)
+                + self.a_log.len()
+                + self.dt_bias.len())
+                * 4
+            + self.state.memory_bytes()
+            + self
+                .snapshot
+                .as_ref()
+                .map_or(0, crate::linear_attn::GatedDeltaNetState::memory_bytes)
+    }
+
+    pub fn save_snapshot(&mut self) {
+        self.snapshot = Some(self.state.clone());
+    }
+
+    pub fn restore_snapshot(&mut self) -> bool {
+        if let Some(ref snap) = self.snapshot {
+            self.state = snap.clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.state.clear();
+        if let Some(ref mut snap) = self.snapshot {
+            snap.clear();
+        }
+        self.snapshot = None;
+    }
+
+    pub fn forward_tokens(&mut self, hidden: &mut [f32], t: usize, hidden_dim: usize) {
+        let cfg = self.state.cfg;
+        let qkv_dim = cfg.qkv_dim();
+        let conv_dim = cfg.conv_dim();
+        let nh = cfg.num_heads;
+        let mut conv_out = vec![0.0f32; conv_dim];
+        let mut attn_out = vec![0.0f32; qkv_dim];
+        let zeros_nh = vec![0.0f32; nh];
+        for j in 0..t {
+            let row = &mut hidden[j * hidden_dim..(j + 1) * hidden_dim];
+            let inp = [PreparedInput::new_for(
+                row.to_vec(),
+                self.in_proj_qkv.needs_q4_prep(),
+            )];
+            let mut qkv = vec![0.0f32; conv_dim];
+            self.in_proj_qkv.matmul(&inp, &mut qkv);
+            crate::linear_attn::causal_conv1d_silu_step(
+                &qkv,
+                &mut self.state.conv_state,
+                &self.conv1d_w,
+                self.conv1d_b.as_deref(),
+                conv_dim,
+                cfg.conv_kernel,
+                &mut conv_out,
+            );
+            let q = &conv_out[..qkv_dim];
+            let k = &conv_out[qkv_dim..2 * qkv_dim];
+            let v = &conv_out[2 * qkv_dim..3 * qkv_dim];
+            crate::linear_attn::deltanet_recurrent_step(
+                &mut self.state,
+                q,
+                k,
+                v,
+                &zeros_nh,
+                &zeros_nh,
+                &self.a_log,
+                &self.dt_bias,
+                &mut attn_out,
+            );
+            let o_inp = [PreparedInput::new_for(
+                attn_out.clone(),
+                self.out_proj.needs_q4_prep(),
+            )];
+            let mut proj = vec![0.0f32; hidden_dim];
+            self.out_proj.matmul(&o_inp, &mut proj);
+            for (dst, &pv) in row.iter_mut().zip(&proj) {
+                *dst += pv;
+            }
+        }
+    }
+}
+
 /// One transformer decoder or encoder layer resident in RAM, with its own KV cache.
 pub struct CpuLayer {
     pub in_norm: Vec<f32>,
@@ -1277,6 +1378,7 @@ pub struct CpuLayer {
     pub down_b: Option<Vec<f32>>,
     pub has_gate: bool,
     pub moe: Option<CpuMoeBlock>,
+    pub linear_attn: Option<CpuLinearAttn>,
     k_cache: Vec<u16>,
     v_cache: Vec<u16>,
     turbo_seed: u64,
@@ -1444,6 +1546,7 @@ impl CpuLayer {
                 down_b: vec_opt("output.dense.bias")?,
                 has_gate: false,
                 moe: None,
+                linear_attn: None,
                 k_cache: Vec::new(),
                 v_cache: Vec::new(),
                 turbo_seed: 0,
@@ -1700,6 +1803,7 @@ impl CpuLayer {
             down_b: None,
             has_gate: true,
             moe,
+            linear_attn: None,
             k_cache: Vec::new(),
             v_cache: Vec::new(),
             turbo_seed: 0,
@@ -1727,6 +1831,10 @@ impl CpuLayer {
         .map(|w| w.memory_bytes())
         .sum::<usize>()
             + self.moe.as_ref().map_or(0, CpuMoeBlock::memory_bytes)
+            + self
+                .linear_attn
+                .as_ref()
+                .map_or(0, CpuLinearAttn::memory_bytes)
     }
 
     pub fn set_zdr_strict(&mut self, strict: bool) {
@@ -1803,6 +1911,9 @@ impl CpuLayer {
         self.v_turbo.clear();
         self.k_turbo_scale.clear();
         self.v_turbo_scale.clear();
+        if let Some(ref mut gdn) = self.linear_attn {
+            gdn.clear();
+        }
     }
 
     pub fn clear_and_shrink(&mut self) {
@@ -1855,6 +1966,17 @@ impl CpuLayer {
     ) {
         let h = cfg.hidden;
         let t = hidden.len() / h;
+        if let Some(ref mut gdn) = self.linear_attn {
+            let mut normed = hidden.to_vec();
+            for row in normed.chunks_exact_mut(h) {
+                rmsnorm_inplace(row, &self.in_norm, cfg.rms_eps);
+            }
+            gdn.forward_tokens(&mut normed, t, h);
+            for (dst, &v) in hidden.iter_mut().zip(&normed) {
+                *dst = v;
+            }
+            return;
+        }
         let (qd, kvd, hd) = (cfg.q_dim, cfg.kv_dim, cfg.head_dim);
 
         let need_qkv_prep =
@@ -2500,6 +2622,7 @@ mod v014_arch_tests {
             down_b: None,
             has_gate: true,
             moe: None,
+            linear_attn: None,
             k_cache: Vec::new(),
             v_cache: Vec::new(),
             turbo_seed: 0,
@@ -2558,6 +2681,46 @@ mod v014_arch_tests {
             diff > 1e-3,
             "expected bidirectional diff > 1e-3, got {diff}"
         );
+    }
+
+    #[test]
+    fn test_gdn_constant_state_and_zeroize_clear() {
+        let gdn_cfg = crate::linear_attn::GatedDeltaNetConfig {
+            num_heads: 1,
+            head_dim: 4,
+            conv_kernel: 2,
+            rms_eps: 1e-5,
+        };
+        let qkv_w = HostWeight::Bf16 {
+            data: vec![0u8; 12 * 4 * 2],
+            out_dim: 12,
+            in_dim: 4,
+        };
+        let out_w = HostWeight::Bf16 {
+            data: vec![0u8; 4 * 4 * 2],
+            out_dim: 4,
+            in_dim: 4,
+        };
+        let mut gdn = CpuLinearAttn {
+            in_proj_qkv: qkv_w,
+            conv1d_w: vec![0.1; 12 * 2],
+            conv1d_b: None,
+            out_proj: out_w,
+            a_log: vec![0.0; 1],
+            dt_bias: vec![0.0; 1],
+            state: crate::linear_attn::GatedDeltaNetState::new(gdn_cfg),
+            snapshot: None,
+        };
+        let b0 = gdn.memory_bytes();
+        let mut hidden = vec![1.0, 2.0, 3.0, 4.0, 0.5, -0.5, 1.5, -1.5];
+        gdn.forward_tokens(&mut hidden, 2, 4);
+        assert_eq!(gdn.memory_bytes(), b0);
+        gdn.save_snapshot();
+        assert!(gdn.restore_snapshot());
+        gdn.clear();
+        assert!(gdn.state.state.iter().all(|&v| v == 0.0));
+        assert!(gdn.state.conv_state.iter().all(|&v| v == 0.0));
+        assert!(gdn.snapshot.is_none());
     }
 }
 

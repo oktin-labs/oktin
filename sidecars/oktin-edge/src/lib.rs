@@ -89,6 +89,10 @@ impl CommercialGateway {
         self.keys.insert(api_key.to_string(), profile);
     }
 
+    pub fn has_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     pub fn authenticate(&self, header_val: Option<&str>) -> Result<TenantProfile, EdgeError> {
         let Some(val) = header_val else {
             return Err(EdgeError::Unauthorized("missing Authorization header"));
@@ -193,6 +197,12 @@ pub struct EdgeServer {
 
 impl EdgeServer {
     pub fn bind(addr: SocketAddr, gateway: Arc<CommercialGateway>) -> Result<Self, io::Error> {
+        if !addr.ip().is_loopback() && !gateway.has_keys() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing non-loopback bind without API key",
+            ));
+        }
         let listener = TcpListener::bind(addr)?;
         Ok(Self {
             listener,
@@ -2023,5 +2033,15 @@ mod admission_tests {
         drop(g2);
         drop(g3);
         assert_eq!(server.active_connections(), 0);
+    }
+
+    #[test]
+    fn test_bind_rejects_non_loopback_without_api_key() {
+        let gw = Arc::new(CommercialGateway::new("/tmp/oktin-nonexistent-test.sock"));
+        let addr: SocketAddr = "0.0.0.0:0".parse().expect("valid addr");
+        let err = EdgeServer::bind(addr, gw)
+            .err()
+            .expect("must refuse non-loopback without API key");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

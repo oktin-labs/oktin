@@ -293,6 +293,19 @@ impl ResidentCudaEngine {
         })
     }
 
+    pub fn verify_kernels_loaded(&self) -> Result<(), CudaError> {
+        if self.layers.is_empty() || self.embed_w.bytes() == 0 || self.final_norm_w.bytes() == 0 {
+            return Err(CudaError::KernelError(-1));
+        }
+        if self.k_caches.len() != self.layers.len() || self.v_caches.len() != self.layers.len() {
+            return Err(CudaError::KernelError(-2));
+        }
+        if self.d_inv_freq.bytes() == 0 {
+            return Err(CudaError::KernelError(-3));
+        }
+        Ok(())
+    }
+
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
         let penalty_changed = (self.repetition_penalty - cfg.repeat_penalty).abs() > 1e-6;
         self.sampling = cfg;

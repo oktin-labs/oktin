@@ -74,13 +74,13 @@ jobs:
         run: |
           if [ -n "${{ matrix.target }}" ]; then
             export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
-            cargo build --release --locked -p oktin-daemon -p oktin-edge --target "${{ matrix.target }}" ${{ matrix.features }}
+            cargo build --release --locked -p oktin-daemon -p oktin-edge -p oktin-ffi --target "${{ matrix.target }}" ${{ matrix.features }}
           else
             if [ "${{ matrix.archive }}" = "tar" ]; then
               export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
             fi
             cargo build --release --locked -p oktin-daemon ${{ matrix.features }}
-            cargo build --release --locked -p oktin-edge
+            cargo build --release --locked -p oktin-edge -p oktin-ffi
           fi
       - name: Package archive (POSIX)
         if: matrix.archive == 'tar'
@@ -92,6 +92,9 @@ jobs:
           fi
           mkdir -p dist stage
           cp "$BIN_DIR/oktin" "$BIN_DIR/oktin-edge" LICENSE-MIT LICENSE-APACHE stage/
+          if [ -d crates/oktin-ffi/include ]; then
+            cp -r crates/oktin-ffi/include stage/
+          fi
           chmod 755 stage/oktin stage/oktin-edge
           tar -czf "dist/${{ matrix.asset }}" -C stage .
           rm -rf stage
@@ -109,6 +112,10 @@ jobs:
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
+  # Dual CUDA Release Track (reference matrix for GPU release jobs):
+  #   - Modern CUDA 13.x: --features cuda,nvrtc, sm_75/80/86/89/90/100/120 (TU116 GTX 1660 uses dp4a/HFMA, no HMMA required)
+  #   - Legacy CUDA 12.9.x: --features cuda,nvrtc, sm_50/61/75/80/86/89 (Windows: VS 2022 / MSVC v143)
+  #   - Windows ROCm: set HIP_PATH, build with --features rocm (RDNA 1 gfx1010/1012 through RDNA 4 gfx1200/1201); fallback: --device vulkan
   publish:
     name: Publish Release Assets
     needs: build
