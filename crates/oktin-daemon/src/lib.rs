@@ -1,5 +1,6 @@
 pub mod calibrate;
 pub mod cuda_loader;
+pub mod profiles;
 
 use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;

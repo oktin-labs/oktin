@@ -11,6 +11,64 @@ use super::parse_flag_value;
 
 const DEFAULT_BENCH_PROMPT: &str =
     "Explain why memory bandwidth limits LLM token decoding in two sentences.";
+const DEFAULT_PREFIX_HIT_SHARED: &str = "You are a systems performance engineer analyzing local LLM inference pipelines. \
+Modern autoregressive decoding is predominantly memory-bandwidth bound because each generated token \
+requires streaming the model weights from HBM or system DRAM into on-chip registers, whereas prompt \
+prefill processes many tokens in parallel and is often compute-bound. KV cache quantization, prefix \
+reuse, and fused attention kernels directly reduce redundant memory traffic and improve TTFT.";
+const PREFIX_HIT_COLD_SUFFIX: &str =
+    "Summarize the primary bottleneck during the prefill phase in one sentence.";
+const PREFIX_HIT_WARM_SUFFIX: &str =
+    "Summarize the primary bottleneck during the decode phase in one sentence.";
+
+#[derive(Debug, Clone, PartialEq)]
+struct PrefixHitMetrics {
+    cold_ttft_ms: f64,
+    warm_ttft_ms: f64,
+    delta_ms: f64,
+    ratio: f64,
+    speedup_pct: f64,
+}
+
+fn parse_prefix_hit_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--prefix-hit")
+}
+
+fn build_prefix_hit_prompts(shared_prefix: &str) -> (String, String) {
+    let base = shared_prefix.trim_end();
+    if base.is_empty() {
+        (
+            PREFIX_HIT_COLD_SUFFIX.to_string(),
+            PREFIX_HIT_WARM_SUFFIX.to_string(),
+        )
+    } else {
+        (
+            format!("{base} {PREFIX_HIT_COLD_SUFFIX}"),
+            format!("{base} {PREFIX_HIT_WARM_SUFFIX}"),
+        )
+    }
+}
+
+fn compute_prefix_hit_metrics(cold_ttft_ms: f64, warm_ttft_ms: f64) -> PrefixHitMetrics {
+    let delta_ms = warm_ttft_ms - cold_ttft_ms;
+    let ratio = if warm_ttft_ms > 0.0 {
+        cold_ttft_ms / warm_ttft_ms
+    } else {
+        0.0
+    };
+    let speedup_pct = if cold_ttft_ms > 0.0 {
+        ((cold_ttft_ms - warm_ttft_ms) / cold_ttft_ms) * 100.0
+    } else {
+        0.0
+    };
+    PrefixHitMetrics {
+        cold_ttft_ms,
+        warm_ttft_ms,
+        delta_ms,
+        ratio,
+        speedup_pct,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct BenchRun {
@@ -156,7 +214,7 @@ pub fn cmd_bench(
             oktin_protocol::LogLevel::Error,
             "oktin-cli",
             "missing_model_arg",
-            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--runs N] [--soak N] [--prompt \"...\"] [--json]"
+            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--runs N] [--soak N] [--prefix-hit] [--prompt \"...\"] [--json]"
         );
         std::process::exit(1);
     };
@@ -180,6 +238,7 @@ pub fn cmd_bench(
         .max(1);
     let prompt =
         parse_flag_value(args, "--prompt").unwrap_or_else(|| DEFAULT_BENCH_PROMPT.to_string());
+    let prefix_hit = parse_prefix_hit_flag(args);
     let as_json = args.iter().any(|a| a == "--json");
 
     let show_progress = !as_json;
@@ -221,8 +280,13 @@ pub fn cmd_bench(
             existing_client = Some(c);
         } else {
             if show_progress {
+                let mode_desc = if prefix_hit {
+                    "2 passes (cold + warm)".to_string()
+                } else {
+                    format!("{runs} run(s)")
+                };
                 eprintln!(
-                    "Benchmarking {model} ({device}, {quant}, {runs} run(s)) — restarting daemon for requested model/device..."
+                    "Benchmarking {model} ({device}, {quant}, {mode_desc}) — restarting daemon for requested model/device..."
                 );
             }
             drop(c);
@@ -236,9 +300,12 @@ pub fn cmd_bench(
         c
     } else {
         if show_progress {
-            eprintln!(
-                "Benchmarking {model} ({device}, {quant}, {runs} run(s)) — starting daemon..."
-            );
+            let mode_desc = if prefix_hit {
+                "2 passes (cold + warm)".to_string()
+            } else {
+                format!("{runs} run(s)")
+            };
+            eprintln!("Benchmarking {model} ({device}, {quant}, {mode_desc}) — starting daemon...");
         }
         match ensure_daemon(&socket_path, &model, device_norm, &quant) {
             Ok(c) => c,
@@ -253,6 +320,88 @@ pub fn cmd_bench(
             }
         }
     };
+
+    if prefix_hit {
+        let shared = parse_flag_value(args, "--prompt")
+            .unwrap_or_else(|| DEFAULT_PREFIX_HIT_SHARED.to_string());
+        let (cold_prompt, warm_prompt) = build_prefix_hit_prompts(&shared);
+        let cold = match run_once(
+            &mut client,
+            "bench-prefix-cold",
+            &model,
+            &cold_prompt,
+            1,
+            2,
+            show_progress,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                oktin_protocol::oktin_log!(
+                    oktin_protocol::LogLevel::Error,
+                    "oktin-cli",
+                    "bench_prefix_cold_failed",
+                    "bench --prefix-hit cold pass failed: {err}"
+                );
+                std::process::exit(1);
+            }
+        };
+        let warm = match run_once(
+            &mut client,
+            "bench-prefix-warm",
+            &model,
+            &warm_prompt,
+            2,
+            2,
+            show_progress,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                oktin_protocol::oktin_log!(
+                    oktin_protocol::LogLevel::Error,
+                    "oktin-cli",
+                    "bench_prefix_warm_failed",
+                    "bench --prefix-hit warm pass failed: {err}"
+                );
+                std::process::exit(1);
+            }
+        };
+        let m = compute_prefix_hit_metrics(cold.ttft_ms, warm.ttft_ms);
+        if as_json {
+            let model_esc = oktin_ipc::escape_json(&model);
+            let device_esc = oktin_ipc::escape_json(&device);
+            let quant_esc = oktin_ipc::escape_json(&quant);
+            println!(
+                "{{\"schema\":\"oktin.bench.prefix_hit.v1\",\"model\":\"{model_esc}\",\"device\":\"{device_esc}\",\"quant\":\"{quant_esc}\",\"cold_ttft_ms\":{:.2},\"warm_ttft_ms\":{:.2},\"ttft_delta_ms\":{:.2},\"ttft_ratio\":{:.4},\"ttft_speedup_pct\":{:.2},\"cold_decode_tps\":{:.2},\"warm_decode_tps\":{:.2},\"cold_tokens\":{},\"warm_tokens\":{},\"cold_total_ms\":{:.2},\"warm_total_ms\":{:.2}}}",
+                m.cold_ttft_ms,
+                m.warm_ttft_ms,
+                m.delta_ms,
+                m.ratio,
+                m.speedup_pct,
+                cold.decode_tps,
+                warm.decode_tps,
+                cold.tokens,
+                warm.tokens,
+                cold.total_ms,
+                warm.total_ms,
+            );
+            return;
+        }
+        println!("=== Oktin Bench Receipt (Prefix Hit) ===");
+        println!("Model        : {model} ({device}, {quant})");
+        println!(
+            "Cold TTFT    : {:.1} ms ({} tok, {:.2} tok/s)",
+            m.cold_ttft_ms, cold.tokens, cold.decode_tps
+        );
+        println!(
+            "Warm TTFT    : {:.1} ms ({} tok, {:.2} tok/s)",
+            m.warm_ttft_ms, warm.tokens, warm.decode_tps
+        );
+        println!(
+            "TTFT Delta   : {:+.1} ms ({:.2}x cold/warm, {:+.1}%)",
+            m.delta_ms, m.ratio, m.speedup_pct
+        );
+        return;
+    }
 
     let p_before = sample_power();
     let mut results = Vec::with_capacity(runs);
@@ -333,8 +482,11 @@ pub fn cmd_bench(
     let (tps_per_w, mj_per_mtok) = compute_efficiency(median_tps, power_w);
 
     if as_json {
+        let model_esc = oktin_ipc::escape_json(&model);
+        let device_esc = oktin_ipc::escape_json(&device);
+        let quant_esc = oktin_ipc::escape_json(&quant);
         println!(
-            "{{\"schema\":\"oktin.bench.v1\",\"model\":\"{model}\",\"device\":\"{device}\",\"quant\":\"{quant}\",\"runs\":{runs},\"avg_ttft_ms\":{avg_ttft_ms:.2},\"p50_ttft_ms\":{p50_ttft:.2},\"p99_ttft_ms\":{p99_ttft:.2},\"avg_decode_ms\":{avg_decode_ms:.2},\"avg_total_ms\":{avg_total_ms:.2},\"avg_tokens\":{avg_tokens:.1},\"avg_decode_tps\":{avg_decode_tps:.2},\"median_decode_tps\":{median_tps:.2},\"power_w\":{power_w:.2},\"tok_per_s_per_w\":{tps_per_w:.2},\"mj_per_mtok\":{mj_per_mtok:.0},\"gpu_temp_c\":{gpu_temp_c:.1},\"cpu_temp_c\":{cpu_temp_c:.1},\"load_ms\":{load_ms:.2},\"weights_mb\":{weights_mb:.2},\"kv_cache_mb\":{kv_cache_mb:.2},\"scratch_mb\":{scratch_mb:.2},\"peak_rss_mb\":{peak_rss_mb:.2},\"vram_mb\":{vram_mb:.2}}}"
+            "{{\"schema\":\"oktin.bench.v1\",\"model\":\"{model_esc}\",\"device\":\"{device_esc}\",\"quant\":\"{quant_esc}\",\"runs\":{runs},\"avg_ttft_ms\":{avg_ttft_ms:.2},\"p50_ttft_ms\":{p50_ttft:.2},\"p99_ttft_ms\":{p99_ttft:.2},\"avg_decode_ms\":{avg_decode_ms:.2},\"avg_total_ms\":{avg_total_ms:.2},\"avg_tokens\":{avg_tokens:.1},\"avg_decode_tps\":{avg_decode_tps:.2},\"median_decode_tps\":{median_tps:.2},\"power_w\":{power_w:.2},\"tok_per_s_per_w\":{tps_per_w:.2},\"mj_per_mtok\":{mj_per_mtok:.0},\"gpu_temp_c\":{gpu_temp_c:.1},\"cpu_temp_c\":{cpu_temp_c:.1},\"load_ms\":{load_ms:.2},\"weights_mb\":{weights_mb:.2},\"kv_cache_mb\":{kv_cache_mb:.2},\"scratch_mb\":{scratch_mb:.2},\"peak_rss_mb\":{peak_rss_mb:.2},\"vram_mb\":{vram_mb:.2}}}"
         );
         return;
     }
@@ -360,5 +512,58 @@ pub fn cmd_bench(
     }
     if gpu_temp_c > 0.0 || cpu_temp_c > 0.0 {
         println!("Thermals     : GPU {gpu_temp_c:.1}°C | CPU {cpu_temp_c:.1}°C");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_prefix_hit_flag_detects_flag() {
+        let with_flag = vec![
+            "--model".to_string(),
+            "m".to_string(),
+            "--prefix-hit".to_string(),
+        ];
+        let without_flag = vec!["--model".to_string(), "m".to_string(), "--json".to_string()];
+        assert!(parse_prefix_hit_flag(&with_flag));
+        assert!(!parse_prefix_hit_flag(&without_flag));
+    }
+
+    #[test]
+    fn build_prefix_hit_prompts_shares_prefix_and_differs_in_suffix() {
+        let shared = "Shared system context for cache reuse.   ";
+        let (cold, warm) = build_prefix_hit_prompts(shared);
+        assert!(cold.starts_with("Shared system context for cache reuse. "));
+        assert!(warm.starts_with("Shared system context for cache reuse. "));
+        assert_ne!(cold, warm);
+        assert!(cold.ends_with(PREFIX_HIT_COLD_SUFFIX));
+        assert!(warm.ends_with(PREFIX_HIT_WARM_SUFFIX));
+
+        let (empty_cold, empty_warm) = build_prefix_hit_prompts("   ");
+        assert_eq!(empty_cold, PREFIX_HIT_COLD_SUFFIX);
+        assert_eq!(empty_warm, PREFIX_HIT_WARM_SUFFIX);
+    }
+
+    #[test]
+    fn compute_prefix_hit_metrics_measures_speedup() {
+        let m = compute_prefix_hit_metrics(400.0, 100.0);
+        assert!((m.delta_ms - (-300.0)).abs() < 1e-9);
+        assert!((m.ratio - 4.0).abs() < 1e-9);
+        assert!((m.speedup_pct - 75.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_prefix_hit_metrics_handles_zero_and_regression() {
+        let zero = compute_prefix_hit_metrics(0.0, 0.0);
+        assert_eq!(zero.ratio, 0.0);
+        assert_eq!(zero.speedup_pct, 0.0);
+        assert_eq!(zero.delta_ms, 0.0);
+
+        let slower = compute_prefix_hit_metrics(200.0, 250.0);
+        assert!((slower.delta_ms - 50.0).abs() < 1e-9);
+        assert!((slower.ratio - 0.8).abs() < 1e-9);
+        assert!((slower.speedup_pct - (-25.0)).abs() < 1e-9);
     }
 }

@@ -4315,4 +4315,187 @@ int oktin_cuda_free_host(void* ptr) {
     return (int)cudaFreeHost(ptr);
 }
 
+// ============================================================================
+// Gated DeltaNet (Linear Attention) constant-state recurrent CUDA kernels
+// ============================================================================
+
+__global__ void oktin_causal_conv1d_silu_f32(
+    const float* __restrict__ input,
+    float* __restrict__ conv_state,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    int conv_dim,
+    int kernel_size,
+    float* __restrict__ out
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim || kernel_size <= 0) return;
+
+    int hist = kernel_size - 1;
+    const float* w_row = weight + (size_t)c * kernel_size;
+    float x_c = input[c];
+    float acc = bias ? bias[c] : 0.0f;
+
+    if (hist > 0 && conv_state != nullptr) {
+        float* st = conv_state + (size_t)c * hist;
+        for (int k = 0; k < hist; ++k) {
+            acc += st[k] * w_row[k];
+        }
+        for (int k = 0; k < hist - 1; ++k) {
+            st[k] = st[k + 1];
+        }
+        st[hist - 1] = x_c;
+    }
+
+    acc += x_c * w_row[hist];
+    out[c] = isfinite(acc) ? (acc / (1.0f + expf(-acc))) : 0.0f;
+}
+
+int oktin_launch_causal_conv1d_silu_f32(
+    const float* d_input,
+    float* d_conv_state,
+    const float* d_weight,
+    const float* d_bias,
+    int conv_dim,
+    int kernel_size,
+    float* d_out
+) {
+    if (conv_dim <= 0 || kernel_size <= 0 || !d_input || !d_weight || !d_out) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (kernel_size > 1 && !d_conv_state) {
+        return (int)cudaErrorInvalidValue;
+    }
+    int threads = 256;
+    int blocks = (conv_dim + threads - 1) / threads;
+    oktin_causal_conv1d_silu_f32<<<blocks, threads, 0, decode_stream()>>>(
+        d_input, d_conv_state, d_weight, d_bias, conv_dim, kernel_size, d_out
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void oktin_deltanet_recurrent_step_f32(
+    float* __restrict__ state,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ b_raw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    int num_heads,
+    int head_dim,
+    float* __restrict__ out
+) {
+    extern __shared__ float smem[];
+    int h = blockIdx.x;
+    if (h >= num_heads || head_dim <= 0) return;
+
+    float* q_s = smem;
+    float* k_s = smem + head_dim;
+    float* red = smem + 2 * head_dim;
+
+    int tid = threadIdx.x;
+    size_t off = (size_t)h * head_dim;
+
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float qv = q[off + d];
+        float kv = k[off + d];
+        q_s[d] = qv;
+        k_s[d] = kv;
+        q_sq += qv * qv;
+        k_sq += kv * kv;
+    }
+
+    red[tid] = q_sq;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    float q_inv = rsqrtf(red[0] + 1e-6f) / sqrtf((float)head_dim);
+    __syncthreads();
+
+    red[tid] = k_sq;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    float k_inv = rsqrtf(red[0] + 1e-6f);
+    __syncthreads();
+
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        q_s[d] *= q_inv;
+        k_s[d] *= k_inv;
+    }
+    __syncthreads();
+
+    // NaN-safe decay and gate computation matching linear_attn.rs
+    float a_exp = expf(a_log[h]);
+    float x_sp = a_raw[h] + dt_bias[h];
+    float sp = (x_sp > 20.0f) ? x_sp : log1pf(expf(x_sp));
+    float alpha = 0.0f;
+    if (isfinite(a_exp) && isfinite(sp)) {
+        float g = -a_exp * sp;
+        if (isfinite(g)) {
+            float e = expf(g);
+            if (isfinite(e)) {
+                alpha = fminf(fmaxf(e, 0.0f), 1.0f);
+            }
+        }
+    }
+    float beta_raw = 1.0f / (1.0f + expf(-b_raw[h]));
+    float beta = isfinite(beta_raw) ? beta_raw : 0.0f;
+
+    float* mat = state + (size_t)h * head_dim * head_dim;
+    for (int i = tid; i < head_dim; i += blockDim.x) {
+        float* row = mat + (size_t)i * head_dim;
+        float dot = 0.0f;
+        for (int j = 0; j < head_dim; ++j) {
+            dot += row[j] * k_s[j];
+        }
+        float delta_i = beta * (v[off + i] - dot * alpha);
+        float o_acc = 0.0f;
+        for (int j = 0; j < head_dim; ++j) {
+            float updated = row[j] * alpha + delta_i * k_s[j];
+            row[j] = updated;
+            o_acc += updated * q_s[j];
+        }
+        out[off + i] = o_acc;
+    }
+}
+
+int oktin_launch_deltanet_recurrent_step_f32(
+    float* d_state,
+    const float* d_q,
+    const float* d_k,
+    const float* d_v,
+    const float* d_a_raw,
+    const float* d_b_raw,
+    const float* d_a_log,
+    const float* d_dt_bias,
+    int num_heads,
+    int head_dim,
+    float* d_out
+) {
+    if (num_heads <= 0 || head_dim <= 0 || !d_state || !d_q || !d_k || !d_v ||
+        !d_a_raw || !d_b_raw || !d_a_log || !d_dt_bias || !d_out) {
+        return (int)cudaErrorInvalidValue;
+    }
+    int threads = 256;
+    while (threads > head_dim && threads > 32) threads >>= 1;
+    size_t smem_bytes = ((size_t)2 * head_dim + threads) * sizeof(float);
+    if (smem_bytes > 48 * 1024) {
+        return (int)cudaErrorInvalidValue;
+    }
+    oktin_deltanet_recurrent_step_f32<<<num_heads, threads, smem_bytes, decode_stream()>>>(
+        d_state, d_q, d_k, d_v, d_a_raw, d_b_raw, d_a_log, d_dt_bias,
+        num_heads, head_dim, d_out
+    );
+    return (int)cudaGetLastError();
+}
+
 } // extern "C"

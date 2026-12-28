@@ -309,10 +309,597 @@ fn conv1d_gelu(
     (out, out_frames)
 }
 
-/// Pure-Rust Whisper Conv1d stem + positional/norm encoder-decoder loaded from SafeTensors.
-/// Note: executes the acoustic Conv1d stem, positional embeddings, LayerNorm, mean-pooled
-/// encoder context, and greedy decoder projection; multi-layer attention blocks are queued
-/// for hardware-verified Whisper runs.
+fn softmax_stable_inplace(scores: &mut [f32]) {
+    if scores.is_empty() {
+        return;
+    }
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in scores.iter() {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        scores.fill(0.0);
+        return;
+    }
+    let mut sum = 0.0f32;
+    for v in scores.iter_mut() {
+        if v.is_finite() {
+            let e = (*v - max_v).exp();
+            let e = if e.is_finite() { e } else { 0.0 };
+            *v = e;
+            sum += e;
+        } else {
+            *v = 0.0;
+        }
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for v in scores.iter_mut() {
+            *v *= inv;
+        }
+    } else {
+        scores.fill(0.0);
+    }
+}
+
+fn apply_layernorm_checked(
+    x: &mut [f32],
+    gamma: &[f32],
+    beta: Option<&[f32]>,
+    eps: f32,
+) -> Result<(), String> {
+    if x.is_empty() {
+        return Err("layernorm input must be non-empty".to_string());
+    }
+    if gamma.len() != x.len() {
+        return Err(format!(
+            "layernorm weight mismatch: got {}, expected {}",
+            gamma.len(),
+            x.len()
+        ));
+    }
+    if let Some(b) = beta
+        && b.len() != x.len()
+    {
+        return Err(format!(
+            "layernorm bias mismatch: got {}, expected {}",
+            b.len(),
+            x.len()
+        ));
+    }
+    crate::cpu_engine::layernorm_inplace(x, gamma, beta, eps);
+    for v in x.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    Ok(())
+}
+
+fn linear_seq_checked(
+    x: &[f32],
+    seq_len: usize,
+    w: &[f32],
+    b: Option<&[f32]>,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<Vec<f32>, String> {
+    if seq_len == 0 || in_dim == 0 || out_dim == 0 {
+        return Err("linear dimensions must be non-zero".to_string());
+    }
+    let need_x = seq_len
+        .checked_mul(in_dim)
+        .ok_or_else(|| "linear input size overflow".to_string())?;
+    let need_w = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| "linear weight size overflow".to_string())?;
+    let out_len = seq_len
+        .checked_mul(out_dim)
+        .ok_or_else(|| "linear output size overflow".to_string())?;
+    if x.len() != need_x {
+        return Err(format!(
+            "linear input mismatch: got {}, expected {}",
+            x.len(),
+            need_x
+        ));
+    }
+    if w.len() != need_w {
+        return Err(format!(
+            "linear weight mismatch: got {}, expected {}",
+            w.len(),
+            need_w
+        ));
+    }
+    if let Some(bias) = b
+        && bias.len() != out_dim
+    {
+        return Err(format!(
+            "linear bias mismatch: got {}, expected {}",
+            bias.len(),
+            out_dim
+        ));
+    }
+    let mut out = vec![0.0f32; out_len];
+    for t in 0..seq_len {
+        let row_x = &x[t * in_dim..(t + 1) * in_dim];
+        let row_out = &mut out[t * out_dim..(t + 1) * out_dim];
+        for (r, dst) in row_out.iter_mut().enumerate() {
+            let row_w = &w[r * in_dim..(r + 1) * in_dim];
+            let mut s = row_w.iter().zip(row_x).map(|(&a, &c)| a * c).sum::<f32>();
+            if let Some(bias) = b {
+                s += bias[r];
+            }
+            *dst = if s.is_finite() { s } else { 0.0 };
+        }
+    }
+    Ok(out)
+}
+
+fn validate_norm_params(
+    d_model: usize,
+    w: &[f32],
+    b: Option<&[f32]>,
+    name: &str,
+) -> Result<(), String> {
+    if w.len() != d_model {
+        return Err(format!(
+            "{name} weight mismatch: got {}, expected {d_model}",
+            w.len()
+        ));
+    }
+    if let Some(bv) = b
+        && bv.len() != d_model
+    {
+        return Err(format!(
+            "{name} bias mismatch: got {}, expected {d_model}",
+            bv.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Multi-head attention projections used by Whisper encoder and decoder layers.
+#[derive(Debug, Clone)]
+pub struct WhisperAttention {
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub q_proj_w: Vec<f32>,
+    pub q_proj_b: Option<Vec<f32>>,
+    pub k_proj_w: Vec<f32>,
+    pub k_proj_b: Option<Vec<f32>>,
+    pub v_proj_w: Vec<f32>,
+    pub v_proj_b: Option<Vec<f32>>,
+    pub out_proj_w: Vec<f32>,
+    pub out_proj_b: Option<Vec<f32>>,
+}
+
+impl WhisperAttention {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.d_model == 0 || self.n_heads == 0 || !self.d_model.is_multiple_of(self.n_heads) {
+            return Err(format!(
+                "invalid attention dims: d_model={}, n_heads={}",
+                self.d_model, self.n_heads
+            ));
+        }
+        let need_w = self
+            .d_model
+            .checked_mul(self.d_model)
+            .ok_or_else(|| "attention weight size overflow".to_string())?;
+        for (name, w, b) in [
+            ("q_proj", &self.q_proj_w, &self.q_proj_b),
+            ("k_proj", &self.k_proj_w, &self.k_proj_b),
+            ("v_proj", &self.v_proj_w, &self.v_proj_b),
+            ("out_proj", &self.out_proj_w, &self.out_proj_b),
+        ] {
+            if w.len() != need_w {
+                return Err(format!(
+                    "{name}.weight mismatch: got {}, expected {need_w}",
+                    w.len()
+                ));
+            }
+            if let Some(bv) = b
+                && bv.len() != self.d_model
+            {
+                return Err(format!(
+                    "{name}.bias mismatch: got {}, expected {}",
+                    bv.len(),
+                    self.d_model
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn forward(
+        &self,
+        q_in: &[f32],
+        q_len: usize,
+        kv_in: &[f32],
+        kv_len: usize,
+        causal: bool,
+    ) -> Result<Vec<f32>, String> {
+        self.validate()?;
+        let d = self.d_model;
+        let head_dim = d / self.n_heads;
+        let q = linear_seq_checked(q_in, q_len, &self.q_proj_w, self.q_proj_b.as_deref(), d, d)?;
+        let k = linear_seq_checked(
+            kv_in,
+            kv_len,
+            &self.k_proj_w,
+            self.k_proj_b.as_deref(),
+            d,
+            d,
+        )?;
+        let v = linear_seq_checked(
+            kv_in,
+            kv_len,
+            &self.v_proj_w,
+            self.v_proj_b.as_deref(),
+            d,
+            d,
+        )?;
+
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut ctx = vec![0.0f32; q_len * d];
+        let mut scores = vec![0.0f32; kv_len];
+
+        for h in 0..self.n_heads {
+            let h_off = h * head_dim;
+            for t in 0..q_len {
+                let q_slice = &q[t * d + h_off..t * d + h_off + head_dim];
+                for (s, dst) in scores.iter_mut().enumerate() {
+                    if causal && s > t {
+                        *dst = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let k_slice = &k[s * d + h_off..s * d + h_off + head_dim];
+                    let dot = q_slice
+                        .iter()
+                        .zip(k_slice)
+                        .map(|(&a, &b)| a * b)
+                        .sum::<f32>()
+                        * scale;
+                    *dst = if dot.is_finite() {
+                        dot
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                }
+                softmax_stable_inplace(&mut scores);
+                let out_slice = &mut ctx[t * d + h_off..t * d + h_off + head_dim];
+                for (s, &w) in scores.iter().enumerate() {
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let v_slice = &v[s * d + h_off..s * d + h_off + head_dim];
+                    for (dst, &vv) in out_slice.iter_mut().zip(v_slice) {
+                        *dst += w * vv;
+                    }
+                }
+            }
+        }
+        linear_seq_checked(
+            &ctx,
+            q_len,
+            &self.out_proj_w,
+            self.out_proj_b.as_deref(),
+            d,
+            d,
+        )
+    }
+}
+
+/// Pre-norm Whisper encoder transformer block:
+/// `LayerNorm -> MHA self-attention -> residual -> LayerNorm -> GELU FFN -> residual`.
+#[derive(Debug, Clone)]
+pub struct WhisperEncoderLayer {
+    pub d_model: usize,
+    pub ffn_dim: usize,
+    pub self_attn_norm_w: Vec<f32>,
+    pub self_attn_norm_b: Option<Vec<f32>>,
+    pub self_attn: WhisperAttention,
+    pub final_norm_w: Vec<f32>,
+    pub final_norm_b: Option<Vec<f32>>,
+    pub fc1_w: Vec<f32>,
+    pub fc1_b: Option<Vec<f32>>,
+    pub fc2_w: Vec<f32>,
+    pub fc2_b: Option<Vec<f32>>,
+}
+
+impl WhisperEncoderLayer {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.d_model == 0 || self.ffn_dim == 0 {
+            return Err("encoder layer dimensions must be non-zero".to_string());
+        }
+        if self.self_attn.d_model != self.d_model {
+            return Err("encoder layer self_attn d_model mismatch".to_string());
+        }
+        validate_norm_params(
+            self.d_model,
+            &self.self_attn_norm_w,
+            self.self_attn_norm_b.as_deref(),
+            "encoder.self_attn_layer_norm",
+        )?;
+        validate_norm_params(
+            self.d_model,
+            &self.final_norm_w,
+            self.final_norm_b.as_deref(),
+            "encoder.final_layer_norm",
+        )?;
+        self.self_attn.validate()?;
+        let need_ffn = self
+            .d_model
+            .checked_mul(self.ffn_dim)
+            .ok_or_else(|| "encoder FFN size overflow".to_string())?;
+        if self.fc1_w.len() != need_ffn || self.fc2_w.len() != need_ffn {
+            return Err("encoder FFN weight shape mismatch".to_string());
+        }
+        if let Some(ref b) = self.fc1_b
+            && b.len() != self.ffn_dim
+        {
+            return Err("encoder fc1 bias shape mismatch".to_string());
+        }
+        if let Some(ref b) = self.fc2_b
+            && b.len() != self.d_model
+        {
+            return Err("encoder fc2 bias shape mismatch".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn forward(&self, hidden: &[f32], seq_len: usize) -> Result<Vec<f32>, String> {
+        self.validate()?;
+        let need = seq_len
+            .checked_mul(self.d_model)
+            .ok_or_else(|| "encoder hidden size overflow".to_string())?;
+        if seq_len == 0 || hidden.len() != need {
+            return Err(format!(
+                "encoder hidden mismatch: got {}, expected {need}",
+                hidden.len()
+            ));
+        }
+
+        let mut x = hidden.to_vec();
+        let mut normed = x.clone();
+        for row in normed.chunks_exact_mut(self.d_model) {
+            apply_layernorm_checked(
+                row,
+                &self.self_attn_norm_w,
+                self.self_attn_norm_b.as_deref(),
+                1e-5,
+            )?;
+        }
+        let attn_out = self
+            .self_attn
+            .forward(&normed, seq_len, &normed, seq_len, false)?;
+        for (dst, &av) in x.iter_mut().zip(&attn_out) {
+            *dst = if (*dst + av).is_finite() {
+                *dst + av
+            } else {
+                0.0
+            };
+        }
+
+        normed.copy_from_slice(&x);
+        for row in normed.chunks_exact_mut(self.d_model) {
+            apply_layernorm_checked(row, &self.final_norm_w, self.final_norm_b.as_deref(), 1e-5)?;
+        }
+        let mut ff = linear_seq_checked(
+            &normed,
+            seq_len,
+            &self.fc1_w,
+            self.fc1_b.as_deref(),
+            self.ffn_dim,
+            self.d_model,
+        )?;
+        for v in &mut ff {
+            let g = gelu_approx(*v);
+            *v = if g.is_finite() { g } else { 0.0 };
+        }
+        let ff_out = linear_seq_checked(
+            &ff,
+            seq_len,
+            &self.fc2_w,
+            self.fc2_b.as_deref(),
+            self.d_model,
+            self.ffn_dim,
+        )?;
+        for (dst, &fv) in x.iter_mut().zip(&ff_out) {
+            *dst = if (*dst + fv).is_finite() {
+                *dst + fv
+            } else {
+                0.0
+            };
+        }
+        Ok(x)
+    }
+}
+
+/// Pre-norm Whisper decoder transformer block:
+/// `LayerNorm -> causal MHA self-attention -> residual -> LayerNorm -> cross-attention -> residual -> LayerNorm -> GELU FFN -> residual`.
+#[derive(Debug, Clone)]
+pub struct WhisperDecoderLayer {
+    pub d_model: usize,
+    pub ffn_dim: usize,
+    pub self_attn_norm_w: Vec<f32>,
+    pub self_attn_norm_b: Option<Vec<f32>>,
+    pub self_attn: WhisperAttention,
+    pub encoder_attn_norm_w: Vec<f32>,
+    pub encoder_attn_norm_b: Option<Vec<f32>>,
+    pub encoder_attn: WhisperAttention,
+    pub final_norm_w: Vec<f32>,
+    pub final_norm_b: Option<Vec<f32>>,
+    pub fc1_w: Vec<f32>,
+    pub fc1_b: Option<Vec<f32>>,
+    pub fc2_w: Vec<f32>,
+    pub fc2_b: Option<Vec<f32>>,
+}
+
+impl WhisperDecoderLayer {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.d_model == 0 || self.ffn_dim == 0 {
+            return Err("decoder layer dimensions must be non-zero".to_string());
+        }
+        if self.self_attn.d_model != self.d_model || self.encoder_attn.d_model != self.d_model {
+            return Err("decoder layer attention d_model mismatch".to_string());
+        }
+        validate_norm_params(
+            self.d_model,
+            &self.self_attn_norm_w,
+            self.self_attn_norm_b.as_deref(),
+            "decoder.self_attn_layer_norm",
+        )?;
+        validate_norm_params(
+            self.d_model,
+            &self.encoder_attn_norm_w,
+            self.encoder_attn_norm_b.as_deref(),
+            "decoder.encoder_attn_layer_norm",
+        )?;
+        validate_norm_params(
+            self.d_model,
+            &self.final_norm_w,
+            self.final_norm_b.as_deref(),
+            "decoder.final_layer_norm",
+        )?;
+        self.self_attn.validate()?;
+        self.encoder_attn.validate()?;
+        let need_ffn = self
+            .d_model
+            .checked_mul(self.ffn_dim)
+            .ok_or_else(|| "decoder FFN size overflow".to_string())?;
+        if self.fc1_w.len() != need_ffn || self.fc2_w.len() != need_ffn {
+            return Err("decoder FFN weight shape mismatch".to_string());
+        }
+        if let Some(ref b) = self.fc1_b
+            && b.len() != self.ffn_dim
+        {
+            return Err("decoder fc1 bias shape mismatch".to_string());
+        }
+        if let Some(ref b) = self.fc2_b
+            && b.len() != self.d_model
+        {
+            return Err("decoder fc2 bias shape mismatch".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn forward(
+        &self,
+        hidden: &[f32],
+        dec_len: usize,
+        encoder_out: &[f32],
+        enc_len: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.validate()?;
+        let need_dec = dec_len
+            .checked_mul(self.d_model)
+            .ok_or_else(|| "decoder hidden size overflow".to_string())?;
+        let need_enc = enc_len
+            .checked_mul(self.d_model)
+            .ok_or_else(|| "encoder context size overflow".to_string())?;
+        if dec_len == 0 || hidden.len() != need_dec {
+            return Err(format!(
+                "decoder hidden mismatch: got {}, expected {need_dec}",
+                hidden.len()
+            ));
+        }
+        if enc_len == 0 || encoder_out.len() != need_enc {
+            return Err(format!(
+                "decoder encoder_out mismatch: got {}, expected {need_enc}",
+                encoder_out.len()
+            ));
+        }
+
+        let mut x = hidden.to_vec();
+        let mut normed = x.clone();
+        for row in normed.chunks_exact_mut(self.d_model) {
+            apply_layernorm_checked(
+                row,
+                &self.self_attn_norm_w,
+                self.self_attn_norm_b.as_deref(),
+                1e-5,
+            )?;
+        }
+        let sa_out = self
+            .self_attn
+            .forward(&normed, dec_len, &normed, dec_len, true)?;
+        for (dst, &av) in x.iter_mut().zip(&sa_out) {
+            *dst = if (*dst + av).is_finite() {
+                *dst + av
+            } else {
+                0.0
+            };
+        }
+
+        normed.copy_from_slice(&x);
+        for row in normed.chunks_exact_mut(self.d_model) {
+            apply_layernorm_checked(
+                row,
+                &self.encoder_attn_norm_w,
+                self.encoder_attn_norm_b.as_deref(),
+                1e-5,
+            )?;
+        }
+        let ca_out = self
+            .encoder_attn
+            .forward(&normed, dec_len, encoder_out, enc_len, false)?;
+        for (dst, &cv) in x.iter_mut().zip(&ca_out) {
+            *dst = if (*dst + cv).is_finite() {
+                *dst + cv
+            } else {
+                0.0
+            };
+        }
+
+        normed.copy_from_slice(&x);
+        for row in normed.chunks_exact_mut(self.d_model) {
+            apply_layernorm_checked(row, &self.final_norm_w, self.final_norm_b.as_deref(), 1e-5)?;
+        }
+        let mut ff = linear_seq_checked(
+            &normed,
+            dec_len,
+            &self.fc1_w,
+            self.fc1_b.as_deref(),
+            self.ffn_dim,
+            self.d_model,
+        )?;
+        for v in &mut ff {
+            let g = gelu_approx(*v);
+            *v = if g.is_finite() { g } else { 0.0 };
+        }
+        let ff_out = linear_seq_checked(
+            &ff,
+            dec_len,
+            &self.fc2_w,
+            self.fc2_b.as_deref(),
+            self.d_model,
+            self.ffn_dim,
+        )?;
+        for (dst, &fv) in x.iter_mut().zip(&ff_out) {
+            *dst = if (*dst + fv).is_finite() {
+                *dst + fv
+            } else {
+                0.0
+            };
+        }
+        Ok(x)
+    }
+}
+
+fn infer_whisper_heads(d_model: usize) -> usize {
+    if d_model >= 64 && d_model.is_multiple_of(64) {
+        d_model / 64
+    } else {
+        1
+    }
+}
+
+/// Pure-Rust Whisper encoder-decoder loaded from SafeTensors.
+/// Executes the acoustic Conv1d stem, multi-layer encoder self-attention/FFN blocks
+/// (when present), multi-layer causal decoder self-attention + cross-attention/FFN blocks
+/// (when present), and greedy projection.
 pub struct WhisperModel {
     pub d_model: usize,
     pub n_mels: usize,
@@ -324,9 +911,11 @@ pub struct WhisperModel {
     conv2_b: Option<Vec<f32>>,
     conv2_k: usize,
     enc_pos: Option<Vec<f32>>,
+    pub encoder_layers: Vec<WhisperEncoderLayer>,
     enc_norm: Option<(Vec<f32>, Option<Vec<f32>>)>,
     dec_embed: Vec<f32>,
     dec_pos: Option<Vec<f32>>,
+    pub decoder_layers: Vec<WhisperDecoderLayer>,
     dec_norm: Option<(Vec<f32>, Option<Vec<f32>>)>,
     proj_out: Option<Vec<f32>>,
     pub bos_token: u32,
@@ -452,6 +1041,167 @@ impl WhisperModel {
             return Err("whisper proj_out.weight shape mismatch".to_string());
         }
 
+        let load_attn = |prefix: &str, n_heads: usize| -> Result<WhisperAttention, String> {
+            let load_pair = |proj: &str| -> Result<(Vec<f32>, Option<Vec<f32>>), String> {
+                let c1w = format!("model.{prefix}.{proj}.weight");
+                let c2w = format!("{prefix}.{proj}.weight");
+                let we = find(&[c1w.as_str(), c2w.as_str()])
+                    .ok_or_else(|| format!("missing {prefix}.{proj}.weight"))?;
+                if we.shape.len() != 2 || we.shape[0] != d_model || we.shape[1] != d_model {
+                    return Err(format!("{prefix}.{proj}.weight shape mismatch"));
+                }
+                let w = load_f32(&we)?;
+                let c1b = format!("model.{prefix}.{proj}.bias");
+                let c2b = format!("{prefix}.{proj}.bias");
+                let b = find(&[c1b.as_str(), c2b.as_str()])
+                    .map(|be| load_f32(&be))
+                    .transpose()?;
+                Ok((w, b))
+            };
+            let (q_proj_w, q_proj_b) = load_pair("q_proj")?;
+            let (k_proj_w, k_proj_b) = load_pair("k_proj")?;
+            let (v_proj_w, v_proj_b) = load_pair("v_proj")?;
+            let (out_proj_w, out_proj_b) = load_pair("out_proj")?;
+            let attn = WhisperAttention {
+                d_model,
+                n_heads,
+                q_proj_w,
+                q_proj_b,
+                k_proj_w,
+                k_proj_b,
+                v_proj_w,
+                v_proj_b,
+                out_proj_w,
+                out_proj_b,
+            };
+            attn.validate()?;
+            Ok(attn)
+        };
+        let load_norm_pair = |prefix: &str| -> Result<(Vec<f32>, Option<Vec<f32>>), String> {
+            let c1w = format!("model.{prefix}.weight");
+            let c2w = format!("{prefix}.weight");
+            let we = find(&[c1w.as_str(), c2w.as_str()])
+                .ok_or_else(|| format!("missing {prefix}.weight"))?;
+            let w = load_f32(&we)?;
+            let c1b = format!("model.{prefix}.bias");
+            let c2b = format!("{prefix}.bias");
+            let b = find(&[c1b.as_str(), c2b.as_str()])
+                .map(|be| load_f32(&be))
+                .transpose()?;
+            validate_norm_params(d_model, &w, b.as_deref(), prefix)?;
+            Ok((w, b))
+        };
+        struct FfnWeights {
+            ffn_dim: usize,
+            fc1_w: Vec<f32>,
+            fc1_b: Option<Vec<f32>>,
+            fc2_w: Vec<f32>,
+            fc2_b: Option<Vec<f32>>,
+        }
+        let load_ffn = |prefix: &str| -> Result<FfnWeights, String> {
+            let c1w = format!("model.{prefix}.fc1.weight");
+            let c2w = format!("{prefix}.fc1.weight");
+            let fc1e = find(&[c1w.as_str(), c2w.as_str()])
+                .ok_or_else(|| format!("missing {prefix}.fc1.weight"))?;
+            if fc1e.shape.len() != 2 || fc1e.shape[1] != d_model || fc1e.shape[0] == 0 {
+                return Err(format!("{prefix}.fc1.weight shape mismatch"));
+            }
+            let ffn_dim = fc1e.shape[0];
+            let fc1_w = load_f32(&fc1e)?;
+            let c1b = format!("model.{prefix}.fc1.bias");
+            let c2b = format!("{prefix}.fc1.bias");
+            let fc1_b = find(&[c1b.as_str(), c2b.as_str()])
+                .map(|be| load_f32(&be))
+                .transpose()?;
+            let c3w = format!("model.{prefix}.fc2.weight");
+            let c4w = format!("{prefix}.fc2.weight");
+            let fc2e = find(&[c3w.as_str(), c4w.as_str()])
+                .ok_or_else(|| format!("missing {prefix}.fc2.weight"))?;
+            if fc2e.shape.len() != 2 || fc2e.shape[0] != d_model || fc2e.shape[1] != ffn_dim {
+                return Err(format!("{prefix}.fc2.weight shape mismatch"));
+            }
+            let fc2_w = load_f32(&fc2e)?;
+            let c3b = format!("model.{prefix}.fc2.bias");
+            let c4b = format!("{prefix}.fc2.bias");
+            let fc2_b = find(&[c3b.as_str(), c4b.as_str()])
+                .map(|be| load_f32(&be))
+                .transpose()?;
+            Ok(FfnWeights {
+                ffn_dim,
+                fc1_w,
+                fc1_b,
+                fc2_w,
+                fc2_b,
+            })
+        };
+
+        let n_heads = infer_whisper_heads(d_model);
+        let mut encoder_layers = Vec::new();
+        for idx in 0usize.. {
+            let pfx = format!("encoder.layers.{idx}");
+            let probe1 = format!("model.{pfx}.self_attn.q_proj.weight");
+            let probe2 = format!("{pfx}.self_attn.q_proj.weight");
+            if find(&[probe1.as_str(), probe2.as_str()]).is_none() {
+                break;
+            }
+            let (self_attn_norm_w, self_attn_norm_b) =
+                load_norm_pair(&format!("{pfx}.self_attn_layer_norm"))?;
+            let self_attn = load_attn(&format!("{pfx}.self_attn"), n_heads)?;
+            let (final_norm_w, final_norm_b) = load_norm_pair(&format!("{pfx}.final_layer_norm"))?;
+            let ffn = load_ffn(&pfx)?;
+            let layer = WhisperEncoderLayer {
+                d_model,
+                ffn_dim: ffn.ffn_dim,
+                self_attn_norm_w,
+                self_attn_norm_b,
+                self_attn,
+                final_norm_w,
+                final_norm_b,
+                fc1_w: ffn.fc1_w,
+                fc1_b: ffn.fc1_b,
+                fc2_w: ffn.fc2_w,
+                fc2_b: ffn.fc2_b,
+            };
+            layer.validate()?;
+            encoder_layers.push(layer);
+        }
+
+        let mut decoder_layers = Vec::new();
+        for idx in 0usize.. {
+            let pfx = format!("decoder.layers.{idx}");
+            let probe1 = format!("model.{pfx}.self_attn.q_proj.weight");
+            let probe2 = format!("{pfx}.self_attn.q_proj.weight");
+            if find(&[probe1.as_str(), probe2.as_str()]).is_none() {
+                break;
+            }
+            let (self_attn_norm_w, self_attn_norm_b) =
+                load_norm_pair(&format!("{pfx}.self_attn_layer_norm"))?;
+            let self_attn = load_attn(&format!("{pfx}.self_attn"), n_heads)?;
+            let (encoder_attn_norm_w, encoder_attn_norm_b) =
+                load_norm_pair(&format!("{pfx}.encoder_attn_layer_norm"))?;
+            let encoder_attn = load_attn(&format!("{pfx}.encoder_attn"), n_heads)?;
+            let (final_norm_w, final_norm_b) = load_norm_pair(&format!("{pfx}.final_layer_norm"))?;
+            let ffn = load_ffn(&pfx)?;
+            let layer = WhisperDecoderLayer {
+                d_model,
+                ffn_dim: ffn.ffn_dim,
+                self_attn_norm_w,
+                self_attn_norm_b,
+                self_attn,
+                encoder_attn_norm_w,
+                encoder_attn_norm_b,
+                encoder_attn,
+                final_norm_w,
+                final_norm_b,
+                fc1_w: ffn.fc1_w,
+                fc1_b: ffn.fc1_b,
+                fc2_w: ffn.fc2_w,
+                fc2_b: ffn.fc2_b,
+            };
+            layer.validate()?;
+            decoder_layers.push(layer);
+        }
+
         Ok(Self {
             d_model,
             n_mels,
@@ -463,9 +1213,11 @@ impl WhisperModel {
             conv2_b,
             conv2_k,
             enc_pos,
+            encoder_layers,
             enc_norm,
             dec_embed,
             dec_pos,
+            decoder_layers,
             dec_norm,
             proj_out,
             bos_token: 50258.min(vocab.saturating_sub(1) as u32),
@@ -473,7 +1225,7 @@ impl WhisperModel {
         })
     }
 
-    /// Runs full `WAV -> resample(16kHz) -> log-Mel -> Conv1d encoder -> greedy decoder` transcription.
+    /// Runs full `WAV -> resample(16kHz) -> log-Mel -> Conv1d + encoder layers -> decoder -> greedy tokens`.
     /// Zeroizes transient PCM and mel buffers when `zeroize` is true.
     pub fn transcribe_wav(
         &self,
@@ -543,13 +1295,78 @@ impl WhisperModel {
                 *dst += pv;
             }
         }
+        for layer in &self.encoder_layers {
+            let next = layer.forward(&enc, enc_frames)?;
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut enc);
+            }
+            enc = next;
+        }
         if let Some((ref w, ref b)) = self.enc_norm {
             for row in enc.chunks_exact_mut(self.d_model) {
-                crate::cpu_engine::layernorm_inplace(row, w, b.as_deref(), 1e-5);
+                apply_layernorm_checked(row, w, b.as_deref(), 1e-5)?;
             }
         }
 
-        // Mean-pool encoder context + greedy autoregressive decode with cross-context conditioning.
+        let head = self.proj_out.as_deref().unwrap_or(&self.dec_embed);
+        let mut tokens = Vec::new();
+        if !self.decoder_layers.is_empty() {
+            let mut history = vec![self.bos_token as usize];
+            for step in 0..max_tokens.max(1) {
+                let dec_len = history.len();
+                let mut dec_h = vec![0.0f32; dec_len * self.d_model];
+                for (pos_idx, &tok) in history.iter().enumerate() {
+                    let ebase = (tok % self.vocab) * self.d_model;
+                    let dst = &mut dec_h[pos_idx * self.d_model..(pos_idx + 1) * self.d_model];
+                    dst.copy_from_slice(&self.dec_embed[ebase..ebase + self.d_model]);
+                    if let Some(ref pos) = self.dec_pos
+                        && let Some(pbase) = pos_idx.checked_mul(self.d_model)
+                        && let Some(pend) = pbase.checked_add(self.d_model)
+                        && pend <= pos.len()
+                    {
+                        for (d, &pv) in dst.iter_mut().zip(&pos[pbase..pend]) {
+                            *d += pv;
+                        }
+                    }
+                }
+                for layer in &self.decoder_layers {
+                    let next = layer.forward(&dec_h, dec_len, &enc, enc_frames)?;
+                    if zeroize {
+                        oktin_protocol::zeroize_f32(&mut dec_h);
+                    }
+                    dec_h = next;
+                }
+                let mut h = dec_h[(dec_len - 1) * self.d_model..].to_vec();
+                if zeroize {
+                    oktin_protocol::zeroize_f32(&mut dec_h);
+                }
+                if let Some((ref w, ref b)) = self.dec_norm {
+                    apply_layernorm_checked(&mut h, w, b.as_deref(), 1e-5)?;
+                }
+                let mut logits = linear_proj(&h, head, None, self.vocab, self.d_model);
+                let next = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(self.eos_token);
+                if zeroize {
+                    oktin_protocol::zeroize_f32(&mut h);
+                    oktin_protocol::zeroize_f32(&mut logits);
+                }
+                if next == self.eos_token && step > 0 {
+                    break;
+                }
+                tokens.push(next);
+                history.push(next as usize);
+            }
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut enc);
+            }
+            return Ok(tokens);
+        }
+
+        // Stem-only fallback when no decoder transformer layers are loaded.
         let mut ctx = vec![0.0f32; self.d_model];
         for row in enc.chunks_exact(self.d_model) {
             for (c, &v) in ctx.iter_mut().zip(row) {
@@ -560,8 +1377,6 @@ impl WhisperModel {
         for c in &mut ctx {
             *c *= inv_f;
         }
-        let head = self.proj_out.as_deref().unwrap_or(&self.dec_embed);
-        let mut tokens = Vec::new();
         let mut prev = self.bos_token as usize;
         for step in 0..max_tokens.max(1) {
             let base = (prev % self.vocab) * self.d_model;
@@ -579,7 +1394,7 @@ impl WhisperModel {
                 }
             }
             if let Some((ref w, ref b)) = self.dec_norm {
-                crate::cpu_engine::layernorm_inplace(&mut h, w, b.as_deref(), 1e-5);
+                apply_layernorm_checked(&mut h, w, b.as_deref(), 1e-5)?;
             }
             let mut logits = linear_proj(&h, head, None, self.vocab, self.d_model);
             let next = logits
@@ -606,9 +1421,94 @@ impl WhisperModel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "audio"))]
 mod tests {
     use super::*;
+
+    fn make_attn(d_model: usize, n_heads: usize, seed: f32) -> WhisperAttention {
+        let m = |off: f32| -> Vec<f32> {
+            (0..d_model * d_model)
+                .map(|i| (((i as f32 + seed + off) * 0.73).sin()) * 0.35)
+                .collect()
+        };
+        WhisperAttention {
+            d_model,
+            n_heads,
+            q_proj_w: m(0.1),
+            q_proj_b: Some(vec![0.01; d_model]),
+            k_proj_w: m(1.3),
+            k_proj_b: None,
+            v_proj_w: m(2.7),
+            v_proj_b: Some(vec![-0.02; d_model]),
+            out_proj_w: m(4.1),
+            out_proj_b: Some(vec![0.0; d_model]),
+        }
+    }
+
+    fn make_encoder_layer(d_model: usize, n_heads: usize, ffn_dim: usize) -> WhisperEncoderLayer {
+        WhisperEncoderLayer {
+            d_model,
+            ffn_dim,
+            self_attn_norm_w: vec![1.0; d_model],
+            self_attn_norm_b: Some(vec![0.0; d_model]),
+            self_attn: make_attn(d_model, n_heads, 0.5),
+            final_norm_w: vec![1.0; d_model],
+            final_norm_b: Some(vec![0.0; d_model]),
+            fc1_w: (0..ffn_dim * d_model)
+                .map(|i| (i as f32 * 0.41).cos() * 0.25)
+                .collect(),
+            fc1_b: Some(vec![0.05; ffn_dim]),
+            fc2_w: (0..d_model * ffn_dim)
+                .map(|i| (i as f32 * 0.59).sin() * 0.25)
+                .collect(),
+            fc2_b: Some(vec![-0.01; d_model]),
+        }
+    }
+
+    fn make_decoder_layer(d_model: usize, n_heads: usize, ffn_dim: usize) -> WhisperDecoderLayer {
+        WhisperDecoderLayer {
+            d_model,
+            ffn_dim,
+            self_attn_norm_w: vec![1.0; d_model],
+            self_attn_norm_b: Some(vec![0.0; d_model]),
+            self_attn: make_attn(d_model, n_heads, 2.0),
+            encoder_attn_norm_w: vec![1.0; d_model],
+            encoder_attn_norm_b: Some(vec![0.0; d_model]),
+            encoder_attn: make_attn(d_model, n_heads, 5.0),
+            final_norm_w: vec![1.0; d_model],
+            final_norm_b: Some(vec![0.0; d_model]),
+            fc1_w: (0..ffn_dim * d_model)
+                .map(|i| (i as f32 * 0.37).sin() * 0.25)
+                .collect(),
+            fc1_b: Some(vec![0.02; ffn_dim]),
+            fc2_w: (0..d_model * ffn_dim)
+                .map(|i| (i as f32 * 0.61).cos() * 0.25)
+                .collect(),
+            fc2_b: Some(vec![0.01; d_model]),
+        }
+    }
+
+    fn make_test_wav(n_samples: usize) -> Vec<u8> {
+        let mut wav = Vec::new();
+        let data_len = (n_samples * 2) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..n_samples {
+            let s = ((2.0 * PI * 440.0 * i as f32 / 16000.0).sin() * 12000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        wav
+    }
 
     #[test]
     fn test_fft_and_log_mel_spectrogram() {
@@ -651,12 +1551,10 @@ mod tests {
         assert_eq!(samples.len(), 4);
         assert!((samples[1] - 0.5).abs() < 1e-3);
 
-        // Zero channels must be rejected cleanly.
         let mut bad_ch = wav.clone();
         bad_ch[22..24].copy_from_slice(&0u16.to_le_bytes());
         assert!(decode_wav_pcm_f32(&bad_ch).is_err());
 
-        // Zero sample rate must be rejected cleanly.
         let mut bad_sr = wav;
         bad_sr[24..28].copy_from_slice(&0u32.to_le_bytes());
         assert!(decode_wav_pcm_f32(&bad_sr).is_err());
@@ -664,25 +1562,7 @@ mod tests {
 
     #[test]
     fn test_whisper_model_transcribe_wav_e2e() {
-        let mut wav = Vec::new();
-        let n_samples = 640usize;
-        let data_len = (n_samples * 2) as u32;
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&16000u32.to_le_bytes());
-        wav.extend_from_slice(&32000u32.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_len.to_le_bytes());
-        for i in 0..n_samples {
-            let s = ((2.0 * PI * 440.0 * i as f32 / 16000.0).sin() * 12000.0) as i16;
-            wav.extend_from_slice(&s.to_le_bytes());
-        }
+        let wav = make_test_wav(640);
         let wm = WhisperModel {
             d_model: 4,
             n_mels: 8,
@@ -694,9 +1574,11 @@ mod tests {
             conv2_b: Some(vec![0.0; 4]),
             conv2_k: 3,
             enc_pos: None,
+            encoder_layers: Vec::new(),
             enc_norm: Some((vec![1.0; 4], None)),
             dec_embed: (0..24).map(|i| (i as f32) * 0.05).collect(),
             dec_pos: None,
+            decoder_layers: Vec::new(),
             dec_norm: Some((vec![1.0; 4], None)),
             proj_out: None,
             bos_token: 0,
@@ -705,5 +1587,95 @@ mod tests {
         let toks = wm.transcribe_wav(&wav, 4, true).expect("transcribe");
         assert!(!toks.is_empty());
         assert!(toks.len() <= 4);
+    }
+
+    #[test]
+    fn test_whisper_encoder_decoder_layers_e2e_and_causal_mask() {
+        let d_model = 4usize;
+        let n_heads = 2usize;
+        let ffn_dim = 8usize;
+        let enc_layer = make_encoder_layer(d_model, n_heads, ffn_dim);
+        let dec_layer = make_decoder_layer(d_model, n_heads, ffn_dim);
+
+        let enc_in: Vec<f32> = (0..3 * d_model)
+            .map(|i| ((i as f32 + 1.0) * 0.31).sin())
+            .collect();
+        let enc_out = enc_layer.forward(&enc_in, 3).expect("encoder forward");
+        assert_eq!(enc_out.len(), 3 * d_model);
+        assert!(enc_out.iter().all(|v| v.is_finite()));
+        assert!(enc_out.iter().any(|&v| v.abs() > 1e-4));
+
+        let dec_in_a: Vec<f32> = (0..3 * d_model)
+            .map(|i| ((i as f32 + 2.0) * 0.47).cos())
+            .collect();
+        let mut dec_in_b = dec_in_a.clone();
+        // Perturb only token index 2 (future token relative to indices 0 and 1).
+        for v in &mut dec_in_b[2 * d_model..] {
+            *v += 3.5;
+        }
+
+        let dec_out_a = dec_layer
+            .forward(&dec_in_a, 3, &enc_out, 3)
+            .expect("decoder forward a");
+        let dec_out_b = dec_layer
+            .forward(&dec_in_b, 3, &enc_out, 3)
+            .expect("decoder forward b");
+        assert_eq!(dec_out_a.len(), 3 * d_model);
+        assert!(dec_out_a.iter().all(|v| v.is_finite()));
+        assert!(dec_out_b.iter().all(|v| v.is_finite()));
+        assert!(dec_out_a.iter().any(|&v| v.abs() > 1e-4));
+
+        // Causal mask: positions 0 and 1 must be invariant to changes at position 2.
+        for i in 0..2 * d_model {
+            assert!(
+                (dec_out_a[i] - dec_out_b[i]).abs() < 1e-6,
+                "causal leak at index {i}: {} vs {}",
+                dec_out_a[i],
+                dec_out_b[i]
+            );
+        }
+        // Position 2 must reflect its perturbed input.
+        assert!(
+            dec_out_a[2 * d_model..]
+                .iter()
+                .zip(&dec_out_b[2 * d_model..])
+                .any(|(a, b)| (a - b).abs() > 1e-3),
+            "decoder ignored perturbed current token"
+        );
+
+        // Full 1-layer WhisperModel E2E forward via transcribe_wav.
+        let wav = make_test_wav(640);
+        let wm = WhisperModel {
+            d_model,
+            n_mels: 8,
+            vocab: 6,
+            conv1_w: vec![0.05; d_model * 8 * 3],
+            conv1_b: Some(vec![0.0; d_model]),
+            conv1_k: 3,
+            conv2_w: vec![0.05; d_model * d_model * 3],
+            conv2_b: Some(vec![0.0; d_model]),
+            conv2_k: 3,
+            enc_pos: None,
+            encoder_layers: vec![enc_layer.clone()],
+            enc_norm: Some((vec![1.0; d_model], None)),
+            dec_embed: (0..6 * d_model).map(|i| (i as f32) * 0.05 - 0.3).collect(),
+            dec_pos: None,
+            decoder_layers: vec![dec_layer.clone()],
+            dec_norm: Some((vec![1.0; d_model], None)),
+            proj_out: None,
+            bos_token: 0,
+            eos_token: 5,
+        };
+        let toks = wm
+            .transcribe_wav(&wav, 4, true)
+            .expect("1-layer transcribe");
+        assert!(!toks.is_empty());
+        assert!(toks.len() <= 4);
+
+        // Malformed dimensions must return Err without panicking.
+        assert!(enc_layer.forward(&enc_in[..d_model - 1], 3).is_err());
+        assert!(enc_layer.forward(&enc_in, 0).is_err());
+        assert!(dec_layer.forward(&dec_in_a, 2, &enc_out, 3).is_err());
+        assert!(dec_layer.forward(&dec_in_a, 3, &enc_out, 0).is_err());
     }
 }

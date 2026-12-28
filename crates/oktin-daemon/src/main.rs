@@ -397,10 +397,12 @@ fn cmd_up(args: &[String]) {
             let weights_per_layer =
                 (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
             let kv_per_layer = match kv_quant {
-                oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
-                    (3 * (max_seq as u64) * kv_dim) / 2
+                oktin_protocol::KvMode::K8V4
+                | oktin_protocol::KvMode::Turbo
+                | oktin_protocol::KvMode::Affine4 => (3 * (max_seq as u64) * kv_dim) / 2,
+                oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => {
+                    2 * (max_seq as u64) * kv_dim
                 }
-                oktin_protocol::KvMode::Q8 => 2 * (max_seq as u64) * kv_dim,
                 oktin_protocol::KvMode::Bf16 => 4 * (max_seq as u64) * kv_dim,
             };
             let has_untied_lm_head = loader

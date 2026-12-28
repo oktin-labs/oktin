@@ -166,6 +166,19 @@ impl ResidentCudaEngine {
         layers: Vec<ResidentLayerWeights>,
         kv_quant: oktin_protocol::KvMode,
     ) -> Result<Self, CudaError> {
+        if matches!(
+            kv_quant,
+            oktin_protocol::KvMode::Affine8 | oktin_protocol::KvMode::Affine4
+        ) {
+            eprintln!(
+                "oktin-cuda: KvMode::{kv_quant} currently aliases symmetric {} CUDA kernels (no affine zero-point buffer)",
+                if kv_quant == oktin_protocol::KvMode::Affine8 {
+                    "q8"
+                } else {
+                    "k8v4"
+                }
+            );
+        }
         let n_layers = layers.len();
         let (k_bytes, v_bytes, scale_bytes) = match kv_quant {
             oktin_protocol::KvMode::Bf16 => (
@@ -173,12 +186,14 @@ impl ResidentCudaEngine {
                 cfg.max_seq * cfg.kv_dim * 2,
                 0,
             ),
-            oktin_protocol::KvMode::Q8 => (
+            oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.num_kv_heads * 4,
             ),
-            oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => (
+            oktin_protocol::KvMode::K8V4
+            | oktin_protocol::KvMode::Turbo
+            | oktin_protocol::KvMode::Affine4 => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * (cfg.kv_dim / 2),
                 cfg.max_seq * cfg.num_kv_heads * 4,

@@ -112,10 +112,19 @@ jobs:
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
-  # Dual CUDA Release Track (reference matrix for GPU release jobs):
-  #   - Modern CUDA 13.x: --features cuda,nvrtc, sm_75/80/86/89/90/100/120 (TU116 GTX 1660 uses dp4a/HFMA, no HMMA required)
-  #   - Legacy CUDA 12.9.x: --features cuda,nvrtc, sm_50/61/75/80/86/89 (Windows: VS 2022 / MSVC v143)
-  #   - Windows ROCm: set HIP_PATH, build with --features rocm (RDNA 1 gfx1010/1012 through RDNA 4 gfx1200/1201); fallback: --device vulkan
+  # Dual CUDA Release Track (v0.1.4 reference matrix for GPU release builds):
+  #   Pre-built CPU/Metal release assets above do not ship CUDA/ROCm binaries because standard
+  #   GitHub runners lack nvcc/hipcc toolkits. Build GPU assets on runners with the target SDK:
+  #   - Modern CUDA 13.x: --features cuda,nvrtc
+  #       OKTIN_CUDA_ARCH=sm_75,sm_80,sm_86,sm_89,sm_90,sm_100,sm_120
+  #       (TU116 GTX 1660 uses dp4a/HFMA, no HMMA required; nvcc required at build time)
+  #   - Legacy CUDA 12.9.x: --features cuda,nvrtc
+  #       OKTIN_CUDA_ARCH=sm_50,sm_61,sm_75,sm_80,sm_86,sm_89
+  #       (Windows: VS 2022 / MSVC v143; CUDA_PATH/CUDA_HOME must point to toolkit root)
+  #   - NVRTC note: enabling `nvrtc` alongside `cuda` enables runtime PTX compilation fallback
+  #       for GPUs whose sm_xx cubin is not embedded in the fatbin.
+  #   - Windows/Linux ROCm: set HIP_PATH or ROCM_PATH, build with --features rocm
+  #       (RDNA 1 gfx1010/1012 through RDNA 4 gfx1200/1201, CDNA 3 gfx942); fallback: --device vulkan
   publish:
     name: Publish Release Assets
     needs: build

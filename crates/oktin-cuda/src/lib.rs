@@ -518,6 +518,31 @@ mod ffi {
         ) -> i32;
 
         pub fn oktin_argmax_sample(d_logits: *const f32, n: i32, d_out_idx: *mut u32) -> i32;
+
+        pub fn oktin_launch_causal_conv1d_silu_f32(
+            d_input: *const f32,
+            d_conv_state: *mut f32,
+            d_weight: *const f32,
+            d_bias: *const f32,
+            conv_dim: i32,
+            kernel_size: i32,
+            d_out: *mut f32,
+        ) -> i32;
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn oktin_launch_deltanet_recurrent_step_f32(
+            d_state: *mut f32,
+            d_q: *const f32,
+            d_k: *const f32,
+            d_v: *const f32,
+            d_a_raw: *const f32,
+            d_b_raw: *const f32,
+            d_a_log: *const f32,
+            d_dt_bias: *const f32,
+            num_heads: i32,
+            head_dim: i32,
+            d_out: *mut f32,
+        ) -> i32;
     }
 }
 
@@ -611,6 +636,237 @@ impl CudaDevice {
                 out.as_mut_ptr() as *mut c_void,
                 d_out.as_ptr(),
                 out_len * 4,
+            ))?;
+            Ok(out)
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn causal_conv1d_silu_step(
+        &self,
+        _input: &[f32],
+        _conv_state: &mut [f32],
+        _weight: &[f32],
+        _bias: Option<&[f32]>,
+        _conv_dim: usize,
+        _kernel_size: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn causal_conv1d_silu_step(
+        &self,
+        input: &[f32],
+        conv_state: &mut [f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        conv_dim: usize,
+        kernel_size: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
+        use std::ffi::c_void;
+        let hist = kernel_size.saturating_sub(1);
+        let st_need = conv_dim
+            .checked_mul(hist)
+            .ok_or(CudaError::KernelError(-1))?;
+        let w_need = conv_dim
+            .checked_mul(kernel_size)
+            .ok_or(CudaError::KernelError(-1))?;
+        if conv_dim == 0
+            || kernel_size == 0
+            || input.len() < conv_dim
+            || weight.len() < w_need
+            || conv_state.len() < st_need
+            || bias.is_some_and(|b| b.len() < conv_dim)
+        {
+            return Err(CudaError::KernelError(-1));
+        }
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            let d_in = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                input.as_ptr() as *const u8,
+                conv_dim * 4,
+            ))?;
+            let d_st = if st_need > 0 {
+                Some(DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                    conv_state.as_ptr() as *const u8,
+                    st_need * 4,
+                ))?)
+            } else {
+                None
+            };
+            let d_w = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                weight.as_ptr() as *const u8,
+                w_need * 4,
+            ))?;
+            let d_b = if let Some(b) = bias {
+                Some(DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                    b.as_ptr() as *const u8,
+                    conv_dim * 4,
+                ))?)
+            } else {
+                None
+            };
+            let d_out = DeviceBuf::alloc(conv_dim * 4)?;
+
+            chk(ffi::oktin_launch_causal_conv1d_silu_f32(
+                d_in.as_f32_ptr(),
+                d_st.as_ref()
+                    .map_or(std::ptr::null_mut(), |buf| buf.as_f32_ptr()),
+                d_w.as_f32_ptr(),
+                d_b.as_ref()
+                    .map_or(std::ptr::null(), |buf| buf.as_f32_ptr()),
+                conv_dim as i32,
+                kernel_size as i32,
+                d_out.as_f32_ptr(),
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+
+            if let Some(st_buf) = d_st {
+                chk(ffi::oktin_cuda_memcpy_d2h(
+                    conv_state.as_mut_ptr() as *mut c_void,
+                    st_buf.as_ptr(),
+                    st_need * 4,
+                ))?;
+            }
+            let mut out = vec![0.0f32; conv_dim];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out.as_ptr(),
+                conv_dim * 4,
+            ))?;
+            Ok(out)
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_recurrent_step(
+        &self,
+        _state: &mut [f32],
+        _q: &[f32],
+        _k: &[f32],
+        _v: &[f32],
+        _a_raw: &[f32],
+        _b_raw: &[f32],
+        _a_log: &[f32],
+        _dt_bias: &[f32],
+        _num_heads: usize,
+        _head_dim: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_recurrent_step(
+        &self,
+        state: &mut [f32],
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        a_raw: &[f32],
+        b_raw: &[f32],
+        a_log: &[f32],
+        dt_bias: &[f32],
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
+        use std::ffi::c_void;
+        let qkv = num_heads
+            .checked_mul(head_dim)
+            .ok_or(CudaError::KernelError(-1))?;
+        let state_elems = qkv
+            .checked_mul(head_dim)
+            .ok_or(CudaError::KernelError(-1))?;
+        if num_heads == 0
+            || head_dim == 0
+            || state.len() < state_elems
+            || q.len() < qkv
+            || k.len() < qkv
+            || v.len() < qkv
+            || a_raw.len() < num_heads
+            || b_raw.len() < num_heads
+            || a_log.len() < num_heads
+            || dt_bias.len() < num_heads
+        {
+            return Err(CudaError::KernelError(-1));
+        }
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            let d_st = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                state.as_ptr() as *const u8,
+                state_elems * 4,
+            ))?;
+            let d_q = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                q.as_ptr() as *const u8,
+                qkv * 4,
+            ))?;
+            let d_k = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                k.as_ptr() as *const u8,
+                qkv * 4,
+            ))?;
+            let d_v = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                v.as_ptr() as *const u8,
+                qkv * 4,
+            ))?;
+            let d_ar = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                a_raw.as_ptr() as *const u8,
+                num_heads * 4,
+            ))?;
+            let d_br = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                b_raw.as_ptr() as *const u8,
+                num_heads * 4,
+            ))?;
+            let d_al = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                a_log.as_ptr() as *const u8,
+                num_heads * 4,
+            ))?;
+            let d_dt = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                dt_bias.as_ptr() as *const u8,
+                num_heads * 4,
+            ))?;
+            let d_out = DeviceBuf::alloc(qkv * 4)?;
+
+            chk(ffi::oktin_launch_deltanet_recurrent_step_f32(
+                d_st.as_f32_ptr(),
+                d_q.as_f32_ptr(),
+                d_k.as_f32_ptr(),
+                d_v.as_f32_ptr(),
+                d_ar.as_f32_ptr(),
+                d_br.as_f32_ptr(),
+                d_al.as_f32_ptr(),
+                d_dt.as_f32_ptr(),
+                num_heads as i32,
+                head_dim as i32,
+                d_out.as_f32_ptr(),
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                state.as_mut_ptr() as *mut c_void,
+                d_st.as_ptr(),
+                state_elems * 4,
+            ))?;
+            let mut out = vec![0.0f32; qkv];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out.as_ptr(),
+                qkv * 4,
             ))?;
             Ok(out)
         }

@@ -75,3 +75,38 @@ jobs:
           else
             echo "Metal toolchain not installed on runner; skipping shader compile check."
           fi
+
+  gpu-feature-checks:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: CUDA / NVRTC compile check (Linux x86_64, when SDK installed)
+            kind: cuda
+          - name: ROCm / HIP compile check (Linux x86_64, when SDK installed)
+            kind: rocm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check CUDA & NVRTC features
+        if: matrix.kind == 'cuda'
+        run: |
+          if command -v nvcc >/dev/null 2>&1 || [ -x "${CUDA_HOME:-/nonexistent}/bin/nvcc" ] || [ -x "${CUDA_PATH:-/nonexistent}/bin/nvcc" ]; then
+            cargo check --locked -p oktin-cuda -p oktin-daemon --features cuda
+            cargo check --locked -p oktin-cuda -p oktin-daemon --features cuda,nvrtc
+          else
+            echo "::notice::CUDA toolkit (nvcc) not installed on standard ubuntu-latest runner; skipping --features cuda/nvrtc compile check."
+            echo "To run this check, use a runner with CUDA toolkit installed and CUDA_HOME/CUDA_PATH set."
+          fi
+      - name: Check ROCm / HIP features
+        if: matrix.kind == 'rocm'
+        run: |
+          if command -v hipcc >/dev/null 2>&1 || [ -x "${HIP_PATH:-/nonexistent}/bin/hipcc" ] || [ -x "${ROCM_PATH:-/nonexistent}/bin/hipcc" ]; then
+            cargo check --locked -p oktin-rocm -p oktin-daemon --features rocm
+          else
+            echo "::notice::ROCm/HIP toolkit (hipcc) not installed on standard ubuntu-latest runner; skipping --features rocm compile check."
+            echo "To run this check, use a runner with ROCm/HIP SDK installed and HIP_PATH or ROCM_PATH set."
+          fi

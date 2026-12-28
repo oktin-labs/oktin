@@ -233,4 +233,252 @@ mod tests {
         assert_eq!(st.total_admitted, 8);
         assert_eq!(st.total_completed, 8);
     }
+
+    #[test]
+    fn batch_scheduler_clamps_zero_bounds_to_one() {
+        let sched = BatchScheduler::new(0, 0);
+        sched
+            .enqueue(BatchTicket {
+                request_id: "only".to_string(),
+                tenant_id: "t-0".to_string(),
+                prompt_tokens: 8,
+                max_new_tokens: 8,
+            })
+            .expect("clamped queue depth of 1 accepts first ticket");
+        assert!(
+            sched
+                .enqueue(BatchTicket {
+                    request_id: "second".to_string(),
+                    tenant_id: "t-0".to_string(),
+                    prompt_tokens: 8,
+                    max_new_tokens: 8,
+                })
+                .is_err()
+        );
+        let batch = sched.admit_next_batch();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].ticket.request_id, "only");
+        assert_eq!(sched.stats().active_slots, 1);
+        drop(batch);
+        assert_eq!(sched.stats().active_slots, 0);
+        assert_eq!(sched.stats().total_rejected, 1);
+    }
+
+    #[test]
+    fn batch_scheduler_isolates_tickets_and_preserves_fifo_reuse() {
+        let sched = BatchScheduler::new(2, 4);
+        for i in 0..4 {
+            sched
+                .enqueue(BatchTicket {
+                    request_id: format!("seq-{i}"),
+                    tenant_id: format!("tenant-{}", i % 2),
+                    prompt_tokens: 10 + i,
+                    max_new_tokens: 20 + i,
+                })
+                .expect("enqueue");
+        }
+
+        let mut first = sched.admit_next_batch();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].ticket.request_id, "seq-0");
+        assert_eq!(first[0].ticket.tenant_id, "tenant-0");
+        assert_eq!(first[1].ticket.request_id, "seq-1");
+        assert_eq!(first[1].ticket.tenant_id, "tenant-1");
+
+        // Releasing only seq-0 leaves seq-1 active and admits exactly seq-2.
+        let released = first.remove(0);
+        drop(released);
+        assert_eq!(sched.stats().active_slots, 1);
+
+        let second = sched.admit_next_batch();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].ticket.request_id, "seq-2");
+        assert_eq!(sched.stats().active_slots, 2);
+
+        drop(first);
+        drop(second);
+        let third = sched.admit_next_batch();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].ticket.request_id, "seq-3");
+        drop(third);
+
+        let st = sched.stats();
+        assert_eq!(st.active_slots, 0);
+        assert_eq!(st.queued, 0);
+        assert_eq!(st.total_admitted, 4);
+        assert_eq!(st.total_completed, 4);
+        assert_eq!(st.total_rejected, 0);
+    }
+
+    #[test]
+    fn acquire_slot_enforces_backpressure_and_releases_on_drop() {
+        let sched = BatchScheduler::new(1, 1);
+        let guard = sched
+            .acquire_slot(BatchTicket {
+                request_id: "holder".to_string(),
+                tenant_id: "t-a".to_string(),
+                prompt_tokens: 32,
+                max_new_tokens: 64,
+            })
+            .expect("acquire first slot");
+        assert_eq!(sched.stats().active_slots, 1);
+
+        // Fill queue depth of 1 via enqueue, then verify acquire_slot rejects with backpressure.
+        sched
+            .enqueue(BatchTicket {
+                request_id: "queued".to_string(),
+                tenant_id: "t-b".to_string(),
+                prompt_tokens: 16,
+                max_new_tokens: 16,
+            })
+            .expect("fill queue");
+        assert!(
+            sched
+                .acquire_slot(BatchTicket {
+                    request_id: "overflow".to_string(),
+                    tenant_id: "t-c".to_string(),
+                    prompt_tokens: 4,
+                    max_new_tokens: 4,
+                })
+                .is_err()
+        );
+
+        drop(guard);
+        let next = sched.admit_next_batch();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].ticket.request_id, "queued");
+        drop(next);
+
+        let st = sched.stats();
+        assert_eq!(st.active_slots, 0);
+        assert_eq!(st.queued, 0);
+        assert_eq!(st.total_admitted, 2);
+        assert_eq!(st.total_completed, 2);
+        assert_eq!(st.total_rejected, 1);
+    }
+
+    #[test]
+    fn acquire_slot_unblocks_when_holder_drops() {
+        let sched = BatchScheduler::new(1, 2);
+        let holder = sched
+            .acquire_slot(BatchTicket {
+                request_id: "holder".to_string(),
+                tenant_id: "t-0".to_string(),
+                prompt_tokens: 16,
+                max_new_tokens: 32,
+            })
+            .expect("acquire holder");
+
+        let sched_bg = sched.clone();
+        let handle = std::thread::spawn(move || {
+            let waiter = sched_bg
+                .acquire_slot(BatchTicket {
+                    request_id: "waiter".to_string(),
+                    tenant_id: "t-1".to_string(),
+                    prompt_tokens: 8,
+                    max_new_tokens: 16,
+                })
+                .expect("waiter acquires once holder drops");
+            assert_eq!(waiter.ticket.request_id, "waiter");
+            drop(waiter);
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sched.stats().queued == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter thread did not enqueue within 5s"
+            );
+            std::thread::yield_now();
+        }
+        drop(holder);
+        handle.join().expect("waiter thread completes");
+
+        let st = sched.stats();
+        assert_eq!(st.active_slots, 0);
+        assert_eq!(st.queued, 0);
+        assert_eq!(st.total_admitted, 2);
+        assert_eq!(st.total_completed, 2);
+    }
+
+    #[test]
+    fn acquire_slot_never_deadlocks_alongside_admit_next_batch() {
+        let sched = BatchScheduler::new(1, 2);
+        let holder = sched
+            .acquire_slot(BatchTicket {
+                request_id: "holder".to_string(),
+                tenant_id: "t-0".to_string(),
+                prompt_tokens: 8,
+                max_new_tokens: 8,
+            })
+            .expect("acquire holder");
+
+        let sched_bg = sched.clone();
+        let handle = std::thread::spawn(move || {
+            sched_bg.acquire_slot(BatchTicket {
+                request_id: "contended".to_string(),
+                tenant_id: "t-1".to_string(),
+                prompt_tokens: 8,
+                max_new_tokens: 8,
+            })
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sched.stats().queued == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter thread did not enqueue within 5s"
+            );
+            std::thread::yield_now();
+        }
+        drop(holder);
+        let stolen = sched.admit_next_batch();
+        let result = handle.join().expect("waiter thread finishes");
+
+        // Exactly one caller wins admission; the other sees clean Err/empty without deadlocking.
+        match (stolen.is_empty(), result) {
+            (false, Err(_)) => {
+                assert_eq!(stolen.len(), 1);
+                assert_eq!(stolen[0].ticket.request_id, "contended");
+            }
+            (true, Ok(guard)) => {
+                assert_eq!(guard.ticket.request_id, "contended");
+                drop(guard);
+            }
+            (empty, res) => panic!(
+                "unexpected admission outcome: stolen_empty={empty}, waiter={}",
+                res.is_ok()
+            ),
+        }
+
+        drop(stolen);
+        let st = sched.stats();
+        assert_eq!(st.active_slots, 0);
+        assert_eq!(st.queued, 0);
+        assert_eq!(st.total_admitted, 2);
+        assert_eq!(st.total_completed, 2);
+    }
+
+    #[test]
+    fn dropped_guard_during_panic_still_releases_slot() {
+        let sched = BatchScheduler::new(1, 2);
+        let sched_panic = sched.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = sched_panic
+                .acquire_slot(BatchTicket {
+                    request_id: "boom".to_string(),
+                    tenant_id: "t-err".to_string(),
+                    prompt_tokens: 16,
+                    max_new_tokens: 16,
+                })
+                .expect("acquire");
+            panic!("simulated request panic");
+        }));
+        assert!(res.is_err());
+
+        let st = sched.stats();
+        assert_eq!(st.active_slots, 0);
+        assert_eq!(st.total_admitted, 1);
+        assert_eq!(st.total_completed, 1);
+    }
 }

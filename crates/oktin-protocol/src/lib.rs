@@ -255,6 +255,8 @@ pub enum KvMode {
     #[default]
     K8V4,
     Turbo,
+    Affine8,
+    Affine4,
 }
 
 impl KvMode {
@@ -264,6 +266,8 @@ impl KvMode {
             Self::Q8 => "q8",
             Self::K8V4 => "k8v4",
             Self::Turbo => "turbo",
+            Self::Affine8 => "affine8",
+            Self::Affine4 => "affine4",
         }
     }
 
@@ -273,8 +277,16 @@ impl KvMode {
             "q8" | "int8" | "q8_0" => Some(Self::Q8),
             "k8v4" | "q8q4" | "auto" => Some(Self::K8V4),
             "turbo" | "fast_turbo" | "kv_turbo" | "turboquant" => Some(Self::Turbo),
+            "affine8" | "aff8" => Some(Self::Affine8),
+            "affine4" | "aff4" => Some(Self::Affine4),
             _ => None,
         }
+    }
+}
+
+impl fmt::Display for KvMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -685,6 +697,12 @@ mod tests {
         );
         assert_eq!(KvMode::parse("turbo"), Some(KvMode::Turbo));
         assert_eq!(KvMode::parse("k8v4"), Some(KvMode::K8V4));
+        assert_eq!(KvMode::parse("affine8"), Some(KvMode::Affine8));
+        assert_eq!(KvMode::parse("affine4"), Some(KvMode::Affine4));
+        assert_eq!(KvMode::Affine8.as_str(), "affine8");
+        assert_eq!(KvMode::Affine4.as_str(), "affine4");
+        assert_eq!(KvMode::Affine8.to_string(), "affine8");
+        assert_eq!(KvMode::Affine4.to_string(), "affine4");
         assert_eq!(KvMode::parse("invalid"), None);
     }
 

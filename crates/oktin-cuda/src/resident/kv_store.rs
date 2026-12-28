@@ -25,12 +25,14 @@ impl ResidentCudaEngine {
                 cfg.max_seq * cfg.kv_dim * 2,
                 0,
             ),
-            oktin_protocol::KvMode::Q8 => (
+            oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.num_kv_heads * 4,
             ),
-            oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => (
+            oktin_protocol::KvMode::K8V4
+            | oktin_protocol::KvMode::Turbo
+            | oktin_protocol::KvMode::Affine4 => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * (cfg.kv_dim / 2),
                 cfg.max_seq * cfg.num_kv_heads * 4,
@@ -493,4 +495,35 @@ pub fn turbo_fwht_rotate_f32(
         *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::MultiSeqKvPool;
+
+    #[test]
+    fn test_multi_seq_kv_pool_isolation_exhaustion_and_reuse() {
+        let mut pool = MultiSeqKvPool::new(2, 4096);
+        assert_eq!(pool.max_slots(), 2);
+        assert_eq!(pool.active_slots(), 0);
+
+        let s1 = pool.allocate_slot(101).unwrap();
+        let s2 = pool.allocate_slot(202).unwrap();
+        assert_ne!(s1, s2);
+        assert_eq!(pool.allocate_slot(101), Some(s1));
+        assert_eq!(pool.slot_offset(101), Some(s1 * 4096));
+        assert_eq!(pool.slot_offset(202), Some(s2 * 4096));
+        assert_eq!(pool.allocate_slot(303), None);
+        assert_eq!(pool.active_slots(), 2);
+
+        assert!(pool.release_slot(101));
+        assert!(!pool.release_slot(101));
+        assert_eq!(pool.slot_offset(101), None);
+        assert_eq!(pool.allocate_slot(303), Some(s1));
+
+        pool.reset_all();
+        assert_eq!(pool.active_slots(), 0);
+        assert_eq!(pool.slot_offset(202), None);
+        assert_eq!(pool.slot_offset(303), None);
+    }
 }

@@ -271,203 +271,31 @@ impl ResidentCudaEngine {
                     ))?;
                 }
 
-                if self.kv_quant == oktin_protocol::KvMode::K8V4
-                    || self.kv_quant == oktin_protocol::KvMode::Turbo
-                {
-                    chk(oktin_rope_kv_append_k8v4_g(
-                        self.d_q.as_f32_ptr(),
-                        self.d_k.as_f32_ptr(),
-                        self.d_v.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *mut i8,
-                        self.v_caches[i].as_ptr() as *mut u8,
-                        self.k_scales[i].as_f32_ptr(),
-                        self.v_scales[i].as_f32_ptr(),
-                        self.d_inv_freq.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rotary_dim as i32,
-                        d_params,
-                    ))?;
-                    chk(oktin_gqa_attention_kv_k8v4_g(
-                        self.d_q.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *const i8,
-                        self.v_caches[i].as_ptr() as *const u8,
-                        self.k_scales[i].as_f32_ptr() as *const f32,
-                        self.v_scales[i].as_f32_ptr() as *const f32,
-                        self.d_attn.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        d_params,
-                        scale,
-                    ))?;
-                    if can_dp4a_q {
-                        if let Some((ow, os)) = layer.o_w.q4_ptrs() {
-                            chk(oktin_quantize_q8_g64(
-                                self.d_attn.as_f32_ptr(),
-                                self.d_x_pairs.as_ptr(),
-                                self.d_x_scales.as_f32_ptr(),
-                                self.d_x_bias.as_f32_ptr(),
-                                cfg.q_dim as i32,
-                            ))?;
-                            chk(oktin_q4_gemv_dp4a(
-                                ow,
-                                os,
-                                std::ptr::null(),
-                                self.d_x_pairs.as_ptr(),
-                                self.d_x_scales.as_f32_ptr(),
-                                self.d_x_bias.as_f32_ptr(),
-                                self.d_proj.as_f32_ptr(),
-                                cfg.hidden as i32,
-                                cfg.q_dim as i32,
-                            ))?;
-                        } else {
-                            chk(layer.o_w.gemv(
-                                self.d_attn.as_f32_ptr(),
-                                self.d_proj.as_f32_ptr(),
-                                cfg.hidden as i32,
-                                cfg.q_dim as i32,
-                            ))?;
-                        }
-                    } else {
-                        chk(layer.o_w.gemv(
-                            self.d_attn.as_f32_ptr(),
-                            self.d_proj.as_f32_ptr(),
-                            cfg.hidden as i32,
-                            cfg.q_dim as i32,
-                        ))?;
-                    }
-                } else if self.kv_quant == oktin_protocol::KvMode::Q8 {
-                    chk(oktin_rope_kv_append_q8_g(
-                        self.d_q.as_f32_ptr(),
-                        self.d_k.as_f32_ptr(),
-                        self.d_v.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *mut i8,
-                        self.v_caches[i].as_ptr() as *mut i8,
-                        self.k_scales[i].as_f32_ptr(),
-                        self.v_scales[i].as_f32_ptr(),
-                        self.d_inv_freq.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rotary_dim as i32,
-                        d_params,
-                    ))?;
-                    chk(oktin_gqa_attention_kv_q8_g(
-                        self.d_q.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *const i8,
-                        self.v_caches[i].as_ptr() as *const i8,
-                        self.k_scales[i].as_f32_ptr() as *const f32,
-                        self.v_scales[i].as_f32_ptr() as *const f32,
-                        self.d_attn.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        d_params,
-                        scale,
-                    ))?;
-                    if can_dp4a_q {
-                        if let Some((ow, os)) = layer.o_w.q4_ptrs() {
-                            chk(oktin_quantize_q8_g64(
-                                self.d_attn.as_f32_ptr(),
-                                self.d_x_pairs.as_ptr(),
-                                self.d_x_scales.as_f32_ptr(),
-                                self.d_x_bias.as_f32_ptr(),
-                                cfg.q_dim as i32,
-                            ))?;
-                            chk(oktin_q4_gemv_dp4a(
-                                ow,
-                                os,
-                                std::ptr::null(),
-                                self.d_x_pairs.as_ptr(),
-                                self.d_x_scales.as_f32_ptr(),
-                                self.d_x_bias.as_f32_ptr(),
-                                self.d_proj.as_f32_ptr(),
-                                cfg.hidden as i32,
-                                cfg.q_dim as i32,
-                            ))?;
-                        } else {
-                            chk(layer.o_w.gemv(
-                                self.d_attn.as_f32_ptr(),
-                                self.d_proj.as_f32_ptr(),
-                                cfg.hidden as i32,
-                                cfg.q_dim as i32,
-                            ))?;
-                        }
-                    } else {
-                        chk(layer.o_w.gemv(
-                            self.d_attn.as_f32_ptr(),
-                            self.d_proj.as_f32_ptr(),
-                            cfg.hidden as i32,
-                            cfg.q_dim as i32,
-                        ))?;
-                    }
-                } else {
-                    chk(oktin_rope_kv_append_g(
-                        self.d_q.as_f32_ptr(),
-                        self.d_k.as_f32_ptr(),
-                        self.d_v.as_f32_ptr(),
-                        self.k_caches[i].as_ptr(),
-                        self.v_caches[i].as_ptr(),
-                        self.d_inv_freq.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rotary_dim as i32,
-                        d_params,
-                    ))?;
-
-                    if can_dp4a_q && cfg.head_dim.is_multiple_of(64) && cfg.head_dim <= 256 {
-                        if let Some((ow, os)) = layer.o_w.q4_ptrs() {
-                            chk(oktin_gqa_attention_kv_bf16_q8_g(
-                                self.d_q.as_f32_ptr(),
-                                self.k_caches[i].as_ptr(),
-                                self.v_caches[i].as_ptr(),
-                                self.d_x_pairs.as_ptr(),
-                                self.d_x_scales.as_f32_ptr(),
-                                self.d_x_bias.as_f32_ptr(),
-                                cfg.num_heads as i32,
-                                cfg.num_kv_heads as i32,
-                                cfg.head_dim as i32,
-                                d_params,
-                                scale,
-                            ))?;
-                            chk(oktin_q4_gemv_dp4a(
-                                ow,
-                                os,
-                                std::ptr::null(),
-                                self.d_x_pairs.as_ptr(),
-                                self.d_x_scales.as_f32_ptr(),
-                                self.d_x_bias.as_f32_ptr(),
-                                self.d_proj.as_f32_ptr(),
-                                cfg.hidden as i32,
-                                cfg.q_dim as i32,
-                            ))?;
-                        } else {
-                            chk(oktin_gqa_attention_kv_bf16_g(
-                                self.d_q.as_f32_ptr(),
-                                self.k_caches[i].as_ptr(),
-                                self.v_caches[i].as_ptr(),
-                                self.d_attn.as_f32_ptr(),
-                                cfg.num_heads as i32,
-                                cfg.num_kv_heads as i32,
-                                cfg.head_dim as i32,
-                                d_params,
-                                scale,
-                            ))?;
-                            chk(layer.o_w.gemv(
-                                self.d_attn.as_f32_ptr(),
-                                self.d_proj.as_f32_ptr(),
-                                cfg.hidden as i32,
-                                cfg.q_dim as i32,
-                            ))?;
-                        }
-                    } else {
-                        chk(oktin_gqa_attention_kv_bf16_g(
+                match self.kv_quant {
+                    oktin_protocol::KvMode::K8V4
+                    | oktin_protocol::KvMode::Turbo
+                    | oktin_protocol::KvMode::Affine4 => {
+                        chk(oktin_rope_kv_append_k8v4_g(
                             self.d_q.as_f32_ptr(),
-                            self.k_caches[i].as_ptr(),
-                            self.v_caches[i].as_ptr(),
+                            self.d_k.as_f32_ptr(),
+                            self.d_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *mut i8,
+                            self.v_caches[i].as_ptr() as *mut u8,
+                            self.k_scales[i].as_f32_ptr(),
+                            self.v_scales[i].as_f32_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
+                            d_params,
+                        ))?;
+                        chk(oktin_gqa_attention_kv_k8v4_g(
+                            self.d_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const u8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
                             self.d_attn.as_f32_ptr(),
                             cfg.num_heads as i32,
                             cfg.num_kv_heads as i32,
@@ -510,6 +338,182 @@ impl ResidentCudaEngine {
                                 cfg.hidden as i32,
                                 cfg.q_dim as i32,
                             ))?;
+                        }
+                    }
+                    oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => {
+                        chk(oktin_rope_kv_append_q8_g(
+                            self.d_q.as_f32_ptr(),
+                            self.d_k.as_f32_ptr(),
+                            self.d_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *mut i8,
+                            self.v_caches[i].as_ptr() as *mut i8,
+                            self.k_scales[i].as_f32_ptr(),
+                            self.v_scales[i].as_f32_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
+                            d_params,
+                        ))?;
+                        chk(oktin_gqa_attention_kv_q8_g(
+                            self.d_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const i8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
+                            self.d_attn.as_f32_ptr(),
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            d_params,
+                            scale,
+                        ))?;
+                        if can_dp4a_q {
+                            if let Some((ow, os)) = layer.o_w.q4_ptrs() {
+                                chk(oktin_quantize_q8_g64(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_x_pairs.as_ptr(),
+                                    self.d_x_scales.as_f32_ptr(),
+                                    self.d_x_bias.as_f32_ptr(),
+                                    cfg.q_dim as i32,
+                                ))?;
+                                chk(oktin_q4_gemv_dp4a(
+                                    ow,
+                                    os,
+                                    std::ptr::null(),
+                                    self.d_x_pairs.as_ptr(),
+                                    self.d_x_scales.as_f32_ptr(),
+                                    self.d_x_bias.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            } else {
+                                chk(layer.o_w.gemv(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            }
+                        } else {
+                            chk(layer.o_w.gemv(
+                                self.d_attn.as_f32_ptr(),
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.q_dim as i32,
+                            ))?;
+                        }
+                    }
+                    oktin_protocol::KvMode::Bf16 => {
+                        chk(oktin_rope_kv_append_g(
+                            self.d_q.as_f32_ptr(),
+                            self.d_k.as_f32_ptr(),
+                            self.d_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr(),
+                            self.v_caches[i].as_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            cfg.rotary_dim as i32,
+                            d_params,
+                        ))?;
+
+                        if can_dp4a_q && cfg.head_dim.is_multiple_of(64) && cfg.head_dim <= 256 {
+                            if let Some((ow, os)) = layer.o_w.q4_ptrs() {
+                                chk(oktin_gqa_attention_kv_bf16_q8_g(
+                                    self.d_q.as_f32_ptr(),
+                                    self.k_caches[i].as_ptr(),
+                                    self.v_caches[i].as_ptr(),
+                                    self.d_x_pairs.as_ptr(),
+                                    self.d_x_scales.as_f32_ptr(),
+                                    self.d_x_bias.as_f32_ptr(),
+                                    cfg.num_heads as i32,
+                                    cfg.num_kv_heads as i32,
+                                    cfg.head_dim as i32,
+                                    d_params,
+                                    scale,
+                                ))?;
+                                chk(oktin_q4_gemv_dp4a(
+                                    ow,
+                                    os,
+                                    std::ptr::null(),
+                                    self.d_x_pairs.as_ptr(),
+                                    self.d_x_scales.as_f32_ptr(),
+                                    self.d_x_bias.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            } else {
+                                chk(oktin_gqa_attention_kv_bf16_g(
+                                    self.d_q.as_f32_ptr(),
+                                    self.k_caches[i].as_ptr(),
+                                    self.v_caches[i].as_ptr(),
+                                    self.d_attn.as_f32_ptr(),
+                                    cfg.num_heads as i32,
+                                    cfg.num_kv_heads as i32,
+                                    cfg.head_dim as i32,
+                                    d_params,
+                                    scale,
+                                ))?;
+                                chk(layer.o_w.gemv(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            }
+                        } else {
+                            chk(oktin_gqa_attention_kv_bf16_g(
+                                self.d_q.as_f32_ptr(),
+                                self.k_caches[i].as_ptr(),
+                                self.v_caches[i].as_ptr(),
+                                self.d_attn.as_f32_ptr(),
+                                cfg.num_heads as i32,
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                d_params,
+                                scale,
+                            ))?;
+                            if can_dp4a_q {
+                                if let Some((ow, os)) = layer.o_w.q4_ptrs() {
+                                    chk(oktin_quantize_q8_g64(
+                                        self.d_attn.as_f32_ptr(),
+                                        self.d_x_pairs.as_ptr(),
+                                        self.d_x_scales.as_f32_ptr(),
+                                        self.d_x_bias.as_f32_ptr(),
+                                        cfg.q_dim as i32,
+                                    ))?;
+                                    chk(oktin_q4_gemv_dp4a(
+                                        ow,
+                                        os,
+                                        std::ptr::null(),
+                                        self.d_x_pairs.as_ptr(),
+                                        self.d_x_scales.as_f32_ptr(),
+                                        self.d_x_bias.as_f32_ptr(),
+                                        self.d_proj.as_f32_ptr(),
+                                        cfg.hidden as i32,
+                                        cfg.q_dim as i32,
+                                    ))?;
+                                } else {
+                                    chk(layer.o_w.gemv(
+                                        self.d_attn.as_f32_ptr(),
+                                        self.d_proj.as_f32_ptr(),
+                                        cfg.hidden as i32,
+                                        cfg.q_dim as i32,
+                                    ))?;
+                                }
+                            } else {
+                                chk(layer.o_w.gemv(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            }
                         }
                     }
                 }
