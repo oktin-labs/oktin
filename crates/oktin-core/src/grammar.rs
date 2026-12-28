@@ -511,7 +511,7 @@ pub fn validate_json_schema_subset(json: &str, schema: &JsonSchemaSubset) -> Res
 
 fn matches_json_type(val: &str, ty: JsonFieldType) -> bool {
     match ty {
-        JsonFieldType::String => val.starts_with('"') && val.ends_with('"'),
+        JsonFieldType::String => val.len() >= 2 && val.starts_with('"') && val.ends_with('"'),
         JsonFieldType::Number => val.parse::<f64>().is_ok_and(|n| n.is_finite()),
         JsonFieldType::Boolean => val == "true" || val == "false",
         JsonFieldType::Null => val == "null",

@@ -348,7 +348,11 @@ impl VisionProjector {
         } else {
             (None, None)
         };
-        let image_size = (patch_size * 4).clamp(patch_size, 224);
+        let image_size = if patch_size > 224 {
+            return Err("unsupported visual patch_size > 224".to_string());
+        } else {
+            patch_size.saturating_mul(4).clamp(patch_size, 224)
+        };
         Ok(Self {
             patch_size,
             image_size,
@@ -402,7 +406,10 @@ impl VisionProjector {
             }
             return Err("vision projector dimension mismatch".to_string());
         }
-        let mut out = Vec::with_capacity(n_patches * self.lm_hidden);
+        let out_cap = n_patches
+            .checked_mul(self.lm_hidden)
+            .ok_or_else(|| "vision output size overflow".to_string())?;
+        let mut out = Vec::with_capacity(out_cap);
         let mut vis = vec![0.0f32; self.vis_dim];
         for i in 0..n_patches {
             let p = &patches[i * pdim..(i + 1) * pdim];

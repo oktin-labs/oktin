@@ -1803,7 +1803,53 @@ impl CpuLayer {
             down_b: None,
             has_gate: true,
             moe,
-            linear_attn: None,
+            linear_attn: if entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.in_proj_qkv.weight"))
+                && entries
+                    .iter()
+                    .any(|e| e.name == format!("{layer_base}linear_attn.conv1d.weight"))
+                && entries
+                    .iter()
+                    .any(|e| e.name == format!("{layer_base}linear_attn.out_proj.weight"))
+            {
+                let in_proj_qkv = weight("linear_attn.in_proj_qkv.weight")?;
+                let out_proj = weight("linear_attn.out_proj.weight")?;
+                let c_name = format!("{layer_base}linear_attn.conv1d.weight");
+                let c_entry = entries
+                    .iter()
+                    .find(|e| e.name == c_name)
+                    .ok_or_else(|| format!("missing tensor: {c_name}"))?;
+                let conv1d_w = decode_tensor_to_f32(&c_name, c_entry.dtype, read(&c_name)?)?;
+                let conv1d_b = vec_opt("linear_attn.conv1d.bias")?;
+                let conv_dim = in_proj_qkv.out_dim();
+                let conv_kernel = c_entry.shape.last().copied().unwrap_or(1).max(1);
+                let qkv_dim = conv_dim / 3;
+                let head_dim = out_proj.in_dim().min(qkv_dim).max(1);
+                let num_heads = (qkv_dim / head_dim).max(1);
+                let a_log = vec_opt("linear_attn.A_log")?.unwrap_or_else(|| vec![0.0; num_heads]);
+                let dt_bias =
+                    vec_opt("linear_attn.dt_bias")?.unwrap_or_else(|| vec![0.0; num_heads]);
+                Some(CpuLinearAttn {
+                    in_proj_qkv,
+                    conv1d_w,
+                    conv1d_b,
+                    out_proj,
+                    a_log,
+                    dt_bias,
+                    state: crate::linear_attn::GatedDeltaNetState::new(
+                        crate::linear_attn::GatedDeltaNetConfig {
+                            num_heads,
+                            head_dim,
+                            conv_kernel,
+                            rms_eps: loader.metadata().rms_norm_eps.max(1e-12),
+                        },
+                    ),
+                    snapshot: None,
+                })
+            } else {
+                None
+            },
             k_cache: Vec::new(),
             v_cache: Vec::new(),
             turbo_seed: 0,
@@ -2800,6 +2846,9 @@ impl CpuLayer {
                 self.v_turbo_scale.push(sv);
             }
         }
+        if self.zdr_strict {
+            oktin_protocol::zeroize_f32(rot_buf);
+        }
 
         let (kt, ks, vt, vs) = (
             &self.k_turbo,
@@ -2869,6 +2918,11 @@ impl CpuLayer {
                         *o *= inv;
                     }
                     crate::kv_turbo::turbo_unrotate_into(acc, hd, turbo_seed, scr, out_h);
+                    if self.zdr_strict {
+                        oktin_protocol::zeroize_f32(rq);
+                        oktin_protocol::zeroize_f32(acc);
+                        oktin_protocol::zeroize_f32(scr);
+                    }
                 });
         });
     }

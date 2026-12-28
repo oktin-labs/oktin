@@ -551,6 +551,9 @@ pub fn load_resident_cuda_with_options(
             scratch: oktin_core::cpu_engine::CpuDecodeScratch::default(),
         }));
     }
+    engine
+        .verify_kernels_loaded()
+        .map_err(|e| format!("CUDA kernel self-check failed: {e}"))?;
     let _ = engine.warmup_graphs();
     Ok(engine)
 }

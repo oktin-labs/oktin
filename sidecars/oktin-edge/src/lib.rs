@@ -709,7 +709,7 @@ fn handle_http_connection(
         }
         let model_esc = oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
         if is_stream {
-            let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+            let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n: keep-alive\n\n";
             stream.write_all(sse_hdr.as_bytes())?;
             let start_ev = format!(
                 "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[],\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
@@ -1020,6 +1020,29 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
+        if let Ok(mut ipc) = IpcClient::connect_at(gw.oktin_socket()) {
+            let _ = ipc.send_request(&Request {
+                id: "edge-model-get".to_string(),
+                method: Method::ModelsList,
+                model: None,
+                prompt: None,
+                system: None,
+                target_id: None,
+            });
+            if let Ok(Some(line)) = ipc.read_line()
+                && line.contains("\"models\":[")
+                && !line.contains(&format!("\"{}\"", oktin_ipc::escape_json(model_id)))
+            {
+                write_http_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    "application/json",
+                    b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
+                )?;
+                return Ok(());
+            }
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1055,10 +1078,11 @@ fn handle_http_connection(
             .map(|(i, _)| i.to_string())
             .collect();
         let resp = format!(
-            "{{\"tokens\":[{}],\"count\":{},\"max_model_len\":2048}}",
+            "{{\"tokens\":[{}],\"count\":{},\"max_model_len\":2048,\"approx\":true}}",
             tokens.join(","),
             tokens.len()
         );
+        oktin_protocol::zeroize_bytes(&mut body_bytes);
         write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
         return Ok(());
     }
@@ -1078,8 +1102,20 @@ fn handle_http_connection(
         let mut body_bytes = vec![0u8; content_length];
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
+        if body_str.contains("\"tokens\"") && extract_json_string(&body_str, "prompt").is_none() {
+            oktin_protocol::zeroize_bytes(&mut body_bytes);
+            write_http_response(
+                &mut stream,
+                501,
+                "Not Implemented",
+                "application/json",
+                b"{\"error\":{\"message\":\"token-id detokenize requires daemon RPC\",\"type\":\"not_implemented\"}}",
+            )?;
+            return Ok(());
+        }
         let prompt = extract_json_string(&body_str, "prompt").unwrap_or_default();
         let resp = format!("{{\"prompt\":\"{}\"}}", oktin_ipc::escape_json(&prompt));
+        oktin_protocol::zeroize_bytes(&mut body_bytes);
         write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
         return Ok(());
     }
@@ -1139,7 +1175,8 @@ fn handle_http_connection(
             target_id: None,
         });
         let mut full_text = String::new();
-        let (mut prompt_tok, mut output_tok) = (0u64, 0u64);
+        let (mut prompt_tok, mut cached_tok, mut output_tok) = (0u64, 0u64, 0u64);
+        let mut daemon_err: Option<String> = None;
         while let Ok(Some(line)) = ipc.read_line() {
             match extract_json_string(&line, "event").as_deref() {
                 Some("delta") => {
@@ -1149,13 +1186,40 @@ fn handle_http_connection(
                 }
                 Some("done") => {
                     prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+                    cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
                     output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
                     break;
                 }
-                Some("error") | Some("cancelled") => break,
+                Some("error") => {
+                    daemon_err = Some(
+                        extract_json_string(&line, "message")
+                            .unwrap_or_else(|| "daemon inference error".to_string()),
+                    );
+                    break;
+                }
+                Some("cancelled") => {
+                    daemon_err = Some("request cancelled".to_string());
+                    break;
+                }
                 _ => {}
             }
         }
+        oktin_protocol::zeroize_bytes(&mut body_bytes);
+        if let Some(msg) = daemon_err {
+            let err_body = format!(
+                "{{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}",
+                oktin_ipc::escape_json(&msg)
+            );
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                err_body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
         let created = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1284,8 +1348,7 @@ fn handle_http_connection(
         }
 
         if is_stream {
-            // Write SSE headers
-            let sse_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+            let sse_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n: keep-alive\n\n";
             stream.write_all(sse_header.as_bytes())?;
             stream.flush()?;
 

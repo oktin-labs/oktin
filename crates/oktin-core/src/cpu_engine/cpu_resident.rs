@@ -553,6 +553,7 @@ impl CpuResidentEngine {
                 next = self.forward_tokens(&[next], cur, true);
             }
         }
+        oktin_protocol::zeroize_f32(&mut self.logits_scratch);
         self.cached_tokens.clear();
         (0, total_prompt, generated)
     }

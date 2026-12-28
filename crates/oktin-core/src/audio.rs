@@ -566,12 +566,13 @@ impl WhisperModel {
             for (dst, &cv) in h.iter_mut().zip(&ctx) {
                 *dst += cv;
             }
-            if let Some(ref pos) = self.dec_pos {
-                let pbase = step * self.d_model;
-                if pbase + self.d_model <= pos.len() {
-                    for (dst, &pv) in h.iter_mut().zip(&pos[pbase..pbase + self.d_model]) {
-                        *dst += pv;
-                    }
+            if let Some(ref pos) = self.dec_pos
+                && let Some(pbase) = step.checked_mul(self.d_model)
+                && let Some(pend) = pbase.checked_add(self.d_model)
+                && pend <= pos.len()
+            {
+                for (dst, &pv) in h.iter_mut().zip(&pos[pbase..pend]) {
+                    *dst += pv;
                 }
             }
             if let Some((ref w, ref b)) = self.dec_norm {
