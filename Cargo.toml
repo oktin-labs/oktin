@@ -32,8 +32,20 @@ todo = "deny"
 unimplemented = "deny"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release.package.oktin-core]
+opt-level = 3
+
+[profile.release.package.oktin-quant]
+opt-level = 3
+
+[profile.release.package.oktin-backend]
+opt-level = 3
+
+[profile.release.package.oktin-cuda]
+opt-level = 3

@@ -72,6 +72,7 @@ fn cmd_up(args: &[String]) {
         );
         process::exit(1);
     };
+    #[cfg(feature = "cuda")]
     let use_q4 = !matches!(quant_policy, oktin_core::cpu_engine::CpuQuantPolicy::Bf16);
     #[cfg(feature = "cuda")]
     if device_mode != DeviceMode::Cpu {
@@ -167,7 +168,31 @@ fn cmd_up(args: &[String]) {
             _ => {}
         }
     }
-    let profile = HardwareProfile::detect();
+    let mut profile = HardwareProfile::detect();
+    if let Some(ref mg_raw) = parse_flag_value(args, "--memory-guard") {
+        if let Some((tier, cap_mb)) = oktin_hw::governor::parse_memory_guard(mg_raw) {
+            let guarded_mb = oktin_hw::governor::apply_memory_guard(
+                profile.memory.total_mb,
+                profile.memory.available_mb,
+                tier,
+                cap_mb,
+            );
+            profile.budget.hot_ram_budget_mb = guarded_mb;
+            println!(
+                "Memory Guard       : {} (cap={:?} MB -> hot RAM budget {} MB)",
+                tier.as_str(),
+                cap_mb,
+                guarded_mb
+            );
+        } else {
+            oktin_log!(
+                LogLevel::Warn,
+                "oktin-daemon",
+                "invalid_memory_guard",
+                "Ignoring invalid --memory-guard '{mg_raw}'; expected safe|balanced|aggressive|<N>g."
+            );
+        }
+    }
     #[cfg(feature = "cuda")]
     if explicit_kv_quant.is_none() {
         let pool_mb = if device_mode != DeviceMode::Cpu {
@@ -252,7 +277,6 @@ fn cmd_up(args: &[String]) {
     let _ = state.batch_scheduler.stats();
 
     if device_mode == DeviceMode::Cpu
-        && use_q4
         && let Some(ref loader) = state.model
     {
         if matches!(
@@ -289,7 +313,13 @@ fn cmd_up(args: &[String]) {
         let label = quant_policy.label();
         println!("Quantizing model weights to CPU {label} (max_seq=2048)...");
         let t_cpu_load = std::time::Instant::now();
-        match oktin_core::CpuResidentEngine::load_with_policy(loader.as_ref(), 2048, quant_policy) {
+        match oktin_core::CpuResidentEngine::load_with_policy_budget(
+            loader.as_ref(),
+            2048,
+            quant_policy,
+            Some(state.profile.budget.hot_ram_budget_mb),
+            !zdr.allow_kv_spill,
+        ) {
             Ok(mut ce) => {
                 let cpu_load_ms = t_cpu_load.elapsed().as_secs_f64() * 1000.0;
                 state
@@ -297,7 +327,10 @@ fn cmd_up(args: &[String]) {
                     .store(cpu_load_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 if use_turbo_kv {
                     ce.set_turbo_kv(true);
-                    println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT over k8v4)");
+                    println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT rotated i8 KV)");
+                }
+                if !zdr.allow_kv_spill {
+                    ce.set_zdr_strict(true);
                 }
                 let mb = ce.memory_bytes() / (1024 * 1024);
                 println!(

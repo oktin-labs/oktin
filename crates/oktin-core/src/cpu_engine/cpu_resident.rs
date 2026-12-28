@@ -20,13 +20,15 @@ pub struct CpuResidentEngine {
     prefill_chunk: usize,
     yield_ms: u64,
     rng_state: u64,
-    /// Planning/telemetry cache for sparse MoE expert residency (not yet hooked into `forward_token`).
+    /// Sparse MoE expert residency cache wired into `forward_tokens` & `set_trim_level`.
     pub moe_cache: crate::moe_cache::MoeExpertCache,
-    /// Records opt-in TurboQuant KV preference (CPU `CpuLayer` currently stores FP16/BF16 KV).
+    /// Current OS memory-pressure trim level for MoE eviction.
+    pub trim_level: oktin_hw::governor::TrimLevel,
+    /// Opt-in `Fast-TurboQuant` FWHT rotated `i8` KV cache enabled across all layers.
     pub use_turbo_kv: bool,
     /// True when the loaded architecture matches a native ternary (BitNet 1.58b) model.
     pub is_native_ternary: bool,
-    /// Advisory SSD/flash cold-layer streaming plan when model exceeds hot RAM budget.
+    /// SSD/flash cold-layer streaming plan when model exceeds hot RAM budget (disabled in ZDR strict).
     pub cold_stream_plan: Option<crate::flash_stream::NeuronBundlePlan>,
     has_linear_attention: bool,
 }
@@ -52,6 +54,17 @@ impl CpuResidentEngine {
         max_seq: usize,
         policy: CpuQuantPolicy,
     ) -> Result<Self, String> {
+        Self::load_with_policy_budget(loader, max_seq, policy, None, false)
+    }
+
+    /// Loads every tensor into RAM with an optional `--memory-guard` RAM budget override and ZDR strict flag.
+    pub fn load_with_policy_budget(
+        loader: &dyn ModelFormatLoader,
+        max_seq: usize,
+        policy: CpuQuantPolicy,
+        hot_ram_budget_mb_override: Option<u64>,
+        zdr_strict: bool,
+    ) -> Result<Self, String> {
         let cfg = CpuModelConfig::from_loader(loader, max_seq)?;
         let entries = loader.tensor_entries();
         let n_layers = loader.metadata().layer_count as usize;
@@ -70,33 +83,35 @@ impl CpuResidentEngine {
             .iter()
             .map(|e| loader.weights_slice(&e.name).map(|b| b.len()).unwrap_or(0))
             .sum();
-        let hw = oktin_hw::HardwareProfile::detect();
-        let hot_ram_budget = (hw.budget.hot_ram_budget_mb as usize).saturating_mul(1024 * 1024);
-        let cold_stream_plan = if hot_ram_budget > 0 && total_model_bytes > hot_ram_budget {
-            let profile = oktin_hw::profile::OktinDeviceProfile::detect(
-                oktin_hw::governor::GovernorMode::Auto,
-                None,
-            );
-            let (plan, warn) = crate::flash_stream::plan_neuron_bundle_read(
-                profile.storage_class,
-                profile.page_size,
-                profile.fs_sector_size,
-                0,
-                total_model_bytes.min(512 * 1024),
-                None,
-            );
-            if let Some(msg) = warn {
-                oktin_protocol::oktin_log!(
-                    oktin_protocol::LogLevel::Warn,
-                    "oktin-core",
-                    "flash_stream_fallback",
-                    "{msg}"
+        let budget_mb = hot_ram_budget_mb_override
+            .unwrap_or_else(|| oktin_hw::HardwareProfile::detect().budget.hot_ram_budget_mb);
+        let hot_ram_budget = (budget_mb as usize).saturating_mul(1024 * 1024);
+        let cold_stream_plan =
+            if !zdr_strict && hot_ram_budget > 0 && total_model_bytes > hot_ram_budget {
+                let profile = oktin_hw::profile::OktinDeviceProfile::detect(
+                    oktin_hw::governor::GovernorMode::Auto,
+                    None,
                 );
-            }
-            Some(plan)
-        } else {
-            None
-        };
+                let (plan, warn) = crate::flash_stream::plan_neuron_bundle_read(
+                    profile.storage_class,
+                    profile.page_size,
+                    profile.fs_sector_size,
+                    0,
+                    total_model_bytes.min(512 * 1024),
+                    None,
+                );
+                if let Some(msg) = warn {
+                    oktin_protocol::oktin_log!(
+                        oktin_protocol::LogLevel::Warn,
+                        "oktin-core",
+                        "flash_stream_fallback",
+                        "{msg}"
+                    );
+                }
+                Some(plan)
+            } else {
+                None
+            };
         let find = |cands: &[&str]| -> Result<String, String> {
             cands
                 .iter()
@@ -226,6 +241,7 @@ impl CpuResidentEngine {
             yield_ms: 0,
             rng_state: 42,
             moe_cache: crate::moe_cache::MoeExpertCache::new(is_moe, 8),
+            trim_level: oktin_hw::governor::TrimLevel::L0Normal,
             use_turbo_kv: false,
             is_native_ternary,
             cold_stream_plan,
@@ -233,17 +249,47 @@ impl CpuResidentEngine {
         })
     }
 
-    /// Enables or disables opt-in `Fast-TurboQuant` FWHT KV rotation over `k8v4`.
+    /// Enables or disables opt-in `Fast-TurboQuant` FWHT KV rotation on every `CpuLayer`.
     pub fn set_turbo_kv(&mut self, enabled: bool) {
-        if enabled && !self.use_turbo_kv {
-            oktin_protocol::oktin_log!(
-                oktin_protocol::LogLevel::Warn,
-                "oktin-core",
-                "turbo_kv_cpu_unwired",
-                "TurboQuant KV rotation is not yet wired into CpuLayer attention; keeping standard KV cache on CPU."
-            );
+        self.cached_tokens.clear();
+        for (idx, layer) in self.layers.iter_mut().enumerate() {
+            layer.set_turbo_kv(enabled, idx);
         }
         self.use_turbo_kv = enabled;
+    }
+
+    /// Propagates live OS memory-pressure [`oktin_hw::governor::TrimLevel`] to the MoE cache.
+    pub fn set_trim_level(&mut self, level: oktin_hw::governor::TrimLevel) -> usize {
+        self.trim_level = level;
+        self.moe_cache.apply_trim(level)
+    }
+
+    /// Disables cold SSD/flash streaming plans and enables KV zeroize when `--zdr-mode strict` is active.
+    pub fn set_zdr_strict(&mut self, strict: bool) {
+        if strict {
+            self.cold_stream_plan = None;
+        }
+        for layer in &mut self.layers {
+            layer.set_zdr_strict(strict);
+        }
+    }
+
+    fn forward_all_layers_moe(
+        &mut self,
+        hidden: &mut [f32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+    ) {
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            layer.forward_with_scratch_moe(
+                hidden,
+                start_pos,
+                cfg,
+                &self.rope,
+                &mut self.decode_scratch,
+                Some((&mut self.moe_cache, layer_idx, self.trim_level)),
+            );
+        }
     }
 
     /// Compresses a single KV head vector using deterministic per-layer FWHT + Rademacher rotation.
@@ -365,14 +411,7 @@ impl CpuResidentEngine {
         }
         let mut run_cfg = self.cfg.clone();
         run_cfg.is_causal = causal;
-        forward_layers_with_scratch(
-            &mut self.layers,
-            &mut hidden,
-            0,
-            &run_cfg,
-            &self.rope,
-            &mut self.decode_scratch,
-        );
+        self.forward_all_layers_moe(&mut hidden, 0, &run_cfg);
         if !self.final_norm.is_empty() {
             for row in hidden.chunks_exact_mut(h) {
                 rmsnorm_inplace(row, &self.final_norm, self.cfg.rms_eps);
@@ -454,14 +493,8 @@ impl CpuResidentEngine {
                 hidden.extend(row);
             }
         }
-        forward_layers_with_scratch(
-            &mut self.layers,
-            &mut hidden,
-            start_pos,
-            &self.cfg,
-            &self.rope,
-            &mut self.decode_scratch,
-        );
+        let cfg = self.cfg.clone();
+        self.forward_all_layers_moe(&mut hidden, start_pos, &cfg);
         let last = &hidden[(tokens.len() - 1) * h..];
         let lm_w = self.lm_head.as_ref().unwrap_or(&self.embed);
         let normed = [PreparedInput::new_for(
@@ -500,14 +533,8 @@ impl CpuResidentEngine {
                 hidden.extend(row);
             }
         }
-        forward_layers_with_scratch(
-            &mut self.layers,
-            &mut hidden,
-            start_pos,
-            &self.cfg,
-            &self.rope,
-            &mut self.decode_scratch,
-        );
+        let cfg = self.cfg.clone();
+        self.forward_all_layers_moe(&mut hidden, start_pos, &cfg);
         if !compute_logits {
             return 0;
         }
@@ -1030,5 +1057,38 @@ mod tests {
         assert_eq!(emb.len(), h);
         let norm: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
+
+        // Fase 3: verify turbo KV toggle, ZDR strict cold-stream guard, and trim level propagation.
+        engine.set_turbo_kv(true);
+        let emb_turbo = engine.embed(&[1, 3, 5], oktin_protocol::PoolingMode::Mean, true);
+        assert_eq!(emb_turbo.len(), h);
+        let cos: f32 = emb.iter().zip(&emb_turbo).map(|(a, b)| a * b).sum();
+        assert!(
+            cos > 0.99,
+            "turbo KV encoder embedding drifted from BF16: cos={cos}"
+        );
+
+        engine.cold_stream_plan = Some(crate::flash_stream::NeuronBundlePlan {
+            bundle_offset: 0,
+            bundle_len: 4096,
+            aligned_read_len: 4096,
+            strategy: oktin_hw::profile::IoStrategy::PosixPreadMadvise,
+        });
+        engine.set_zdr_strict(true);
+        assert!(engine.cold_stream_plan.is_none());
+
+        engine.moe_cache = crate::moe_cache::MoeExpertCache::new(true, 4);
+        for eid in 0..4 {
+            engine.moe_cache.record_activation(
+                0,
+                eid,
+                0.5,
+                oktin_hw::governor::TrimLevel::L0Normal,
+            );
+        }
+        assert_eq!(engine.moe_cache.resident_count(), 4);
+        let evicted = engine.set_trim_level(oktin_hw::governor::TrimLevel::L4RejectNew);
+        assert!(evicted >= 3);
+        assert_eq!(engine.moe_cache.resident_count(), 1);
     }
 }

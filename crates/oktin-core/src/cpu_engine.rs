@@ -1162,6 +1162,14 @@ pub struct CpuLayer {
     pub moe: Option<CpuMoeBlock>,
     k_cache: Vec<u16>,
     v_cache: Vec<u16>,
+    turbo_seed: u64,
+    turbo_n_kv: usize,
+    turbo_padded_hd: usize,
+    zdr_strict: bool,
+    k_turbo: Vec<i8>,
+    k_turbo_scale: Vec<f32>,
+    v_turbo: Vec<i8>,
+    v_turbo_scale: Vec<f32>,
 }
 
 impl CpuLayer {
@@ -1321,6 +1329,14 @@ impl CpuLayer {
                 moe: None,
                 k_cache: Vec::new(),
                 v_cache: Vec::new(),
+                turbo_seed: 0,
+                turbo_n_kv: 0,
+                turbo_padded_hd: 0,
+                zdr_strict: false,
+                k_turbo: Vec::new(),
+                k_turbo_scale: Vec::new(),
+                v_turbo: Vec::new(),
+                v_turbo_scale: Vec::new(),
             });
         }
 
@@ -1569,6 +1585,14 @@ impl CpuLayer {
             moe,
             k_cache: Vec::new(),
             v_cache: Vec::new(),
+            turbo_seed: 0,
+            turbo_n_kv: 0,
+            turbo_padded_hd: 0,
+            zdr_strict: false,
+            k_turbo: Vec::new(),
+            k_turbo_scale: Vec::new(),
+            v_turbo: Vec::new(),
+            v_turbo_scale: Vec::new(),
         })
     }
 
@@ -1588,8 +1612,32 @@ impl CpuLayer {
             + self.moe.as_ref().map_or(0, CpuMoeBlock::memory_bytes)
     }
 
+    pub fn set_zdr_strict(&mut self, strict: bool) {
+        self.zdr_strict = strict;
+    }
+
+    pub fn set_turbo_kv(&mut self, enabled: bool, layer_idx: usize) {
+        let new_seed = if enabled {
+            0x517c_c1b7_2722_0a95u64 ^ (layer_idx as u64)
+        } else {
+            0
+        };
+        if self.turbo_seed != new_seed {
+            self.clear_and_shrink();
+            self.turbo_seed = new_seed;
+            self.turbo_n_kv = 0;
+            self.turbo_padded_hd = 0;
+        }
+    }
+
     pub fn kv_cache_bytes(&self) -> usize {
-        (self.k_cache.capacity() + self.v_cache.capacity()) * 2
+        if self.turbo_seed != 0 {
+            self.k_turbo.capacity()
+                + self.v_turbo.capacity()
+                + (self.k_turbo_scale.capacity() + self.v_turbo_scale.capacity()) * 4
+        } else {
+            (self.k_cache.capacity() + self.v_cache.capacity()) * 2
+        }
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -1600,18 +1648,43 @@ impl CpuLayer {
     pub fn truncate(&mut self, len: usize, kv_dim: usize) {
         self.k_cache.truncate(len * kv_dim);
         self.v_cache.truncate(len * kv_dim);
+        if self.turbo_seed != 0 && self.turbo_n_kv > 0 && self.turbo_padded_hd > 0 {
+            self.truncate_turbo(len, self.turbo_n_kv, self.turbo_padded_hd);
+        }
+    }
+
+    pub fn truncate_turbo(&mut self, len: usize, n_kv: usize, padded_hd: usize) {
+        self.k_turbo.truncate(len * n_kv * padded_hd);
+        self.v_turbo.truncate(len * n_kv * padded_hd);
+        self.k_turbo_scale.truncate(len * n_kv);
+        self.v_turbo_scale.truncate(len * n_kv);
     }
 
     pub fn clear(&mut self) {
+        if self.zdr_strict {
+            self.k_cache.fill(0);
+            self.v_cache.fill(0);
+            self.k_turbo.fill(0);
+            self.v_turbo.fill(0);
+            self.k_turbo_scale.fill(0.0);
+            self.v_turbo_scale.fill(0.0);
+        }
         self.k_cache.clear();
         self.v_cache.clear();
+        self.k_turbo.clear();
+        self.v_turbo.clear();
+        self.k_turbo_scale.clear();
+        self.v_turbo_scale.clear();
     }
 
     pub fn clear_and_shrink(&mut self) {
-        self.k_cache.clear();
+        self.clear();
         self.k_cache.shrink_to_fit();
-        self.v_cache.clear();
         self.v_cache.shrink_to_fit();
+        self.k_turbo.shrink_to_fit();
+        self.v_turbo.shrink_to_fit();
+        self.k_turbo_scale.shrink_to_fit();
+        self.v_turbo_scale.shrink_to_fit();
     }
 
     /// Runs this layer over `hidden = [t, cfg.hidden]` for positions `start_pos..start_pos + t`.
@@ -1634,6 +1707,23 @@ impl CpuLayer {
         cfg: &CpuModelConfig,
         rope: &Rope,
         scratch: &mut CpuDecodeScratch,
+    ) {
+        self.forward_with_scratch_moe(hidden, start_pos, cfg, rope, scratch, None);
+    }
+
+    /// Runs this layer with optional sparse-MoE activation tracking into [`crate::moe_cache::MoeExpertCache`].
+    pub fn forward_with_scratch_moe(
+        &mut self,
+        hidden: &mut [f32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+        rope: &Rope,
+        scratch: &mut CpuDecodeScratch,
+        mut moe_ctx: Option<(
+            &mut crate::moe_cache::MoeExpertCache,
+            usize,
+            oktin_hw::governor::TrimLevel,
+        )>,
     ) {
         let h = cfg.hidden;
         let t = hidden.len() / h;
@@ -1731,83 +1821,91 @@ impl CpuLayer {
             }
         }
 
-        self.truncate(start_pos, kvd);
-        if self.k_cache.capacity() == 0 {
-            let init_seq = cfg.max_seq.min(256);
-            self.k_cache.reserve(init_seq * kvd);
-            self.v_cache.reserve(init_seq * kvd);
-        }
-        self.k_cache
-            .extend(k.iter().map(|&val| f32_to_bf16_bits(val)));
-        self.v_cache
-            .extend(v.iter().map(|&val| f32_to_bf16_bits(val)));
-
-        // Causal GQA attention, parallel over (token, head).
         let n_kv = cfg.num_kv_heads.max(1);
         let n_h = cfg.num_heads.max(1);
+        let padded_hd = hd.next_power_of_two();
+        let turbo_seed = self.turbo_seed;
         let scale = 1.0 / cfg.query_pre_attn_scalar.unwrap_or(hd as f32).sqrt();
         let attn_softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
         let mut attn = std::mem::take(&mut scratch.attn);
         attn.resize(t * qd, 0.0);
         attn.fill(0.0);
-        let (kc, vc) = (&self.k_cache, &self.v_cache);
         let q_ref = &q;
-        run_in_cpu_pool(|| {
-            attn.par_chunks_mut(hd)
-                .enumerate()
-                .for_each(|(idx, out_h)| {
-                    let j = idx / n_h;
-                    let head = idx % n_h;
-                    let kv_h = (head * n_kv) / n_h;
-                    let seq = if cfg.is_causal {
-                        start_pos + j + 1
-                    } else {
-                        start_pos + t
-                    };
-                    let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
-                    // Single-pass online softmax (FlashAttention-style): zero `scores` Vec alloc.
-                    let mut max_s = f32::NEG_INFINITY;
-                    let mut sum_exp = 0.0f32;
-                    for p in 0..seq {
-                        let kh = &kc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
-                        let vh = &vc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
-                        let mut s = qh
-                            .iter()
-                            .zip(kh)
-                            .map(|(&a, &b)| a * f32::from_bits((b as u32) << 16))
-                            .sum::<f32>()
-                            * scale;
-                        if attn_softcap > 0.0 {
-                            s = softcap(s, attn_softcap);
-                        }
-                        if !s.is_finite() {
-                            continue;
-                        }
-                        if s > max_s {
-                            let corr = if max_s.is_finite() {
-                                (max_s - s).exp()
-                            } else {
-                                0.0
-                            };
-                            sum_exp = sum_exp * corr + 1.0;
-                            for (o, &vb) in out_h.iter_mut().zip(vh) {
-                                *o = *o * corr + f32::from_bits((vb as u32) << 16);
-                            }
-                            max_s = s;
+        if turbo_seed != 0 {
+            self.turbo_n_kv = n_kv;
+            self.turbo_padded_hd = padded_hd;
+            self.append_and_attend_turbo(
+                &k,
+                &v,
+                q_ref,
+                &mut attn,
+                start_pos,
+                t,
+                cfg,
+                n_h,
+                n_kv,
+                hd,
+                padded_hd,
+                scale,
+                attn_softcap,
+            );
+        } else {
+            self.truncate(start_pos, kvd);
+            if self.k_cache.capacity() == 0 {
+                let init_seq = cfg.max_seq.min(256);
+                self.k_cache.reserve(init_seq * kvd);
+                self.v_cache.reserve(init_seq * kvd);
+            }
+            self.k_cache
+                .extend(k.iter().map(|&val| f32_to_bf16_bits(val)));
+            self.v_cache
+                .extend(v.iter().map(|&val| f32_to_bf16_bits(val)));
+
+            let (kc, vc) = (&self.k_cache, &self.v_cache);
+            run_in_cpu_pool(|| {
+                attn.par_chunks_mut(hd)
+                    .enumerate()
+                    .for_each(|(idx, out_h)| {
+                        let j = idx / n_h;
+                        let head = idx % n_h;
+                        let kv_h = (head * n_kv) / n_h;
+                        let seq = if cfg.is_causal {
+                            start_pos + j + 1
                         } else {
-                            let w = (s - max_s).exp();
-                            sum_exp += w;
-                            for (o, &vb) in out_h.iter_mut().zip(vh) {
-                                *o += w * f32::from_bits((vb as u32) << 16);
+                            start_pos + t
+                        };
+                        let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
+                        let mut max_s = f32::NEG_INFINITY;
+                        let mut sum_exp = 0.0f32;
+                        for p in 0..seq {
+                            let kh = &kc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
+                            let vh = &vc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
+                            let s = qh
+                                .iter()
+                                .zip(kh)
+                                .map(|(&a, &b)| a * f32::from_bits((b as u32) << 16))
+                                .sum::<f32>()
+                                * scale;
+                            let s = if attn_softcap > 0.0 {
+                                softcap(s, attn_softcap)
+                            } else {
+                                s
+                            };
+                            if let Some((corr, w)) =
+                                online_softmax_step(s, &mut max_s, &mut sum_exp)
+                            {
+                                for (o, &vb) in out_h.iter_mut().zip(vh) {
+                                    *o = *o * corr + w * f32::from_bits((vb as u32) << 16);
+                                }
                             }
                         }
-                    }
-                    let inv = 1.0 / sum_exp.max(1e-12);
-                    for o in out_h.iter_mut() {
-                        *o *= inv;
-                    }
-                });
-        });
+                        let inv = 1.0 / sum_exp.max(1e-12);
+                        for o in out_h.iter_mut() {
+                            *o *= inv;
+                        }
+                    });
+            });
+        }
 
         let need_o_prep = self.o_w.needs_q4_prep();
         let attn_in: Vec<PreparedInput> = attn
@@ -1892,7 +1990,12 @@ impl CpuLayer {
         if let Some(ref moe_block) = self.moe {
             for row in hidden.chunks_exact_mut(h) {
                 let normed_row = rmsnorm(row, mlp_norm, cfg.rms_eps);
-                let (mut e_out, _active) = moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
+                let (mut e_out, active) = moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
+                if let Some((ref mut cache, layer_idx, trim_level)) = moe_ctx {
+                    for (expert_id, gate_weight) in active {
+                        cache.record_activation(layer_idx, expert_id, gate_weight, trim_level);
+                    }
+                }
                 if let Some(ref pfn) = self.post_ffn_norm {
                     rmsnorm_inplace(&mut e_out, pfn, cfg.rms_eps);
                 }
@@ -2271,6 +2374,14 @@ mod v014_arch_tests {
             moe: None,
             k_cache: Vec::new(),
             v_cache: Vec::new(),
+            turbo_seed: 0,
+            turbo_n_kv: 0,
+            turbo_padded_hd: 0,
+            zdr_strict: false,
+            k_turbo: Vec::new(),
+            k_turbo_scale: Vec::new(),
+            v_turbo: Vec::new(),
+            v_turbo_scale: Vec::new(),
         };
         let rope = Rope::new_partial(h, h, 10000.0);
         let base_cfg = CpuModelConfig {
@@ -2319,6 +2430,156 @@ mod v014_arch_tests {
             diff > 1e-3,
             "expected bidirectional diff > 1e-3, got {diff}"
         );
+    }
+}
+
+/// Applies one online-softmax step; returns `(old_scale, new_weight)` when `s` is finite.
+#[inline(always)]
+fn online_softmax_step(s: f32, max_s: &mut f32, sum_exp: &mut f32) -> Option<(f32, f32)> {
+    if !s.is_finite() {
+        return None;
+    }
+    if s > *max_s {
+        let corr = if max_s.is_finite() {
+            (*max_s - s).exp()
+        } else {
+            0.0
+        };
+        *sum_exp = *sum_exp * corr + 1.0;
+        *max_s = s;
+        Some((corr, 1.0))
+    } else {
+        let w = (s - *max_s).exp();
+        *sum_exp += w;
+        Some((1.0, w))
+    }
+}
+
+impl CpuLayer {
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn append_and_attend_turbo(
+        &mut self,
+        k: &[f32],
+        v: &[f32],
+        q_ref: &[f32],
+        attn: &mut [f32],
+        start_pos: usize,
+        t: usize,
+        cfg: &CpuModelConfig,
+        n_h: usize,
+        n_kv: usize,
+        hd: usize,
+        padded_hd: usize,
+        scale: f32,
+        attn_softcap: f32,
+    ) {
+        let kvd = cfg.kv_dim;
+        let qd = cfg.q_dim;
+        let turbo_seed = self.turbo_seed;
+        self.truncate_turbo(start_pos, n_kv, padded_hd);
+        if self.k_turbo.capacity() == 0 {
+            let init_seq = cfg.max_seq.min(256);
+            self.k_turbo.reserve(init_seq * n_kv * padded_hd);
+            self.v_turbo.reserve(init_seq * n_kv * padded_hd);
+            self.k_turbo_scale.reserve(init_seq * n_kv);
+            self.v_turbo_scale.reserve(init_seq * n_kv);
+        }
+        let mut stack_rot = [0.0f32; 256];
+        let mut heap_rot = if padded_hd > 256 {
+            vec![0.0f32; padded_hd]
+        } else {
+            Vec::new()
+        };
+        let rot_buf: &mut [f32] = if padded_hd <= 256 {
+            &mut stack_rot[..padded_hd]
+        } else {
+            &mut heap_rot
+        };
+        for j in 0..t {
+            for kv_h in 0..n_kv {
+                let k_head = &k[j * kvd + kv_h * hd..j * kvd + (kv_h + 1) * hd];
+                crate::kv_turbo::turbo_rotate_into(k_head, turbo_seed, rot_buf);
+                let sk = crate::kv_turbo::quantize_rotated_i8_into(rot_buf, &mut self.k_turbo);
+                self.k_turbo_scale.push(sk);
+
+                let v_head = &v[j * kvd + kv_h * hd..j * kvd + (kv_h + 1) * hd];
+                crate::kv_turbo::turbo_rotate_into(v_head, turbo_seed, rot_buf);
+                let sv = crate::kv_turbo::quantize_rotated_i8_into(rot_buf, &mut self.v_turbo);
+                self.v_turbo_scale.push(sv);
+            }
+        }
+
+        let (kt, ks, vt, vs) = (
+            &self.k_turbo,
+            &self.k_turbo_scale,
+            &self.v_turbo,
+            &self.v_turbo_scale,
+        );
+        run_in_cpu_pool(|| {
+            attn.par_chunks_mut(hd)
+                .enumerate()
+                .for_each(|(idx, out_h)| {
+                    let j = idx / n_h;
+                    let head = idx % n_h;
+                    let kv_h = (head * n_kv) / n_h;
+                    let seq = if cfg.is_causal {
+                        start_pos + j + 1
+                    } else {
+                        start_pos + t
+                    };
+                    let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
+                    let mut rq_stack = [0.0f32; 256];
+                    let mut acc_stack = [0.0f32; 256];
+                    let mut scr_stack = [0.0f32; 256];
+                    let mut rq_heap;
+                    let mut acc_heap;
+                    let mut scr_heap;
+                    let (rq, acc, scr): (&mut [f32], &mut [f32], &mut [f32]) = if padded_hd <= 256 {
+                        (
+                            &mut rq_stack[..padded_hd],
+                            &mut acc_stack[..padded_hd],
+                            &mut scr_stack[..padded_hd],
+                        )
+                    } else {
+                        rq_heap = vec![0.0f32; padded_hd];
+                        acc_heap = vec![0.0f32; padded_hd];
+                        scr_heap = vec![0.0f32; padded_hd];
+                        (&mut rq_heap, &mut acc_heap, &mut scr_heap)
+                    };
+                    crate::kv_turbo::turbo_rotate_into(qh, turbo_seed, rq);
+                    let mut max_s = f32::NEG_INFINITY;
+                    let mut sum_exp = 0.0f32;
+                    for p in 0..seq {
+                        let h_idx = p * n_kv + kv_h;
+                        let kh = &kt[h_idx * padded_hd..(h_idx + 1) * padded_hd];
+                        let vh = &vt[h_idx * padded_hd..(h_idx + 1) * padded_hd];
+                        let s = rq
+                            .iter()
+                            .zip(kh)
+                            .map(|(&a, &b)| a * (b as f32))
+                            .sum::<f32>()
+                            * ks[h_idx]
+                            * scale;
+                        let s = if attn_softcap > 0.0 {
+                            softcap(s, attn_softcap)
+                        } else {
+                            s
+                        };
+                        if let Some((corr, w)) = online_softmax_step(s, &mut max_s, &mut sum_exp) {
+                            let ws = w * vs[h_idx];
+                            for (o, &vb) in acc.iter_mut().zip(vh) {
+                                *o = *o * corr + ws * (vb as f32);
+                            }
+                        }
+                    }
+                    let inv = 1.0 / sum_exp.max(1e-12);
+                    for o in acc.iter_mut() {
+                        *o *= inv;
+                    }
+                    crate::kv_turbo::turbo_unrotate_into(acc, hd, turbo_seed, scr, out_h);
+                });
+        });
     }
 }
 

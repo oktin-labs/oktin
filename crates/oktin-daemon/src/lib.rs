@@ -173,6 +173,7 @@ impl DaemonState {
         let state = Arc::clone(self);
         thread::spawn(move || {
             let mut last_auto_trim = Instant::now() - Duration::from_secs(60);
+            let mut last_trim_level = oktin_hw::governor::TrimLevel::L0Normal;
             loop {
                 thread::sleep(Duration::from_millis(500));
                 let mode = state
@@ -189,6 +190,14 @@ impl DaemonState {
                 state
                     .live_trim_level
                     .store(plan.trim_level.as_u8(), Ordering::Relaxed);
+
+                if plan.trim_level != last_trim_level
+                    && let Ok(mut cq) = state.cpu_q4_engine.try_lock()
+                    && let Some(ref mut ce) = *cq
+                {
+                    ce.set_trim_level(plan.trim_level);
+                    last_trim_level = plan.trim_level;
+                }
 
                 if plan.trim_level >= oktin_hw::governor::TrimLevel::L3DowngradeOrUnload
                     && last_auto_trim.elapsed() >= Duration::from_secs(5)
