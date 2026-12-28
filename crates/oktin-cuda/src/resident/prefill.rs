@@ -28,6 +28,121 @@ impl ResidentCudaEngine {
         start_pos: usize,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<u32>, CudaError> {
+        self.prefill_batch_gpu_inner(tokens, start_pos, is_cancelled, None)
+    }
+
+    /// Runs a full GPU/Hybrid forward pass and returns final-normed hidden states `[tokens.len(), hidden]`.
+    pub fn forward_hidden_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, CudaError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_kv_allocated()?;
+        self.clear_kv();
+        let mut out_hidden = Vec::with_capacity(tokens.len().saturating_mul(self.cfg.hidden));
+        let res = self.prefill_batch_gpu_inner(tokens, 0, &mut || false, Some(&mut out_hidden));
+        oktin_protocol::zeroize_f32(&mut self.host_hidden_scratch);
+        self.clear_kv();
+        res?;
+        Ok(out_hidden)
+    }
+
+    /// Computes a dense pooled embedding vector on GPU (or Hybrid GPU+CPU).
+    pub fn embed(
+        &mut self,
+        tokens: &[u32],
+        pooling: oktin_protocol::PoolingMode,
+        normalize: bool,
+    ) -> Result<Vec<f32>, CudaError> {
+        if tokens.is_empty() {
+            return Ok(vec![0.0f32; self.cfg.hidden]);
+        }
+        let mut hidden = self.forward_hidden_all(tokens)?;
+        let seq_len = hidden.len() / self.cfg.hidden.max(1);
+        if seq_len == 0 {
+            oktin_protocol::zeroize_f32(&mut hidden);
+            return Err(CudaError::KernelError(-1));
+        }
+        let pooled = oktin_backend::math::pool_hidden_states(
+            &hidden,
+            seq_len,
+            self.cfg.hidden,
+            pooling,
+            normalize,
+        );
+        oktin_protocol::zeroize_f32(&mut hidden);
+        Ok(pooled)
+    }
+
+    /// Computes sequence classification / reward / reranker logits using `score_head`.
+    pub fn classify_or_score(&mut self, tokens: &[u32]) -> Result<Vec<f32>, CudaError> {
+        let out_dim = match self.score_head.as_ref() {
+            Some((_, d)) if *d > 0 => *d,
+            _ => return Err(CudaError::KernelError(-2)),
+        };
+        let mut hidden = self.forward_hidden_all(tokens)?;
+        let h = self.cfg.hidden;
+        if hidden.len() < h {
+            oktin_protocol::zeroize_f32(&mut hidden);
+            return Err(CudaError::KernelError(-1));
+        }
+        let last_start = hidden.len() - h;
+        let result = (|| -> Result<Vec<f32>, CudaError> {
+            let last_bytes = unsafe {
+                std::slice::from_raw_parts(hidden[last_start..].as_ptr() as *const u8, h * 4)
+            };
+            let d_out = DeviceBuf::alloc(out_dim * 4)?;
+            let mut scores = vec![0.0f32; out_dim];
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            let run_res = unsafe {
+                chk(oktin_cuda_memcpy_h2d_async(
+                    self.d_normed.as_ptr(),
+                    last_bytes.as_ptr() as *const c_void,
+                    h * 4,
+                    self.decode_stream,
+                ))
+                .and_then(|()| {
+                    let Some((ref score_w, _)) = self.score_head else {
+                        return Err(CudaError::KernelError(-2));
+                    };
+                    chk(score_w.gemv(
+                        self.d_normed.as_f32_ptr(),
+                        d_out.as_f32_ptr(),
+                        out_dim as i32,
+                        h as i32,
+                    ))
+                })
+                .and_then(|()| {
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        scores.as_mut_ptr() as *mut c_void,
+                        d_out.as_ptr(),
+                        out_dim * 4,
+                        self.decode_stream,
+                    ))
+                })
+            };
+            // Always synchronize before `d_out` drops so async kernels never hit freed VRAM.
+            let sync_rc = unsafe { oktin_cuda_stream_sync(self.decode_stream) };
+            run_res?;
+            chk(sync_rc)?;
+            Ok(scores)
+        })();
+        oktin_protocol::zeroize_f32(&mut hidden);
+        result
+    }
+
+    fn prefill_batch_gpu_inner(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        is_cancelled: &mut dyn FnMut() -> bool,
+        mut hidden_sink: Option<&mut Vec<f32>>,
+    ) -> Result<Option<u32>, CudaError> {
         const PREFILL_CHUNK: usize = 256;
         let chk = |rc: i32| {
             if rc == 0 {
@@ -488,17 +603,53 @@ impl ResidentCudaEngine {
                     chk(oktin_cuda_stream_sync(self.decode_stream))?;
                 }
                 overflow.forward_layers(&mut self.host_hidden_scratch[..batch_elems], cur_pos);
-                if offset + m == total {
-                    let last_off = (m - 1) * cfg.hidden;
+                if hidden_sink.is_some() || offset + m == total {
+                    let (upload_off, upload_len) = if hidden_sink.is_some() {
+                        (0, batch_elems)
+                    } else {
+                        ((m - 1) * cfg.hidden, cfg.hidden)
+                    };
                     unsafe {
                         chk(oktin_cuda_memcpy_h2d_async(
-                            b_hidden.as_f32_ptr().add(last_off) as *mut c_void,
-                            self.host_hidden_scratch[last_off..].as_ptr() as *const c_void,
-                            cfg.hidden * 4,
+                            b_hidden.as_f32_ptr().add(upload_off) as *mut c_void,
+                            self.host_hidden_scratch[upload_off..upload_off + upload_len].as_ptr()
+                                as *const c_void,
+                            upload_len * 4,
                             self.decode_stream,
                         ))?;
                     }
                 }
+            }
+
+            if let Some(sink) = hidden_sink.as_deref_mut() {
+                let batch_elems = m * cfg.hidden;
+                if self.host_hidden_scratch.len() < batch_elems {
+                    self.host_hidden_scratch.resize(batch_elems, 0.0);
+                }
+                unsafe {
+                    chk(oktin_residual_add_rmsnorm(
+                        b_hidden.as_f32_ptr(),
+                        std::ptr::null(),
+                        self.final_norm_w.as_ptr(),
+                        b_normed.as_f32_ptr(),
+                        m as i32,
+                        cfg.hidden as i32,
+                        cfg.rms_eps,
+                    ))?;
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        self.host_hidden_scratch.as_mut_ptr() as *mut c_void,
+                        b_normed.as_ptr(),
+                        batch_elems * 4,
+                        self.decode_stream,
+                    ))?;
+                    chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                }
+                sink.extend_from_slice(&self.host_hidden_scratch[..batch_elems]);
+                offset += m;
+                if offset == total {
+                    return Ok(Some(0));
+                }
+                continue;
             }
 
             offset += m;

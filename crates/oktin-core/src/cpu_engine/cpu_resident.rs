@@ -4,6 +4,8 @@ use super::*;
 pub struct CpuResidentEngine {
     pub cfg: CpuModelConfig,
     embed: HostWeight,
+    pos_embed: Option<Vec<f32>>,
+    embed_norm: Option<(Vec<f32>, Option<Vec<f32>>)>,
     final_norm: Vec<f32>,
     lm_head: Option<HostWeight>,
     score_head: Option<HostWeight>,
@@ -117,20 +119,62 @@ impl CpuResidentEngine {
             Ok(w)
         };
 
-        let embed_name = find(&["model.embed_tokens.weight", "embed_tokens.weight"])?;
+        let embed_name = find(&[
+            "model.embed_tokens.weight",
+            "embed_tokens.weight",
+            "embeddings.word_embeddings.weight",
+            "roberta.embeddings.word_embeddings.weight",
+            "bert.embeddings.word_embeddings.weight",
+        ])?;
         let embed = matrix(&embed_name, cfg.vocab, cfg.hidden)?;
-        let norm_name = find(&["model.norm.weight", "norm.weight"])?;
-        let norm_entry = entries
-            .iter()
-            .find(|e| e.name == norm_name)
-            .ok_or_else(|| format!("missing tensor: {norm_name}"))?;
-        let mut final_norm = decode_tensor_to_f32(
-            &norm_name,
-            norm_entry.dtype,
-            loader
-                .weights_slice(&norm_name)
-                .map_err(|e| format!("read {norm_name}: {e}"))?,
-        )?;
+        let pos_embed = [
+            "embeddings.position_embeddings.weight",
+            "roberta.embeddings.position_embeddings.weight",
+            "bert.embeddings.position_embeddings.weight",
+        ]
+        .iter()
+        .find_map(|c| {
+            let e = entries.iter().find(|e| e.name == *c)?;
+            decode_tensor_to_f32(&e.name, e.dtype, loader.weights_slice(&e.name).ok()?).ok()
+        });
+        let embed_norm = [
+            ("embeddings.LayerNorm.weight", "embeddings.LayerNorm.bias"),
+            (
+                "roberta.embeddings.LayerNorm.weight",
+                "roberta.embeddings.LayerNorm.bias",
+            ),
+            (
+                "bert.embeddings.LayerNorm.weight",
+                "bert.embeddings.LayerNorm.bias",
+            ),
+        ]
+        .iter()
+        .find_map(|(wn, bn)| {
+            let we = entries.iter().find(|e| e.name == *wn)?;
+            let w = decode_tensor_to_f32(&we.name, we.dtype, loader.weights_slice(&we.name).ok()?)
+                .ok()?;
+            let b = entries.iter().find(|e| e.name == *bn).and_then(|be| {
+                decode_tensor_to_f32(&be.name, be.dtype, loader.weights_slice(&be.name).ok()?).ok()
+            });
+            Some((w, b))
+        });
+        let mut final_norm = if let Ok(norm_name) = find(&["model.norm.weight", "norm.weight"]) {
+            let norm_entry = entries
+                .iter()
+                .find(|e| e.name == norm_name)
+                .ok_or_else(|| format!("missing tensor: {norm_name}"))?;
+            decode_tensor_to_f32(
+                &norm_name,
+                norm_entry.dtype,
+                loader
+                    .weights_slice(&norm_name)
+                    .map_err(|e| format!("read {norm_name}: {e}"))?,
+            )?
+        } else if cfg.is_encoder_post_ln {
+            Vec::new()
+        } else {
+            return Err("missing tensor: model.norm.weight, norm.weight".to_string());
+        };
         if cfg.rmsnorm_unit_offset {
             for x in &mut final_norm {
                 *x += 1.0;
@@ -165,6 +209,8 @@ impl CpuResidentEngine {
         Ok(Self {
             cfg,
             embed,
+            pos_embed,
+            embed_norm,
             final_norm,
             lm_head,
             score_head,
@@ -282,6 +328,11 @@ impl CpuResidentEngine {
     /// Runs a full forward pass over `tokens` skipping `lm_head` and returns normalized final
     /// hidden states `[tokens.len() * cfg.hidden]`. Clears KV cache first so calls are stateless.
     pub fn forward_hidden_all(&mut self, tokens: &[u32]) -> Vec<f32> {
+        self.forward_hidden_all_with_causal(tokens, self.cfg.is_causal)
+    }
+
+    /// Same as [`Self::forward_hidden_all`] but explicitly overrides causal vs bidirectional attention.
+    pub fn forward_hidden_all_with_causal(&mut self, tokens: &[u32], causal: bool) -> Vec<f32> {
         if tokens.is_empty() {
             return Vec::new();
         }
@@ -293,24 +344,39 @@ impl CpuResidentEngine {
             1.0
         };
         let mut hidden = Vec::with_capacity(tokens.len() * h);
-        for &tok in tokens {
-            let row = self.embed.row_f32(tok as usize % self.cfg.vocab);
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let mut row = self.embed.row_f32(tok as usize % self.cfg.vocab);
+            if let Some(ref pe) = self.pos_embed {
+                let p_off = pos.saturating_mul(h);
+                if p_off + h <= pe.len() {
+                    for (dst, &pv) in row.iter_mut().zip(&pe[p_off..p_off + h]) {
+                        *dst += pv;
+                    }
+                }
+            }
+            if let Some((ref w, ref b)) = self.embed_norm {
+                layernorm_inplace(&mut row, w, b.as_deref(), self.cfg.rms_eps);
+            }
             if embed_scale != 1.0 {
                 hidden.extend(row.into_iter().map(|v| v * embed_scale));
             } else {
                 hidden.extend(row);
             }
         }
+        let mut run_cfg = self.cfg.clone();
+        run_cfg.is_causal = causal;
         forward_layers_with_scratch(
             &mut self.layers,
             &mut hidden,
             0,
-            &self.cfg,
+            &run_cfg,
             &self.rope,
             &mut self.decode_scratch,
         );
-        for row in hidden.chunks_exact_mut(h) {
-            rmsnorm_inplace(row, &self.final_norm, self.cfg.rms_eps);
+        if !self.final_norm.is_empty() {
+            for row in hidden.chunks_exact_mut(h) {
+                rmsnorm_inplace(row, &self.final_norm, self.cfg.rms_eps);
+            }
         }
         hidden
     }
@@ -640,13 +706,7 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
                 "forward_hidden requires at least 1 token",
             ));
         }
-        if !causal {
-            return Err(oktin_protocol::EngineError::new(
-                "bidirectional_unsupported",
-                "CpuResidentEngine layers only execute causal attention",
-            ));
-        }
-        let hidden = self.forward_hidden_all(tokens);
+        let hidden = self.forward_hidden_all_with_causal(tokens, causal);
         Ok((hidden, tokens.len(), self.cfg.hidden))
     }
 
@@ -838,5 +898,137 @@ mod tests {
         )
         .expect("native ternary");
         assert!((y[0] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mock_xlm_roberta_bge_m3_encoder_loads_and_embeds() {
+        use oktin_loader::{LoaderError, ModelFormat, ModelMetadata, TensorDtype, TensorEntry};
+
+        struct MockEncoder {
+            meta: ModelMetadata,
+            entries: Vec<TensorEntry>,
+            data: Vec<u8>,
+        }
+        impl ModelFormatLoader for MockEncoder {
+            fn format(&self) -> ModelFormat {
+                ModelFormat::SafeTensors
+            }
+            fn metadata(&self) -> &ModelMetadata {
+                &self.meta
+            }
+            fn tensor_entries(&self) -> &[TensorEntry] {
+                &self.entries
+            }
+            fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
+                let e = self
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+                let s = e.data_offset as usize;
+                Ok(&self.data[s..s + e.byte_len])
+            }
+            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> {
+                Ok(())
+            }
+        }
+
+        let h = 8usize;
+        let id = 16usize;
+        let vocab = 16usize;
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        let mut push = |name: &str, shape: Vec<usize>, fill: f32| {
+            let n: usize = shape.iter().product();
+            let offset = data.len() as u64;
+            for i in 0..n {
+                let v = fill + ((i % 5) as f32 - 2.0) * 0.05;
+                data.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: TensorDtype::BF16,
+                shape,
+                data_offset: offset,
+                byte_len: n * 2,
+                quant_meta: None,
+            });
+        };
+
+        push("embeddings.word_embeddings.weight", vec![vocab, h], 0.1);
+        push("embeddings.position_embeddings.weight", vec![16, h], 0.01);
+        push("embeddings.LayerNorm.weight", vec![h], 1.0);
+        push("embeddings.LayerNorm.bias", vec![h], 0.0);
+        push(
+            "encoder.layer.0.attention.self.query.weight",
+            vec![h, h],
+            0.05,
+        );
+        push("encoder.layer.0.attention.self.query.bias", vec![h], 0.0);
+        push(
+            "encoder.layer.0.attention.self.key.weight",
+            vec![h, h],
+            0.05,
+        );
+        push("encoder.layer.0.attention.self.key.bias", vec![h], 0.0);
+        push(
+            "encoder.layer.0.attention.self.value.weight",
+            vec![h, h],
+            0.05,
+        );
+        push("encoder.layer.0.attention.self.value.bias", vec![h], 0.0);
+        push(
+            "encoder.layer.0.attention.output.dense.weight",
+            vec![h, h],
+            0.05,
+        );
+        push("encoder.layer.0.attention.output.dense.bias", vec![h], 0.0);
+        push(
+            "encoder.layer.0.attention.output.LayerNorm.weight",
+            vec![h],
+            1.0,
+        );
+        push(
+            "encoder.layer.0.attention.output.LayerNorm.bias",
+            vec![h],
+            0.0,
+        );
+        push(
+            "encoder.layer.0.intermediate.dense.weight",
+            vec![id, h],
+            0.05,
+        );
+        push("encoder.layer.0.intermediate.dense.bias", vec![id], 0.0);
+        push("encoder.layer.0.output.dense.weight", vec![h, id], 0.05);
+        push("encoder.layer.0.output.dense.bias", vec![h], 0.0);
+        push("encoder.layer.0.output.LayerNorm.weight", vec![h], 1.0);
+        push("encoder.layer.0.output.LayerNorm.bias", vec![h], 0.0);
+
+        let loader = MockEncoder {
+            meta: ModelMetadata {
+                format: ModelFormat::SafeTensors,
+                model_type: "xlm-roberta".to_string(),
+                hidden_size: h as u32,
+                layer_count: 1,
+                vocab_size: vocab as u32,
+                num_attention_heads: 2,
+                num_key_value_heads: 2,
+                intermediate_size: id as u32,
+                is_causal: false,
+                rms_norm_eps: 1e-5,
+                ..ModelMetadata::default()
+            },
+            entries,
+            data,
+        };
+
+        let mut engine = CpuResidentEngine::load(&loader, 16, false)
+            .expect("XLM-RoBERTa / BGE-M3 encoder must load");
+        assert!(!engine.cfg.is_causal);
+        assert!(engine.cfg.is_encoder_post_ln);
+        let emb = engine.embed(&[1, 3, 5], oktin_protocol::PoolingMode::Mean, true);
+        assert_eq!(emb.len(), h);
+        let norm: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
     }
 }

@@ -45,6 +45,7 @@ pub struct ResidentCudaEngine {
     pub embed_w: DeviceWeight,
     pub final_norm_w: DeviceBuf,
     pub lm_head_w: Option<DeviceWeight>, // None => tied to embed_w
+    pub score_head: Option<(DeviceWeight, usize)>, // (weight, out_dim) for rerank/classify
     pub layers: Vec<ResidentLayerWeights>,
     pub cpu_overflow: Option<Box<dyn oktin_backend::HybridCpuOverflow>>,
     pub k_caches: Vec<DeviceBuf>,
@@ -273,6 +274,7 @@ impl ResidentCudaEngine {
             embed_w,
             final_norm_w,
             lm_head_w,
+            score_head: None,
             layers,
             cpu_overflow: None,
             k_caches,
@@ -320,5 +322,13 @@ impl ResidentCudaEngine {
 
     pub fn set_cpu_overflow(&mut self, overflow: Box<dyn oktin_backend::HybridCpuOverflow>) {
         self.cpu_overflow = Some(overflow);
+    }
+
+    pub fn set_score_head(&mut self, weight: DeviceWeight, out_dim: usize) {
+        self.score_head = Some((weight, out_dim));
+    }
+
+    pub fn has_score_head(&self) -> bool {
+        self.score_head.is_some()
     }
 }

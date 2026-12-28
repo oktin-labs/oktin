@@ -667,6 +667,35 @@ fn cmd_mode(args: &[String]) {
     }
 }
 
+fn resolve_task_device(flag_args: &[String], model_arg: &str) -> &'static str {
+    let dev_raw = parse_flag_value(flag_args, "--device").unwrap_or_else(|| "auto".to_string());
+    match oktin_daemon::normalize_device_label(&dev_raw) {
+        Some("auto") => {
+            let is_encoder = resolve_model_file(model_arg)
+                .and_then(|p| oktin_loader::open_model_auto(&p).ok())
+                .is_some_and(|m| {
+                    oktin_loader::arch::ModelArch::from_model_type(&m.metadata().model_type)
+                        .is_encoder_only()
+                });
+            if !is_encoder && CudaDeviceInfo::detect().available && cfg!(feature = "cuda") {
+                "gpu"
+            } else {
+                "cpu"
+            }
+        }
+        Some(norm) => norm,
+        None => {
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "invalid_device",
+                "Unsupported --device value {dev_raw:?}. Valid options: auto, cpu, gpu, cuda, hybrid."
+            );
+            process::exit(1);
+        }
+    }
+}
+
 /// Connects to an existing daemon only when both the loaded model and required device match;
 /// otherwise stops the mismatched daemon and starts one with `(model_arg, device_opt, quant_opt)`.
 fn ensure_daemon_for_task(
@@ -702,7 +731,7 @@ fn ensure_daemon_for_task(
         let device_path = oktin_daemon::daemon_device_path(socket_path);
         let matches_device = oktin_daemon::read_sidecar_bounded(&device_path, 64)
             .and_then(|s| oktin_daemon::normalize_device_label(&s))
-            .map(|active| active == req_dev)
+            .map(|active| active == req_dev || (req_dev == "gpu" && active == "hybrid"))
             .unwrap_or(false);
         if matches_model && matches_device {
             return Ok(c);
@@ -1471,7 +1500,7 @@ fn main() {
                     LogLevel::Error,
                     "oktin-cli",
                     "usage",
-                    "Usage: oktin embed <model> <text> [--pooling mean|cls|last|weighted_mean] [--no-normalize] [--socket <path>]"
+                    "Usage: oktin embed <model> <text> [--pooling mean|cls|last|weighted_mean] [--no-normalize] [--device auto|cpu|gpu|hybrid] [--socket <path>]"
                 );
                 process::exit(1);
             };
@@ -1480,7 +1509,7 @@ fn main() {
                     LogLevel::Error,
                     "oktin-cli",
                     "usage",
-                    "Usage: oktin embed <model> <text> [--pooling mean|cls|last|weighted_mean] [--no-normalize] [--socket <path>]"
+                    "Usage: oktin embed <model> <text> [--pooling mean|cls|last|weighted_mean] [--no-normalize] [--device auto|cpu|gpu|hybrid] [--socket <path>]"
                 );
                 process::exit(1);
             };
@@ -1490,7 +1519,8 @@ fn main() {
             let pooling =
                 parse_flag_value(&args[3..], "--pooling").unwrap_or_else(|| "mean".to_string());
             let normalize = !args[3..].iter().any(|a| a == "--no-normalize");
-            let mut client = match ensure_daemon_for_task(&socket_path, model, "cpu", "q4") {
+            let dev_opt = resolve_task_device(&args[3..], model);
+            let mut client = match ensure_daemon_for_task(&socket_path, model, dev_opt, "q4") {
                 Ok(c) => c,
                 Err(e) => {
                     oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
@@ -1529,7 +1559,7 @@ fn main() {
                     LogLevel::Error,
                     "oktin-cli",
                     "usage",
-                    "Usage: oktin rerank <model> --query <q> --doc <d1> [--doc <d2> ...] [--socket <path>]"
+                    "Usage: oktin rerank <model> --query <q> --doc <d1> [--doc <d2> ...] [--device auto|cpu|gpu|hybrid] [--socket <path>]"
                 );
                 process::exit(1);
             };
@@ -1549,7 +1579,7 @@ fn main() {
                     LogLevel::Error,
                     "oktin-cli",
                     "usage",
-                    "Usage: oktin rerank <model> --query <q> --doc <d1> [--doc <d2> ...] [--socket <path>]"
+                    "Usage: oktin rerank <model> --query <q> --doc <d1> [--doc <d2> ...] [--device auto|cpu|gpu|hybrid] [--socket <path>]"
                 );
                 process::exit(1);
             }
@@ -1563,7 +1593,8 @@ fn main() {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let mut client = match ensure_daemon_for_task(&socket_path, model, "cpu", "q4") {
+            let dev_opt = resolve_task_device(&args[2..], model);
+            let mut client = match ensure_daemon_for_task(&socket_path, model, dev_opt, "q4") {
                 Ok(c) => c,
                 Err(e) => {
                     oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");
@@ -1602,7 +1633,7 @@ fn main() {
                     LogLevel::Error,
                     "oktin-cli",
                     "usage",
-                    "Usage: oktin classify <model> <text> [--socket <path>]"
+                    "Usage: oktin classify <model> <text> [--device auto|cpu|gpu|hybrid] [--socket <path>]"
                 );
                 process::exit(1);
             };
@@ -1611,14 +1642,15 @@ fn main() {
                     LogLevel::Error,
                     "oktin-cli",
                     "usage",
-                    "Usage: oktin classify <model> <text> [--socket <path>]"
+                    "Usage: oktin classify <model> <text> [--device auto|cpu|gpu|hybrid] [--socket <path>]"
                 );
                 process::exit(1);
             };
             let socket_path = parse_flag_value(&args[3..], "--socket")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_socket_path);
-            let mut client = match ensure_daemon_for_task(&socket_path, model, "cpu", "q4") {
+            let dev_opt = resolve_task_device(&args[3..], model);
+            let mut client = match ensure_daemon_for_task(&socket_path, model, dev_opt, "q4") {
                 Ok(c) => c,
                 Err(e) => {
                     oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{e}");

@@ -105,6 +105,9 @@ impl ResidentCudaEngine {
         if let Some(ref lh) = self.lm_head_w {
             sum += lh.bytes();
         }
+        if let Some((ref sh, _)) = self.score_head {
+            sum += sh.bytes();
+        }
         for l in &self.layers {
             sum += l.in_norm.bytes()
                 + l.q_w.bytes()

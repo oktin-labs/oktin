@@ -336,6 +336,22 @@ pub fn load_resident_cuda_with_options(
     } else {
         None
     };
+    let score_head = [
+        "score.weight",
+        "classifier.weight",
+        "classifier.out_proj.weight",
+        "model.score.weight",
+        "model.classifier.weight",
+    ]
+    .iter()
+    .find_map(|c| entries.iter().find(|e| e.name == *c))
+    .and_then(|e| {
+        if e.shape.len() != 2 || e.shape[0] == 0 || e.shape[1] != hidden {
+            return None;
+        }
+        let out_dim = e.shape[0];
+        upload_weight(&[e.name.as_str()]).ok().map(|w| (w, out_dim))
+    });
 
     let mut layers = Vec::with_capacity(gpu_layers);
     for l in 0..gpu_layers {
@@ -497,6 +513,9 @@ pub fn load_resident_cuda_with_options(
         kv_quant,
     )
     .map_err(|e| format!("ResidentCudaEngine init failed: {e}"))?;
+    if let Some((sh_w, sh_out)) = score_head {
+        engine.set_score_head(sh_w, sh_out);
+    }
     if !cpu_layers.is_empty() {
         let arch_desc =
             oktin_loader::arch::ModelArch::from_model_type(&meta.model_type).descriptor();
@@ -520,6 +539,8 @@ pub fn load_resident_cuda_with_options(
             attn_logit_softcapping: meta.attn_logit_softcapping,
             final_logit_softcapping: meta.final_logit_softcapping,
             is_moe: arch_desc.is_moe,
+            is_causal: meta.is_causal,
+            is_encoder_post_ln: arch_desc.arch.is_encoder_only(),
         };
         let rope =
             oktin_core::cpu_engine::Rope::new_partial(cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);

@@ -753,6 +753,19 @@ pub(crate) fn gelu_tanh(g: f32) -> f32 {
 }
 
 #[inline]
+pub(crate) fn layernorm_inplace(x: &mut [f32], gamma: &[f32], beta: Option<&[f32]>, eps: f32) {
+    let n = x.len().max(1) as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let inv = 1.0 / (var + eps.max(1e-12)).sqrt();
+    for (i, v) in x.iter_mut().enumerate() {
+        let g = gamma.get(i).copied().unwrap_or(1.0);
+        let b = beta.and_then(|bb| bb.get(i).copied()).unwrap_or(0.0);
+        *v = (*v - mean) * inv * g + b;
+    }
+}
+
+#[inline]
 pub(crate) fn softcap(x: f32, cap: f32) -> f32 {
     if cap > 0.0 { cap * (x / cap).tanh() } else { x }
 }
@@ -779,22 +792,44 @@ pub struct CpuModelConfig {
     pub attn_logit_softcapping: Option<f32>,
     pub final_logit_softcapping: Option<f32>,
     pub is_moe: bool,
+    pub is_causal: bool,
+    pub is_encoder_post_ln: bool,
 }
 
 impl CpuModelConfig {
+    /// Detects the per-layer tensor prefix across decoder and encoder SafeTensors layouts.
+    pub(crate) fn detect_layer_prefix(entries: &[oktin_loader::TensorEntry]) -> &'static str {
+        for cand in [
+            "model.layers.",
+            "encoder.layer.",
+            "roberta.encoder.layer.",
+            "bert.encoder.layer.",
+            "layers.",
+        ] {
+            if entries.iter().any(|e| e.name.starts_with(cand)) {
+                return cand;
+            }
+        }
+        "model.layers."
+    }
+
     /// Derives the model dimensions from SafeTensors / `.oktin` metadata and tensor shapes.
     /// Supports unfused Llama/Qwen2/Qwen3, fused Phi-3/4 (`qkv_proj`/`gate_up_proj`),
-    /// Gemma 2/3, and sparse MoE (Mixtral / Qwen2-MoE / Qwen3-MoE).
+    /// Gemma 2/3, sparse MoE (Mixtral / Qwen2-MoE / Qwen3-MoE), and post-LN encoders
+    /// (BERT / RoBERTa / XLM-RoBERTa / BGE-M3 / NomicBERT).
     pub fn from_loader(loader: &dyn ModelFormatLoader, max_seq: usize) -> Result<Self, String> {
         let meta = loader.metadata();
         let entries = loader.tensor_entries();
-        let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
-            "model.layers."
-        } else {
-            "layers."
-        };
+        let layer_prefix = Self::detect_layer_prefix(entries);
         let arch_desc =
             oktin_loader::arch::ModelArch::from_model_type(&meta.model_type).descriptor();
+        let is_encoder_post_ln =
+            arch_desc.arch.is_encoder_only() || layer_prefix.contains("encoder.layer.");
+        let is_causal = if is_encoder_post_ln {
+            false
+        } else {
+            meta.is_causal
+        };
         let shape0_opt = |name: &str| -> Option<usize> {
             entries
                 .iter()
@@ -812,6 +847,22 @@ impl CpuModelConfig {
                 num_heads_raw
             } else {
                 (qd / 128).max(1)
+            };
+            let hd = meta.head_dim.unwrap_or((qd / nh).max(1));
+            let nkv = if num_kv_heads_raw > 0 {
+                num_kv_heads_raw
+            } else {
+                (kvd / hd).max(1)
+            };
+            (qd, kvd, nh, nkv, hd)
+        } else if let (Some(qd), Some(kvd)) = (
+            shape0_opt(&format!("{layer_prefix}0.attention.self.query.weight")),
+            shape0_opt(&format!("{layer_prefix}0.attention.self.key.weight")),
+        ) {
+            let nh = if num_heads_raw > 0 {
+                num_heads_raw
+            } else {
+                (qd / 64).max(1)
             };
             let hd = meta.head_dim.unwrap_or((qd / nh).max(1));
             let nkv = if num_kv_heads_raw > 0 {
@@ -851,6 +902,8 @@ impl CpuModelConfig {
         let (inter_dim, is_moe) = if let Some(id) =
             shape0_opt(&format!("{layer_prefix}0.mlp.gate_proj.weight"))
         {
+            (id, false)
+        } else if let Some(id) = shape0_opt(&format!("{layer_prefix}0.intermediate.dense.weight")) {
             (id, false)
         } else if let Some(gu) = shape0_opt(&format!("{layer_prefix}0.mlp.gate_up_proj.weight")) {
             if !gu.is_multiple_of(2) {
@@ -909,6 +962,8 @@ impl CpuModelConfig {
             attn_logit_softcapping: meta.attn_logit_softcapping,
             final_logit_softcapping: meta.final_logit_softcapping,
             is_moe: is_moe || arch_desc.is_moe,
+            is_causal,
+            is_encoder_post_ln,
         })
     }
 }
@@ -1080,9 +1135,10 @@ impl CpuMoeBlock {
     }
 }
 
-/// One transformer decoder layer resident in RAM, with its own KV cache.
+/// One transformer decoder or encoder layer resident in RAM, with its own KV cache.
 pub struct CpuLayer {
     pub in_norm: Vec<f32>,
+    pub in_norm_b: Option<Vec<f32>>,
     pub q_w: HostWeight,
     pub q_b: Option<Vec<f32>>,
     pub q_norm: Option<Vec<f32>>,
@@ -1092,12 +1148,17 @@ pub struct CpuLayer {
     pub v_w: HostWeight,
     pub v_b: Option<Vec<f32>>,
     pub o_w: HostWeight,
+    pub o_b: Option<Vec<f32>>,
     pub post_norm: Vec<f32>,
+    pub post_norm_b: Option<Vec<f32>>,
     pub pre_ffn_norm: Option<Vec<f32>>,
     pub post_ffn_norm: Option<Vec<f32>>,
     pub gate_w: HostWeight,
     pub up_w: HostWeight,
+    pub up_b: Option<Vec<f32>>,
     pub down_w: HostWeight,
+    pub down_b: Option<Vec<f32>>,
+    pub has_gate: bool,
     pub moe: Option<CpuMoeBlock>,
     k_cache: Vec<u16>,
     v_cache: Vec<u16>,
@@ -1158,11 +1219,7 @@ impl CpuLayer {
             oktin_loader::arch::ModelArch::from_model_type(&meta.model_type).descriptor();
         let unit_offset = arch_desc.rmsnorm_unit_offset;
         let entries = loader.tensor_entries();
-        let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
-            "model.layers."
-        } else {
-            "layers."
-        };
+        let layer_prefix = CpuModelConfig::detect_layer_prefix(entries);
         let layer_base = format!("{layer_prefix}{l}.");
         let read = |name: &str| -> Result<&[u8], String> {
             loader
@@ -1227,6 +1284,45 @@ impl CpuLayer {
         let norm_req = |suffix: &str| -> Result<Vec<f32>, String> {
             norm_opt(suffix)?.ok_or_else(|| format!("missing tensor: {layer_base}{suffix}"))
         };
+
+        // Post-LN encoder path (BERT / RoBERTa / XLM-RoBERTa / BGE-M3).
+        if entries
+            .iter()
+            .any(|e| e.name == format!("{layer_base}attention.self.query.weight"))
+        {
+            let dummy_gate = HostWeight::Bf16 {
+                data: Vec::new(),
+                out_dim: 0,
+                in_dim: 0,
+            };
+            return Ok(Self {
+                in_norm: norm_req("attention.output.LayerNorm.weight")?,
+                in_norm_b: vec_opt("attention.output.LayerNorm.bias")?,
+                q_w: weight("attention.self.query.weight")?,
+                q_b: vec_opt("attention.self.query.bias")?,
+                q_norm: None,
+                k_w: weight("attention.self.key.weight")?,
+                k_b: vec_opt("attention.self.key.bias")?,
+                k_norm: None,
+                v_w: weight("attention.self.value.weight")?,
+                v_b: vec_opt("attention.self.value.bias")?,
+                o_w: weight("attention.output.dense.weight")?,
+                o_b: vec_opt("attention.output.dense.bias")?,
+                post_norm: norm_req("output.LayerNorm.weight")?,
+                post_norm_b: vec_opt("output.LayerNorm.bias")?,
+                pre_ffn_norm: None,
+                post_ffn_norm: None,
+                gate_w: dummy_gate,
+                up_w: weight("intermediate.dense.weight")?,
+                up_b: vec_opt("intermediate.dense.bias")?,
+                down_w: weight("output.dense.weight")?,
+                down_b: vec_opt("output.dense.bias")?,
+                has_gate: false,
+                moe: None,
+                k_cache: Vec::new(),
+                v_cache: Vec::new(),
+            });
+        }
 
         // Load Q/K/V (supports both unfused q_proj/k_proj/v_proj and Phi-3/4 fused qkv_proj)
         let (q_w, q_b, k_w, k_b, v_w, v_b) = if entries
@@ -1449,6 +1545,7 @@ impl CpuLayer {
 
         Ok(Self {
             in_norm: norm_req("input_layernorm.weight")?,
+            in_norm_b: None,
             q_w,
             q_b,
             q_norm: norm_opt("self_attn.q_norm.weight")?,
@@ -1458,12 +1555,17 @@ impl CpuLayer {
             v_w,
             v_b,
             o_w: weight("self_attn.o_proj.weight")?,
+            o_b: None,
             post_norm: norm_req("post_attention_layernorm.weight")?,
+            post_norm_b: None,
             pre_ffn_norm: norm_opt("pre_feedforward_layernorm.weight")?,
             post_ffn_norm: norm_opt("post_feedforward_layernorm.weight")?,
             gate_w,
             up_w,
+            up_b: None,
             down_w,
+            down_b: None,
+            has_gate: true,
             moe,
             k_cache: Vec::new(),
             v_cache: Vec::new(),
@@ -1541,7 +1643,14 @@ impl CpuLayer {
             self.q_w.needs_q4_prep() || self.k_w.needs_q4_prep() || self.v_w.needs_q4_prep();
         let normed: Vec<PreparedInput> = hidden
             .chunks_exact(h)
-            .map(|x| PreparedInput::new_for(rmsnorm(x, &self.in_norm, cfg.rms_eps), need_qkv_prep))
+            .map(|x| {
+                let v = if cfg.is_encoder_post_ln {
+                    x.to_vec()
+                } else {
+                    rmsnorm(x, &self.in_norm, cfg.rms_eps)
+                };
+                PreparedInput::new_for(v, need_qkv_prep)
+            })
             .collect();
         let mut q = std::mem::take(&mut scratch.q);
         q.resize(t * qd, 0.0);
@@ -1615,9 +1724,11 @@ impl CpuLayer {
                 rmsnorm_inplace(head_slice, kn, cfg.rms_eps);
             }
         }
-        for j in 0..t {
-            rope.apply(&mut q[j * qd..(j + 1) * qd], start_pos + j);
-            rope.apply(&mut k[j * kvd..(j + 1) * kvd], start_pos + j);
+        if !cfg.is_encoder_post_ln {
+            for j in 0..t {
+                rope.apply(&mut q[j * qd..(j + 1) * qd], start_pos + j);
+                rope.apply(&mut k[j * kvd..(j + 1) * kvd], start_pos + j);
+            }
         }
 
         self.truncate(start_pos, kvd);
@@ -1648,7 +1759,11 @@ impl CpuLayer {
                     let j = idx / n_h;
                     let head = idx % n_h;
                     let kv_h = (head * n_kv) / n_h;
-                    let seq = start_pos + j + 1;
+                    let seq = if cfg.is_causal {
+                        start_pos + j + 1
+                    } else {
+                        start_pos + t
+                    };
                     let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
                     // Single-pass online softmax (FlashAttention-style): zero `scores` Vec alloc.
                     let mut max_s = f32::NEG_INFINITY;
@@ -1702,6 +1817,13 @@ impl CpuLayer {
         let mut proj = std::mem::take(&mut scratch.proj);
         proj.resize(t * h, 0.0);
         self.o_w.matmul(&attn_in, &mut proj);
+        if let Some(ref b) = self.o_b {
+            for row in proj.chunks_exact_mut(h) {
+                for (x, &bi) in row.iter_mut().zip(b) {
+                    *x += bi;
+                }
+            }
+        }
         // Gemma 2/3 sandwich norm: normalize attention output with post_attention_layernorm
         // before adding to residual, then use pre_feedforward_layernorm before MLP.
         if self.pre_ffn_norm.is_some() {
@@ -1711,6 +1833,59 @@ impl CpuLayer {
         }
         for (x, p) in hidden.iter_mut().zip(&proj) {
             *x += p;
+        }
+        if cfg.is_encoder_post_ln {
+            for row in hidden.chunks_exact_mut(h) {
+                layernorm_inplace(row, &self.in_norm, self.in_norm_b.as_deref(), cfg.rms_eps);
+            }
+            let id = cfg.inter_dim;
+            let need_up_prep = self.up_w.needs_q4_prep();
+            let need_down_prep = self.down_w.needs_q4_prep();
+            let ffn_in: Vec<PreparedInput> = hidden
+                .chunks_exact(h)
+                .map(|x| PreparedInput::new_for(x.to_vec(), need_up_prep))
+                .collect();
+            let mut inter = vec![0.0f32; t * id];
+            self.up_w.matmul(&ffn_in, &mut inter);
+            for row in inter.chunks_exact_mut(id) {
+                if let Some(ref b) = self.up_b {
+                    for (x, &bi) in row.iter_mut().zip(b) {
+                        *x += bi;
+                    }
+                }
+                for x in row.iter_mut() {
+                    *x = gelu_tanh(*x);
+                }
+            }
+            let down_in: Vec<PreparedInput> = inter
+                .chunks_exact(id)
+                .map(|x| PreparedInput::new_for(x.to_vec(), need_down_prep))
+                .collect();
+            self.down_w.matmul(&down_in, &mut proj);
+            if let Some(ref b) = self.down_b {
+                for row in proj.chunks_exact_mut(h) {
+                    for (x, &bi) in row.iter_mut().zip(b) {
+                        *x += bi;
+                    }
+                }
+            }
+            for (x, p) in hidden.iter_mut().zip(&proj) {
+                *x += p;
+            }
+            for row in hidden.chunks_exact_mut(h) {
+                layernorm_inplace(
+                    row,
+                    &self.post_norm,
+                    self.post_norm_b.as_deref(),
+                    cfg.rms_eps,
+                );
+            }
+            scratch.q = q;
+            scratch.k = k;
+            scratch.v = v;
+            scratch.attn = attn;
+            scratch.proj = proj;
+            return;
         }
 
         let mlp_norm = self.pre_ffn_norm.as_deref().unwrap_or(&self.post_norm);
@@ -2052,6 +2227,98 @@ mod v014_arch_tests {
         assert_eq!(cfg.inter_dim, inter);
         let layer = CpuLayer::load(&loader, 0, false).expect("unprefixed layer 0 must load");
         assert_eq!(layer.in_norm.len(), hidden);
+    }
+
+    #[test]
+    fn bidirectional_attention_differs_from_causal() {
+        let h = 4usize;
+        let id = 4usize;
+        let make_eye = |dim: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(dim * dim * 2);
+            for r in 0..dim {
+                for c in 0..dim {
+                    let v = if r == c { 1.0f32 } else { 0.0f32 };
+                    out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+            }
+            out
+        };
+        let eye = make_eye(h);
+        let mk_w = || HostWeight::from_bf16_with_tier(&eye, h, h, None);
+        let mut layer = CpuLayer {
+            in_norm: vec![1.0; h],
+            in_norm_b: None,
+            q_w: mk_w(),
+            q_b: None,
+            q_norm: None,
+            k_w: mk_w(),
+            k_b: None,
+            k_norm: None,
+            v_w: mk_w(),
+            v_b: None,
+            o_w: mk_w(),
+            o_b: None,
+            post_norm: vec![1.0; h],
+            post_norm_b: None,
+            pre_ffn_norm: None,
+            post_ffn_norm: None,
+            gate_w: mk_w(),
+            up_w: mk_w(),
+            up_b: None,
+            down_w: mk_w(),
+            down_b: None,
+            has_gate: true,
+            moe: None,
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+        };
+        let rope = Rope::new_partial(h, h, 10000.0);
+        let base_cfg = CpuModelConfig {
+            hidden: h,
+            q_dim: h,
+            kv_dim: h,
+            inter_dim: id,
+            vocab: 8,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: h,
+            rotary_dim: h,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_seq: 16,
+            rmsnorm_unit_offset: false,
+            scale_embeddings: false,
+            use_gelu_tanh: false,
+            query_pre_attn_scalar: None,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            is_moe: false,
+            is_causal: true,
+            is_encoder_post_ln: false,
+        };
+        let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let b = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0];
+        let (mut ca, mut cb) = (a.clone(), b.clone());
+        layer.forward(&mut ca, 0, &base_cfg, &rope);
+        layer.clear();
+        layer.forward(&mut cb, 0, &base_cfg, &rope);
+        // Causal: token 0 must be invariant to token 1 changes.
+        for i in 0..h {
+            assert!((ca[i] - cb[i]).abs() < 1e-5);
+        }
+        let mut bi_cfg = base_cfg;
+        bi_cfg.is_causal = false;
+        let (mut ba, mut bb) = (a, b);
+        layer.clear();
+        layer.forward(&mut ba, 0, &bi_cfg, &rope);
+        layer.clear();
+        layer.forward(&mut bb, 0, &bi_cfg, &rope);
+        // Bidirectional: token 0 must depend on token 1.
+        let diff: f32 = (0..h).map(|i| (ba[i] - bb[i]).abs()).sum();
+        assert!(
+            diff > 1e-3,
+            "expected bidirectional diff > 1e-3, got {diff}"
+        );
     }
 }
 
