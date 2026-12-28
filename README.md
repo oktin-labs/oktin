@@ -232,40 +232,11 @@ oktin doctor --reprobe --json | python3 -m json.tool
 
 ## Contributors
 
-Thanks to everyone who has contributed code, fixes, reviews, and hardware reports to Oktin:
+Thanks to everyone who has contributed to Oktin (automatically updated, sorted by contributions, top 20):
 
-<table>
-  <tr>
-    <td align="center">
-      <a href="https://github.com/alifakbxr">
-        <img src="https://avatars.githubusercontent.com/u/65815803?s=64&v=4" width="64" height="64" alt="alifakbxr" /><br />
-        <sub><b>@alifakbxr</b></sub>
-      </a><br />
-      <sub>Alif Akbar</sub>
-    </td>
-    <td align="center">
-      <a href="https://github.com/tuwchia">
-        <img src="https://avatars.githubusercontent.com/u/13282807?s=64&v=4" width="64" height="64" alt="tuwchia" /><br />
-        <sub><b>@tuwchia</b></sub>
-      </a><br />
-      <sub>TuWenChia</sub>
-    </td>
-    <td align="center">
-      <a href="https://github.com/mf450s">
-        <img src="https://avatars.githubusercontent.com/u/85843054?s=64&v=4" width="64" height="64" alt="mf450s" /><br />
-        <sub><b>@mf450s</b></sub>
-      </a><br />
-      <sub>Contributor</sub>
-    </td>
-    <td align="center">
-      <a href="https://github.com/AnandaAp">
-        <img src="https://avatars.githubusercontent.com/u/42529423?s=64&v=4" width="64" height="64" alt="AnandaAp" /><br />
-        <sub><b>@AnandaAp</b></sub>
-      </a><br />
-      <sub>Anlian Coder</sub>
-    </td>
-  </tr>
-</table>
+<a href="https://github.com/oktin-labs/oktin/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=oktin-labs/oktin&max=20&columns=10" alt="Oktin Contributors" />
+</a>
 
 See the full list on [GitHub Contributors](https://github.com/oktin-labs/oktin/graphs/contributors).
 
