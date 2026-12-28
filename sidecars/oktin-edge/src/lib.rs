@@ -1726,9 +1726,20 @@ fn handle_http_connection(
         }
         let mut body_bytes = vec![0u8; content_length];
         reader.read_exact(&mut body_bytes)?;
+        let mut audio_b64 = if body_bytes.starts_with(b"RIFF") {
+            Some(encode_base64_simple(&body_bytes))
+        } else {
+            let body_str = String::from_utf8_lossy(&body_bytes);
+            extract_json_string(&body_str, "audio_b64")
+                .or_else(|| extract_json_string(&body_str, "audio"))
+        };
+        oktin_protocol::zeroize_bytes(&mut body_bytes);
         let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
             Ok(c) => c,
             Err(e) => {
+                if let Some(ref mut s) = audio_b64 {
+                    oktin_protocol::zeroize_bytes(unsafe { s.as_bytes_mut() });
+                }
                 let body =
                     format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
                 write_http_response(
@@ -1745,7 +1756,7 @@ fn handle_http_connection(
             id: format!("asr-{}", now_nanos()),
             method: Method::Transcribe,
             model: None,
-            prompt: None,
+            prompt: audio_b64.take(),
             system: None,
             target_id: None,
         });
@@ -1786,6 +1797,30 @@ fn handle_http_connection(
 
 mod helpers;
 use helpers::*;
+
+fn encode_base64_simple(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
 
 #[cfg(test)]
 mod admission_tests {

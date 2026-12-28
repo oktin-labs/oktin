@@ -474,6 +474,13 @@ pub enum HostWeight {
     },
     Q4(Q4Matrix),
     Ladder(LadderMatrix),
+    /// Native BitNet b1.58 ternary weights (`{-1, 0, +1}`, 2 bits/weight + per-row absmean scale).
+    Ternary158 {
+        packed: Vec<u8>,
+        scales: Vec<f32>,
+        out_dim: usize,
+        in_dim: usize,
+    },
 }
 
 impl HostWeight {
@@ -512,6 +519,74 @@ impl HostWeight {
         }
     }
 
+    /// Converts this weight matrix into native BitNet b1.58 ternary format (`{-1, 0, +1}`)
+    /// with per-row absmean scaling (`gamma = mean(|W|)`).
+    pub fn to_ternary_158(&self) -> Self {
+        if matches!(self, Self::Ternary158 { .. }) {
+            return match self {
+                Self::Ternary158 {
+                    packed,
+                    scales,
+                    out_dim,
+                    in_dim,
+                } => Self::Ternary158 {
+                    packed: packed.clone(),
+                    scales: scales.clone(),
+                    out_dim: *out_dim,
+                    in_dim: *in_dim,
+                },
+                _ => unreachable!(),
+            };
+        }
+        let od = self.out_dim();
+        let id = self.in_dim();
+        let row_bytes = id.div_ceil(4);
+        let mut packed = Vec::with_capacity(od * row_bytes);
+        let mut scales = Vec::with_capacity(od);
+        for r in 0..od {
+            let row = self.row_f32(r);
+            let mean_abs = if id == 0 {
+                0.0
+            } else {
+                row.iter().map(|v| v.abs()).sum::<f32>() / id as f32
+            };
+            let scale = if mean_abs > 0.0 && mean_abs.is_finite() {
+                mean_abs
+            } else {
+                1.0
+            };
+            let inv = 1.0 / scale;
+            let mut cur = 0u8;
+            for (c, &v) in row.iter().enumerate() {
+                let code = if v.is_finite() {
+                    match (v * inv).round().clamp(-1.0, 1.0) as i8 {
+                        1 => 1u8,
+                        -1 => 2u8,
+                        _ => 0u8,
+                    }
+                } else {
+                    0u8
+                };
+                cur |= code << ((c % 4) * 2);
+                if c % 4 == 3 || c + 1 == id {
+                    packed.push(cur);
+                    cur = 0;
+                }
+            }
+            scales.push(if mean_abs > 0.0 && mean_abs.is_finite() {
+                scale
+            } else {
+                0.0
+            });
+        }
+        Self::Ternary158 {
+            packed,
+            scales,
+            out_dim: od,
+            in_dim: id,
+        }
+    }
+
     #[inline]
     pub fn needs_q4_prep(&self) -> bool {
         matches!(self, Self::Q4(_))
@@ -522,6 +597,7 @@ impl HostWeight {
             Self::Bf16 { out_dim, .. } => *out_dim,
             Self::Q4(m) => m.out_dim,
             Self::Ladder(m) => m.out_dim,
+            Self::Ternary158 { out_dim, .. } => *out_dim,
         }
     }
 
@@ -530,6 +606,7 @@ impl HostWeight {
             Self::Bf16 { in_dim, .. } => *in_dim,
             Self::Q4(m) => m.in_dim,
             Self::Ladder(m) => m.in_dim,
+            Self::Ternary158 { in_dim, .. } => *in_dim,
         }
     }
 
@@ -538,6 +615,7 @@ impl HostWeight {
             Self::Bf16 { data, .. } => data.len(),
             Self::Q4(m) => m.memory_bytes(),
             Self::Ladder(m) => m.memory_bytes(),
+            Self::Ternary158 { packed, scales, .. } => packed.len() + scales.len() * 4,
         }
     }
 
@@ -591,6 +669,28 @@ impl HostWeight {
             Self::Ladder(m) => m.dot_row(r, &x.x),
             Self::Bf16 { data, in_dim, .. } => {
                 crate::dot_bf16_row(&data[r * in_dim * 2..(r + 1) * in_dim * 2], &x.x)
+            }
+            Self::Ternary158 {
+                packed,
+                scales,
+                in_dim,
+                ..
+            } => {
+                let sc = scales[r];
+                if sc == 0.0 {
+                    return 0.0;
+                }
+                let row_bytes = in_dim.div_ceil(4);
+                let row = &packed[r * row_bytes..(r + 1) * row_bytes];
+                let mut acc = 0.0f32;
+                for (c, &xv) in x.x.iter().take(*in_dim).enumerate() {
+                    match (row[c / 4] >> ((c % 4) * 2)) & 0x03 {
+                        1 => acc += xv,
+                        2 => acc -= xv,
+                        _ => {}
+                    }
+                }
+                acc * sc
             }
         }
     }
@@ -668,6 +768,23 @@ impl HostWeight {
                 .iter()
                 .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
                 .collect(),
+            Self::Ternary158 {
+                packed,
+                scales,
+                in_dim,
+                ..
+            } => {
+                let row_bytes = in_dim.div_ceil(4);
+                let row = &packed[r * row_bytes..(r + 1) * row_bytes];
+                let sc = scales[r];
+                (0..*in_dim)
+                    .map(|c| match (row[c / 4] >> ((c % 4) * 2)) & 0x03 {
+                        1 => sc,
+                        2 => -sc,
+                        _ => 0.0,
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -1614,6 +1731,17 @@ impl CpuLayer {
 
     pub fn set_zdr_strict(&mut self, strict: bool) {
         self.zdr_strict = strict;
+    }
+
+    /// Converts all dense projection matrices in this layer to native BitNet b1.58 ternary format.
+    pub fn convert_weights_to_ternary_158(&mut self) {
+        self.q_w = self.q_w.to_ternary_158();
+        self.k_w = self.k_w.to_ternary_158();
+        self.v_w = self.v_w.to_ternary_158();
+        self.o_w = self.o_w.to_ternary_158();
+        self.gate_w = self.gate_w.to_ternary_158();
+        self.up_w = self.up_w.to_ternary_158();
+        self.down_w = self.down_w.to_ternary_158();
     }
 
     pub fn set_turbo_kv(&mut self, enabled: bool, layer_idx: usize) {

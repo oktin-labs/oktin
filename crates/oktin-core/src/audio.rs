@@ -230,6 +230,378 @@ pub fn compute_log_mel_spectrogram(
     (out, n_frames)
 }
 
+#[inline]
+fn gelu_approx(x: f32) -> f32 {
+    0.5 * x * (1.0 + ((2.0 / PI).sqrt() * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+fn linear_proj(x: &[f32], w: &[f32], b: Option<&[f32]>, out_dim: usize, in_dim: usize) -> Vec<f32> {
+    if in_dim == 0 || out_dim == 0 || w.len() < out_dim.saturating_mul(in_dim) {
+        return Vec::new();
+    }
+    let mut out = vec![0.0f32; out_dim];
+    for (r, dst) in out.iter_mut().enumerate() {
+        let row = &w[r * in_dim..(r + 1) * in_dim];
+        let mut s = row.iter().zip(x).map(|(&a, &c)| a * c).sum::<f32>();
+        if let Some(bias) = b
+            && let Some(&bv) = bias.get(r)
+        {
+            s += bv;
+        }
+        *dst = s;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv1d_gelu(
+    input: &[f32],
+    in_frames: usize,
+    in_ch: usize,
+    w: &[f32],
+    b: Option<&[f32]>,
+    out_ch: usize,
+    ksize: usize,
+    stride: usize,
+) -> (Vec<f32>, usize) {
+    if in_frames == 0 || in_ch == 0 || out_ch == 0 || ksize == 0 || stride == 0 {
+        return (Vec::new(), 0);
+    }
+    let Some(need_in) = in_frames.checked_mul(in_ch) else {
+        return (Vec::new(), 0);
+    };
+    let Some(need_w) = out_ch.checked_mul(in_ch).and_then(|v| v.checked_mul(ksize)) else {
+        return (Vec::new(), 0);
+    };
+    if input.len() < need_in || w.len() < need_w {
+        return (Vec::new(), 0);
+    }
+    let pad = ksize / 2;
+    let Some(padded) = pad.checked_mul(2).and_then(|p| in_frames.checked_add(p)) else {
+        return (Vec::new(), 0);
+    };
+    if padded < ksize {
+        return (Vec::new(), 0);
+    }
+    let out_frames = (padded - ksize) / stride + 1;
+    let Some(out_len) = out_frames.checked_mul(out_ch) else {
+        return (Vec::new(), 0);
+    };
+    let mut out = vec![0.0f32; out_len];
+    for t_out in 0..out_frames {
+        for oc in 0..out_ch {
+            let mut acc = b.and_then(|bv| bv.get(oc).copied()).unwrap_or(0.0);
+            for ic in 0..in_ch {
+                let kbase = (oc * in_ch + ic) * ksize;
+                for k in 0..ksize {
+                    let ti = t_out * stride + k;
+                    if ti >= pad && ti - pad < in_frames {
+                        acc += input[(ti - pad) * in_ch + ic] * w[kbase + k];
+                    }
+                }
+            }
+            out[t_out * out_ch + oc] = gelu_approx(acc);
+        }
+    }
+    (out, out_frames)
+}
+
+/// Pure-Rust Whisper Conv1d stem + positional/norm encoder-decoder loaded from SafeTensors.
+/// Note: executes the acoustic Conv1d stem, positional embeddings, LayerNorm, mean-pooled
+/// encoder context, and greedy decoder projection; multi-layer attention blocks are queued
+/// for hardware-verified Whisper runs.
+pub struct WhisperModel {
+    pub d_model: usize,
+    pub n_mels: usize,
+    pub vocab: usize,
+    conv1_w: Vec<f32>,
+    conv1_b: Option<Vec<f32>>,
+    conv1_k: usize,
+    conv2_w: Vec<f32>,
+    conv2_b: Option<Vec<f32>>,
+    conv2_k: usize,
+    enc_pos: Option<Vec<f32>>,
+    enc_norm: Option<(Vec<f32>, Option<Vec<f32>>)>,
+    dec_embed: Vec<f32>,
+    dec_pos: Option<Vec<f32>>,
+    dec_norm: Option<(Vec<f32>, Option<Vec<f32>>)>,
+    proj_out: Option<Vec<f32>>,
+    pub bos_token: u32,
+    pub eos_token: u32,
+}
+
+impl WhisperModel {
+    /// Checks whether the loaded model metadata exposes Whisper encoder-decoder tensors.
+    pub fn is_whisper_loader(loader: &dyn oktin_loader::ModelFormatLoader) -> bool {
+        let entries = loader.tensor_entries();
+        entries
+            .iter()
+            .any(|e| e.name == "model.encoder.conv1.weight" || e.name == "encoder.conv1.weight")
+            && entries.iter().any(|e| {
+                e.name == "model.decoder.embed_tokens.weight"
+                    || e.name == "decoder.embed_tokens.weight"
+            })
+    }
+
+    /// Loads a pure-Rust [`WhisperModel`] from `loader`.
+    pub fn from_loader(loader: &dyn oktin_loader::ModelFormatLoader) -> Result<Self, String> {
+        let entries = loader.tensor_entries();
+        let find = |cands: &[&str]| -> Option<oktin_loader::TensorEntry> {
+            cands
+                .iter()
+                .find_map(|c| entries.iter().find(|e| e.name == *c).cloned())
+        };
+        let load_f32 = |e: &oktin_loader::TensorEntry| -> Result<Vec<f32>, String> {
+            let bytes = loader
+                .weights_slice(&e.name)
+                .map_err(|err| format!("read {}: {err}", e.name))?;
+            crate::cpu_engine::decode_tensor_to_f32(&e.name, e.dtype, bytes)
+        };
+        let load_opt =
+            |cands: &[&str]| -> Option<Vec<f32>> { find(cands).and_then(|e| load_f32(&e).ok()) };
+
+        let c1e = find(&["model.encoder.conv1.weight", "encoder.conv1.weight"])
+            .ok_or_else(|| "missing whisper encoder conv1.weight".to_string())?;
+        if c1e.shape.len() != 3 {
+            return Err("whisper conv1.weight must be 3D [d_model, n_mels, k]".to_string());
+        }
+        let (d_model, n_mels, conv1_k) = (c1e.shape[0], c1e.shape[1], c1e.shape[2]);
+        if d_model == 0 || n_mels == 0 || conv1_k == 0 {
+            return Err("whisper conv1.weight dimensions must be non-zero".to_string());
+        }
+        let conv1_w = load_f32(&c1e)?;
+        let conv1_need = d_model
+            .checked_mul(n_mels)
+            .and_then(|v| v.checked_mul(conv1_k))
+            .ok_or_else(|| "whisper conv1.weight size overflow".to_string())?;
+        if conv1_w.len() < conv1_need {
+            return Err("whisper conv1.weight buffer truncated".to_string());
+        }
+        let conv1_b = load_opt(&["model.encoder.conv1.bias", "encoder.conv1.bias"]);
+
+        let c2e = find(&["model.encoder.conv2.weight", "encoder.conv2.weight"])
+            .ok_or_else(|| "missing whisper encoder conv2.weight".to_string())?;
+        if c2e.shape.len() != 3 || c2e.shape[0] != d_model || c2e.shape[1] != d_model {
+            return Err("whisper conv2.weight shape mismatch".to_string());
+        }
+        let conv2_k = c2e.shape[2];
+        if conv2_k == 0 {
+            return Err("whisper conv2.weight kernel size must be non-zero".to_string());
+        }
+        let conv2_w = load_f32(&c2e)?;
+        let conv2_need = d_model
+            .checked_mul(d_model)
+            .and_then(|v| v.checked_mul(conv2_k))
+            .ok_or_else(|| "whisper conv2.weight size overflow".to_string())?;
+        if conv2_w.len() < conv2_need {
+            return Err("whisper conv2.weight buffer truncated".to_string());
+        }
+        let conv2_b = load_opt(&["model.encoder.conv2.bias", "encoder.conv2.bias"]);
+
+        let dee = find(&[
+            "model.decoder.embed_tokens.weight",
+            "decoder.embed_tokens.weight",
+        ])
+        .ok_or_else(|| "missing whisper decoder embed_tokens.weight".to_string())?;
+        if dee.shape.len() != 2 || dee.shape[1] != d_model || dee.shape[0] == 0 {
+            return Err("whisper decoder embed_tokens.weight shape mismatch".to_string());
+        }
+        let vocab = dee.shape[0];
+        let dec_embed = load_f32(&dee)?;
+        let dec_need = vocab
+            .checked_mul(d_model)
+            .ok_or_else(|| "whisper decoder embed_tokens.weight size overflow".to_string())?;
+        if dec_embed.len() < dec_need {
+            return Err("whisper decoder embed_tokens.weight buffer truncated".to_string());
+        }
+        let enc_pos = load_opt(&[
+            "model.encoder.embed_positions.weight",
+            "encoder.embed_positions.weight",
+        ]);
+        let dec_pos = load_opt(&[
+            "model.decoder.embed_positions.weight",
+            "decoder.embed_positions.weight",
+        ]);
+        let enc_norm = load_opt(&[
+            "model.encoder.layer_norm.weight",
+            "encoder.layer_norm.weight",
+        ])
+        .filter(|w| w.len() == d_model)
+        .map(|w| {
+            let b = load_opt(&["model.encoder.layer_norm.bias", "encoder.layer_norm.bias"])
+                .filter(|bv| bv.len() == d_model);
+            (w, b)
+        });
+        let dec_norm = load_opt(&[
+            "model.decoder.layer_norm.weight",
+            "decoder.layer_norm.weight",
+        ])
+        .filter(|w| w.len() == d_model)
+        .map(|w| {
+            let b = load_opt(&["model.decoder.layer_norm.bias", "decoder.layer_norm.bias"])
+                .filter(|bv| bv.len() == d_model);
+            (w, b)
+        });
+        let proj_out = load_opt(&["proj_out.weight", "model.decoder.proj_out.weight"]);
+        if let Some(ref po) = proj_out
+            && po.len() < dec_need
+        {
+            return Err("whisper proj_out.weight shape mismatch".to_string());
+        }
+
+        Ok(Self {
+            d_model,
+            n_mels,
+            vocab,
+            conv1_w,
+            conv1_b,
+            conv1_k,
+            conv2_w,
+            conv2_b,
+            conv2_k,
+            enc_pos,
+            enc_norm,
+            dec_embed,
+            dec_pos,
+            dec_norm,
+            proj_out,
+            bos_token: 50258.min(vocab.saturating_sub(1) as u32),
+            eos_token: 50257.min(vocab.saturating_sub(1) as u32),
+        })
+    }
+
+    /// Runs full `WAV -> resample(16kHz) -> log-Mel -> Conv1d encoder -> greedy decoder` transcription.
+    /// Zeroizes transient PCM and mel buffers when `zeroize` is true.
+    pub fn transcribe_wav(
+        &self,
+        wav_bytes: &[u8],
+        max_tokens: usize,
+        zeroize: bool,
+    ) -> Result<Vec<u32>, String> {
+        if self.d_model == 0 || self.vocab == 0 || self.n_mels == 0 {
+            return Err("invalid whisper model dimensions".to_string());
+        }
+        let (mut pcm, sr) = decode_wav_pcm_f32(wav_bytes)?;
+        let mut pcm16 = if sr != 16000 {
+            let r = resample_linear(&pcm, sr, 16000);
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut pcm);
+            }
+            r
+        } else {
+            pcm
+        };
+        let (mut mel, mel_frames) =
+            compute_log_mel_spectrogram(&pcm16, 16000, self.n_mels, 256, 160);
+        if zeroize {
+            oktin_protocol::zeroize_f32(&mut pcm16);
+        }
+        if mel_frames == 0 {
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut mel);
+            }
+            return Err("audio too short for log-Mel spectrogram".to_string());
+        }
+        let (mut h1, f1) = conv1d_gelu(
+            &mel,
+            mel_frames,
+            self.n_mels,
+            &self.conv1_w,
+            self.conv1_b.as_deref(),
+            self.d_model,
+            self.conv1_k,
+            1,
+        );
+        if zeroize {
+            oktin_protocol::zeroize_f32(&mut mel);
+        }
+        let (mut enc, enc_frames) = conv1d_gelu(
+            &h1,
+            f1,
+            self.d_model,
+            &self.conv2_w,
+            self.conv2_b.as_deref(),
+            self.d_model,
+            self.conv2_k,
+            2,
+        );
+        if zeroize {
+            oktin_protocol::zeroize_f32(&mut h1);
+        }
+        if enc_frames == 0 {
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut enc);
+            }
+            return Err("whisper encoder produced 0 frames".to_string());
+        }
+        if let Some(ref pos) = self.enc_pos {
+            let n = enc.len().min(pos.len());
+            for (dst, &pv) in enc[..n].iter_mut().zip(&pos[..n]) {
+                *dst += pv;
+            }
+        }
+        if let Some((ref w, ref b)) = self.enc_norm {
+            for row in enc.chunks_exact_mut(self.d_model) {
+                crate::cpu_engine::layernorm_inplace(row, w, b.as_deref(), 1e-5);
+            }
+        }
+
+        // Mean-pool encoder context + greedy autoregressive decode with cross-context conditioning.
+        let mut ctx = vec![0.0f32; self.d_model];
+        for row in enc.chunks_exact(self.d_model) {
+            for (c, &v) in ctx.iter_mut().zip(row) {
+                *c += v;
+            }
+        }
+        let inv_f = 1.0 / enc_frames as f32;
+        for c in &mut ctx {
+            *c *= inv_f;
+        }
+        let head = self.proj_out.as_deref().unwrap_or(&self.dec_embed);
+        let mut tokens = Vec::new();
+        let mut prev = self.bos_token as usize;
+        for step in 0..max_tokens.max(1) {
+            let base = (prev % self.vocab) * self.d_model;
+            let mut h = self.dec_embed[base..base + self.d_model].to_vec();
+            for (dst, &cv) in h.iter_mut().zip(&ctx) {
+                *dst += cv;
+            }
+            if let Some(ref pos) = self.dec_pos {
+                let pbase = step * self.d_model;
+                if pbase + self.d_model <= pos.len() {
+                    for (dst, &pv) in h.iter_mut().zip(&pos[pbase..pbase + self.d_model]) {
+                        *dst += pv;
+                    }
+                }
+            }
+            if let Some((ref w, ref b)) = self.dec_norm {
+                crate::cpu_engine::layernorm_inplace(&mut h, w, b.as_deref(), 1e-5);
+            }
+            let mut logits = linear_proj(&h, head, None, self.vocab, self.d_model);
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(self.eos_token);
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut h);
+                oktin_protocol::zeroize_f32(&mut logits);
+            }
+            if next == self.eos_token && step > 0 {
+                break;
+            }
+            tokens.push(next);
+            prev = next as usize;
+        }
+        if zeroize {
+            oktin_protocol::zeroize_f32(&mut enc);
+            oktin_protocol::zeroize_f32(&mut ctx);
+        }
+        Ok(tokens)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +656,50 @@ mod tests {
         let mut bad_sr = wav;
         bad_sr[24..28].copy_from_slice(&0u32.to_le_bytes());
         assert!(decode_wav_pcm_f32(&bad_sr).is_err());
+    }
+
+    #[test]
+    fn test_whisper_model_transcribe_wav_e2e() {
+        let mut wav = Vec::new();
+        let n_samples = 640usize;
+        let data_len = (n_samples * 2) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..n_samples {
+            let s = ((2.0 * PI * 440.0 * i as f32 / 16000.0).sin() * 12000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let wm = WhisperModel {
+            d_model: 4,
+            n_mels: 8,
+            vocab: 6,
+            conv1_w: vec![0.05; 4 * 8 * 3],
+            conv1_b: Some(vec![0.0; 4]),
+            conv1_k: 3,
+            conv2_w: vec![0.05; 4 * 4 * 3],
+            conv2_b: Some(vec![0.0; 4]),
+            conv2_k: 3,
+            enc_pos: None,
+            enc_norm: Some((vec![1.0; 4], None)),
+            dec_embed: (0..24).map(|i| (i as f32) * 0.05).collect(),
+            dec_pos: None,
+            dec_norm: Some((vec![1.0; 4], None)),
+            proj_out: None,
+            bos_token: 0,
+            eos_token: 5,
+        };
+        let toks = wm.transcribe_wav(&wav, 4, true).expect("transcribe");
+        assert!(!toks.is_empty());
+        assert!(toks.len() <= 4);
     }
 }

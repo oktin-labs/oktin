@@ -18,40 +18,62 @@ impl RgbImage {
     }
 }
 
-/// Decodes standard Base64 (ignoring ASCII whitespace) into raw bytes.
+const MAX_BASE64_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decodes standard Base64 (ignoring ASCII whitespace) with zero intermediate `Vec<u8>` spike
+/// and a hard 16 MiB decoded-byte cap.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let clean = input.split_once(',').map(|(_, rest)| rest).unwrap_or(input);
-    let mut vals = Vec::with_capacity(clean.len());
+    let clean = if input.starts_with("data:") {
+        input.split_once(',').map(|(_, rest)| rest).unwrap_or(input)
+    } else {
+        input
+    };
+    let mut out = Vec::with_capacity(
+        (clean.len() / 4)
+            .saturating_mul(3)
+            .min(MAX_BASE64_DECODED_BYTES),
+    );
+    let mut q = [0u8; 4];
+    let mut qlen = 0usize;
     for b in clean.bytes() {
-        match b {
-            b'A'..=b'Z' => vals.push(b - b'A'),
-            b'a'..=b'z' => vals.push(b - b'a' + 26),
-            b'0'..=b'9' => vals.push(b - b'0' + 52),
-            b'+' | b'-' => vals.push(62),
-            b'/' | b'_' => vals.push(63),
-            b'=' => vals.push(64),
-            b' ' | b'\n' | b'\r' | b'\t' => {}
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => 64,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
             _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
-        }
-    }
-    if vals.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for chunk in vals.chunks(4) {
-        if chunk.len() < 2 {
-            break;
-        }
-        let a = chunk[0] as u32;
-        let b = chunk[1] as u32;
-        out.push(((a << 2) | (b >> 4)) as u8);
-        if chunk.len() > 2 && chunk[2] != 64 {
-            let c = chunk[2] as u32;
-            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
-            if chunk.len() > 3 && chunk[3] != 64 {
-                let d = chunk[3] as u32;
-                out.push((((c & 0x03) << 6) | d) as u8);
+        };
+        q[qlen] = v;
+        qlen += 1;
+        if qlen == 4 {
+            if out.len().saturating_add(3) > MAX_BASE64_DECODED_BYTES {
+                return Err("base64 payload exceeds 16 MiB limit".to_string());
             }
+            let (a, b) = (q[0] as u32, q[1] as u32);
+            out.push(((a << 2) | (b >> 4)) as u8);
+            if q[2] != 64 {
+                let c = q[2] as u32;
+                out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+                if q[3] != 64 {
+                    let d = q[3] as u32;
+                    out.push((((c & 0x03) << 6) | d) as u8);
+                }
+            }
+            qlen = 0;
+        }
+    }
+    if qlen >= 2 {
+        if out.len().saturating_add(2) > MAX_BASE64_DECODED_BYTES {
+            return Err("base64 payload exceeds 16 MiB limit".to_string());
+        }
+        let (a, b) = (q[0] as u32, q[1] as u32);
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if qlen >= 3 && q[2] != 64 {
+            let c = q[2] as u32;
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
         }
     }
     Ok(out)
@@ -244,6 +266,181 @@ pub fn extract_patches(
     (out, rows * cols, patch_dim)
 }
 
+/// Pure-Rust multimodal visual patch embedding + projector (`model.visual.*` / `vision_tower.*` / `mm_projector.*`).
+pub struct VisionProjector {
+    pub patch_size: usize,
+    pub image_size: usize,
+    pub vis_dim: usize,
+    pub lm_hidden: usize,
+    patch_w: Vec<f32>,
+    patch_b: Option<Vec<f32>>,
+    proj_w: Option<Vec<f32>>,
+    proj_b: Option<Vec<f32>>,
+}
+
+impl VisionProjector {
+    /// Checks whether the loaded model exposes visual patch-embedding weights.
+    pub fn is_vision_loader(loader: &dyn oktin_loader::ModelFormatLoader) -> bool {
+        loader.tensor_entries().iter().any(|e| {
+            e.name == "model.visual.patch_embed.proj.weight"
+                || e.name == "vision_tower.embeddings.patch_embedding.weight"
+                || e.name == "visual.patch_embed.proj.weight"
+        })
+    }
+
+    /// Loads patch-embedding and optional multimodal projector weights from SafeTensors.
+    pub fn from_loader(
+        loader: &dyn oktin_loader::ModelFormatLoader,
+        lm_hidden: usize,
+    ) -> Result<Self, String> {
+        let entries = loader.tensor_entries();
+        let find = |cands: &[&str]| -> Option<oktin_loader::TensorEntry> {
+            cands
+                .iter()
+                .find_map(|c| entries.iter().find(|e| e.name == *c).cloned())
+        };
+        let load_f32 = |e: &oktin_loader::TensorEntry| -> Result<Vec<f32>, String> {
+            let bytes = loader
+                .weights_slice(&e.name)
+                .map_err(|err| format!("read {}: {err}", e.name))?;
+            crate::cpu_engine::decode_tensor_to_f32(&e.name, e.dtype, bytes)
+        };
+        let pe = find(&[
+            "model.visual.patch_embed.proj.weight",
+            "vision_tower.embeddings.patch_embedding.weight",
+            "visual.patch_embed.proj.weight",
+        ])
+        .ok_or_else(|| "missing visual patch_embed weight".to_string())?;
+        let (vis_dim, patch_size) = match pe.shape.as_slice() {
+            [out_d, in_c, kh, kw] if *in_c == 3 && *kh > 0 && *kh == *kw && *out_d > 0 => {
+                (*out_d, *kh)
+            }
+            [out_d, flat]
+                if *out_d > 0
+                    && *flat >= 3
+                    && (*flat).is_multiple_of(3)
+                    && ((*flat / 3).isqrt() * (*flat / 3).isqrt() == *flat / 3) =>
+            {
+                (*out_d, (*flat / 3).isqrt())
+            }
+            _ => return Err("unsupported visual patch_embed tensor shape".to_string()),
+        };
+        let patch_w = load_f32(&pe)?;
+        let patch_b = find(&[
+            "model.visual.patch_embed.proj.bias",
+            "vision_tower.embeddings.patch_embedding.bias",
+            "visual.patch_embed.proj.bias",
+        ])
+        .and_then(|e| load_f32(&e).ok());
+        let (proj_w, proj_b) = if let Some(pr) = find(&[
+            "mm_projector.weight",
+            "multi_modal_projector.linear_1.weight",
+            "model.multi_modal_projector.linear_1.weight",
+        ]) {
+            let pw = load_f32(&pr).ok();
+            let pb = find(&[
+                "mm_projector.bias",
+                "multi_modal_projector.linear_1.bias",
+                "model.multi_modal_projector.linear_1.bias",
+            ])
+            .and_then(|e| load_f32(&e).ok());
+            (pw, pb)
+        } else {
+            (None, None)
+        };
+        let image_size = (patch_size * 4).clamp(patch_size, 224);
+        Ok(Self {
+            patch_size,
+            image_size,
+            vis_dim,
+            lm_hidden,
+            patch_w,
+            patch_b,
+            proj_w,
+            proj_b,
+        })
+    }
+
+    /// Decodes a base64 image, extracts normalized ViT patches, projects to `[n_patches, lm_hidden]`,
+    /// and zeroizes transient raw pixel and patch buffers when `zeroize` is true.
+    pub fn encode_image_base64(
+        &self,
+        b64: &str,
+        zeroize: bool,
+    ) -> Result<(Vec<f32>, usize), String> {
+        let mut raw = decode_base64(b64)?;
+        let img_res = decode_image_rgb(&raw);
+        if zeroize {
+            oktin_protocol::zeroize_bytes(&mut raw);
+        }
+        let mut img = img_res?;
+        let mut resized = if img.width != self.image_size || img.height != self.image_size {
+            let r = resize_bilinear(&img, self.image_size, self.image_size);
+            if zeroize {
+                img.zeroize();
+            }
+            r
+        } else {
+            img
+        };
+        let (mut patches, n_patches, pdim) =
+            extract_patches(&resized, self.patch_size, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
+        if zeroize {
+            resized.zeroize();
+        }
+        if n_patches == 0 || self.patch_w.len() < self.vis_dim.saturating_mul(pdim) {
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut patches);
+            }
+            return Err("vision patch dimension mismatch".to_string());
+        }
+        if let Some(ref pw) = self.proj_w
+            && pw.len() < self.lm_hidden.saturating_mul(self.vis_dim)
+        {
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut patches);
+            }
+            return Err("vision projector dimension mismatch".to_string());
+        }
+        let mut out = Vec::with_capacity(n_patches * self.lm_hidden);
+        let mut vis = vec![0.0f32; self.vis_dim];
+        for i in 0..n_patches {
+            let p = &patches[i * pdim..(i + 1) * pdim];
+            for (r, dst) in vis.iter_mut().enumerate() {
+                let row = &self.patch_w[r * pdim..(r + 1) * pdim];
+                let mut s = row.iter().zip(p).map(|(&a, &b)| a * b).sum::<f32>();
+                if let Some(ref b) = self.patch_b
+                    && let Some(&bv) = b.get(r)
+                {
+                    s += bv;
+                }
+                *dst = s;
+            }
+            if let Some(ref pw) = self.proj_w {
+                for r in 0..self.lm_hidden {
+                    let row = &pw[r * self.vis_dim..(r + 1) * self.vis_dim];
+                    let mut s = row.iter().zip(&vis).map(|(&a, &b)| a * b).sum::<f32>();
+                    if let Some(ref b) = self.proj_b
+                        && let Some(&bv) = b.get(r)
+                    {
+                        s += bv;
+                    }
+                    out.push(s);
+                }
+            } else {
+                for c in 0..self.lm_hidden {
+                    out.push(vis.get(c).copied().unwrap_or(0.0));
+                }
+            }
+        }
+        if zeroize {
+            oktin_protocol::zeroize_f32(&mut vis);
+            oktin_protocol::zeroize_f32(&mut patches);
+        }
+        Ok((out, n_patches))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +460,43 @@ mod tests {
         assert_eq!(n, 4);
         assert_eq!(pdim, 12);
         assert_eq!(patches.len(), 48);
+
+        let vp = VisionProjector {
+            patch_size: 2,
+            image_size: 4,
+            vis_dim: 4,
+            lm_hidden: 6,
+            patch_w: vec![0.1; 4 * 12],
+            patch_b: Some(vec![0.0; 4]),
+            proj_w: Some(vec![0.2; 6 * 4]),
+            proj_b: Some(vec![0.0; 6]),
+        };
+        let b64_table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut ppm_b64 = String::from("data:image/x-portable-pixmap;base64,");
+        for chunk in ppm.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let v = (b0 << 16) | (b1 << 8) | b2;
+            ppm_b64.push(b64_table[((v >> 18) & 63) as usize] as char);
+            ppm_b64.push(b64_table[((v >> 12) & 63) as usize] as char);
+            ppm_b64.push(if chunk.len() > 1 {
+                b64_table[((v >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            ppm_b64.push(if chunk.len() > 2 {
+                b64_table[(v & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let (embeds, np) = vp
+            .encode_image_base64(&ppm_b64, true)
+            .expect("vision encode");
+        assert_eq!(np, 4);
+        assert_eq!(embeds.len(), 24);
+        assert!(embeds.iter().all(|v| v.is_finite()));
     }
 
     #[test]

@@ -228,9 +228,19 @@ pub(crate) fn extract_prompt_from_messages(json: &str) -> String {
                                 let obj = &arr[start..=i];
                                 let role = extract_json_string(obj, "role")
                                     .unwrap_or_else(|| "user".to_string());
-                                let content = extract_json_string(obj, "content")
+                                let mut content = extract_json_string(obj, "content")
                                     .or_else(|| extract_json_string(obj, "text"))
                                     .unwrap_or_default();
+                                if let Some(img_url) = extract_json_string(obj, "url")
+                                    && img_url.starts_with("data:image/")
+                                {
+                                    if !content.is_empty() {
+                                        content.push('\n');
+                                    }
+                                    content.push_str("[image:");
+                                    content.push_str(&img_url);
+                                    content.push(']');
+                                }
                                 if !content.is_empty() {
                                     turns.push((role, content));
                                 }

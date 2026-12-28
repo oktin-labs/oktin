@@ -629,6 +629,89 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     let mut first = true;
                     let mut cancelled = false;
                     let max_new = ce.sampling.max_tokens.clamp(1, 2048);
+                    #[cfg(feature = "vision")]
+                    let vis_prefix: Option<(Vec<f32>, Vec<u32>)> =
+                        req.prompt.as_deref().and_then(|raw| {
+                            let start = raw.find("[image:data:image/")?;
+                            let end_rel = raw[start..].find(']')?;
+                            let loader = state.model.as_ref()?;
+                            if !oktin_core::vision::VisionProjector::is_vision_loader(
+                                loader.as_ref(),
+                            ) {
+                                return None;
+                            }
+                            let uri = &raw[start + 7..start + end_rel];
+                            let zeroize = state.zdr.mode != ZdrMode::Standard;
+                            let vp = oktin_core::vision::VisionProjector::from_loader(
+                                loader.as_ref(),
+                                ce.cfg.hidden,
+                            )
+                            .ok()?;
+                            let (vis_embeds, _np) = vp.encode_image_base64(uri, zeroize).ok()?;
+                            let mut stripped = String::with_capacity(raw.len());
+                            stripped.push_str(&raw[..start]);
+                            stripped.push_str(&raw[start + end_rel + 1..]);
+                            let clean_toks = if let Some(ref tok) = state.tokenizer {
+                                tok.encode_with_special(stripped.trim())
+                            } else {
+                                tokenize_words(stripped.trim())
+                            };
+                            Some((vis_embeds, clean_toks))
+                        });
+                    #[cfg(feature = "vision")]
+                    let (cached_tokens, _new_prefill, output_tokens) =
+                        if let Some((mut vis_embeds, mut clean_toks)) = vis_prefix {
+                            let res = ce.generate_stream_with_prefix(
+                                &vis_embeds,
+                                &clean_toks,
+                                max_new,
+                                eos_id,
+                                |tok_id| {
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        cancelled = true;
+                                        return false;
+                                    }
+                                    if first {
+                                        ttft_ms = started.elapsed().as_millis() as u64;
+                                        first = false;
+                                    }
+                                    let piece = if let Some(tok) = &state.tokenizer {
+                                        tok.decode(&[tok_id])
+                                    } else {
+                                        format!("<tok{tok_id}> ")
+                                    };
+                                    emit_delta_checked(
+                                        writer,
+                                        &req.id,
+                                        &piece,
+                                        &mut json_constraint,
+                                    )
+                                },
+                            );
+                            if state.zdr.mode != ZdrMode::Standard {
+                                oktin_protocol::zeroize_f32(&mut vis_embeds);
+                                oktin_protocol::zeroize_u32(&mut clean_toks);
+                            }
+                            res
+                        } else {
+                            ce.generate_stream(token_ids, max_new, eos_id, |tok_id| {
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    cancelled = true;
+                                    return false;
+                                }
+                                if first {
+                                    ttft_ms = started.elapsed().as_millis() as u64;
+                                    first = false;
+                                }
+                                let piece = if let Some(tok) = &state.tokenizer {
+                                    tok.decode(&[tok_id])
+                                } else {
+                                    format!("<tok{tok_id}> ")
+                                };
+                                emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
+                            })
+                        };
+                    #[cfg(not(feature = "vision"))]
                     let (cached_tokens, _new_prefill, output_tokens) =
                         ce.generate_stream(token_ids, max_new, eos_id, |tok_id| {
                             if cancel_flag.load(Ordering::SeqCst) {
@@ -1301,14 +1384,77 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 ),
             );
             #[cfg(feature = "audio")]
-            let _ = write_ndjson_line(
-                writer,
-                &format_error(
-                    &req.id,
-                    "audio_model_required",
-                    "load a Whisper or audio-language model to transcribe audio",
-                ),
-            );
+            {
+                let Some(ref loader) = state.model else {
+                    let _ = write_ndjson_line(
+                        writer,
+                        &format_error(
+                            &req.id,
+                            "audio_model_required",
+                            "load a Whisper or audio-language model to transcribe audio",
+                        ),
+                    );
+                    return;
+                };
+                if !oktin_core::audio::WhisperModel::is_whisper_loader(loader.as_ref()) {
+                    let _ = write_ndjson_line(
+                        writer,
+                        &format_error(
+                            &req.id,
+                            "audio_model_required",
+                            "loaded model does not expose Whisper encoder/decoder tensors",
+                        ),
+                    );
+                    return;
+                }
+                let input = req.prompt.as_deref().unwrap_or("");
+                if input.is_empty() {
+                    let _ = write_ndjson_line(
+                        writer,
+                        &format_error(&req.id, "missing_audio", "base64 WAV audio is required"),
+                    );
+                    return;
+                }
+                let mut wav_bytes = match decode_base64_simple(input) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ =
+                            write_ndjson_line(writer, &format_error(&req.id, "invalid_audio", &e));
+                        return;
+                    }
+                };
+                let zeroize = state.zdr.mode != ZdrMode::Standard;
+                let res = oktin_core::audio::WhisperModel::from_loader(loader.as_ref())
+                    .and_then(|wm| wm.transcribe_wav(&wav_bytes, 64, zeroize));
+                if zeroize {
+                    oktin_protocol::zeroize_bytes(&mut wav_bytes);
+                }
+                match res {
+                    Ok(toks) => {
+                        let text = if let Some(ref tok) = state.tokenizer {
+                            tok.decode(&toks)
+                        } else {
+                            toks.iter()
+                                .map(|t| t.to_string())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        };
+                        let line = format!(
+                            "{{\"id\":\"{}\",\"ok\":true,\"event\":\"transcribe\",\"text\":\"{}\",\"tokens\":{}}}",
+                            oktin_ipc::escape_json(&req.id),
+                            oktin_ipc::escape_json(&text),
+                            toks.len()
+                        );
+                        let _ = write_ndjson_line(writer, &line);
+                    }
+                    Err(e) => {
+                        let _ = write_ndjson_line(
+                            writer,
+                            &format_error(&req.id, "transcribe_failed", &e),
+                        );
+                    }
+                }
+            }
         }
         Method::Unknown(other) => {
             let _ = write_ndjson_line(
@@ -1321,4 +1467,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             );
         }
     }
+}
+
+#[cfg(feature = "audio")]
+fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
+    oktin_core::vision::decode_base64(input)
 }

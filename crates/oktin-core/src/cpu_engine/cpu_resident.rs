@@ -214,12 +214,17 @@ impl CpuResidentEngine {
                 None
             }
         });
-        let layers = (0..n_layers)
+        let mut layers = (0..n_layers)
             .map(|l| {
                 oktin_hw::check_load_headroom(l, n_layers)?;
                 CpuLayer::load_with_policy(loader, l, n_layers, policy)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if is_native_ternary {
+            for layer in &mut layers {
+                layer.convert_weights_to_ternary_158();
+            }
+        }
         let rope = Rope::new_partial(cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);
         Ok(Self {
             cfg,
@@ -440,6 +445,116 @@ impl CpuResidentEngine {
         );
         oktin_protocol::zeroize_f32(&mut hidden);
         pooled
+    }
+
+    /// Runs forward pass over `prefix_embeds` (`[n_prefix, hidden]`) followed by `prompt_tokens`,
+    /// returning the final hidden state of the last token (for multimodal VLM injection).
+    pub fn forward_hidden_prefix(
+        &mut self,
+        prefix_embeds: &[f32],
+        prompt_tokens: &[u32],
+    ) -> Vec<f32> {
+        let h = self.cfg.hidden;
+        if h == 0 || (prefix_embeds.is_empty() && prompt_tokens.is_empty()) {
+            return Vec::new();
+        }
+        let n_prefix = prefix_embeds.len() / h;
+        let embed_scale = if self.cfg.scale_embeddings {
+            (h as f32).sqrt()
+        } else {
+            1.0
+        };
+        let mut hidden = Vec::with_capacity((n_prefix + prompt_tokens.len()) * h);
+        hidden.extend_from_slice(&prefix_embeds[..n_prefix * h]);
+        for &tok in prompt_tokens {
+            let row = self.embed.row_f32(tok as usize % self.cfg.vocab);
+            if embed_scale != 1.0 {
+                hidden.extend(row.into_iter().map(|v| v * embed_scale));
+            } else {
+                hidden.extend(row);
+            }
+        }
+        let cfg = self.cfg.clone();
+        self.forward_all_layers_moe(&mut hidden, 0, &cfg);
+        let last = hidden[hidden.len() - h..].to_vec();
+        oktin_protocol::zeroize_f32(&mut hidden);
+        last
+    }
+
+    /// Runs full multimodal generation starting from visual `prefix_embeds` (`[n_prefix, hidden]`)
+    /// followed by text `prompt_tokens`, preserving the prefix KV states across decode steps
+    /// and invalidating `cached_tokens` so subsequent text-only calls cannot match stale slots.
+    pub fn generate_stream_with_prefix<F>(
+        &mut self,
+        prefix_embeds: &[f32],
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        mut on_token: F,
+    ) -> (usize, usize, usize)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let h = self.cfg.hidden;
+        if h == 0 || (prefix_embeds.is_empty() && prompt_tokens.is_empty()) {
+            return (0, 0, 0);
+        }
+        let max_seq = self.cfg.max_seq;
+        let n_prefix = (prefix_embeds.len() / h).min(max_seq.saturating_sub(2));
+        let keep_toks = prompt_tokens
+            .len()
+            .min(max_seq.saturating_sub(n_prefix + 1));
+        let prompt = &prompt_tokens[..keep_toks];
+        let total_prompt = n_prefix + prompt.len();
+        if total_prompt == 0 {
+            return (0, 0, 0);
+        }
+        self.clear_kv();
+        let embed_scale = if self.cfg.scale_embeddings {
+            (h as f32).sqrt()
+        } else {
+            1.0
+        };
+        let mut hidden = Vec::with_capacity(total_prompt * h);
+        hidden.extend_from_slice(&prefix_embeds[..n_prefix * h]);
+        for &tok in prompt {
+            let row = self.embed.row_f32(tok as usize % self.cfg.vocab);
+            if embed_scale != 1.0 {
+                hidden.extend(row.into_iter().map(|v| v * embed_scale));
+            } else {
+                hidden.extend(row);
+            }
+        }
+        let cfg = self.cfg.clone();
+        self.forward_all_layers_moe(&mut hidden, 0, &cfg);
+        let last = &hidden[(total_prompt - 1) * h..];
+        let lm_w = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let normed = [PreparedInput::new_for(
+            rmsnorm(last, &self.final_norm, self.cfg.rms_eps),
+            lm_w.needs_q4_prep(),
+        )];
+        if self.logits_scratch.len() != self.cfg.vocab {
+            self.logits_scratch.resize(self.cfg.vocab, 0.0);
+        }
+        lm_w.matmul(&normed, &mut self.logits_scratch);
+        oktin_protocol::zeroize_f32(&mut hidden);
+        let mut next = sample_logits(&self.logits_scratch, &self.sampling, &mut self.rng_state);
+        let mut generated = 0usize;
+        for step in 0..max_new_tokens {
+            let cur = total_prompt + step;
+            if cur >= max_seq || eos_token_id == Some(next) {
+                break;
+            }
+            if !on_token(next) {
+                break;
+            }
+            generated += 1;
+            if step + 1 < max_new_tokens && cur + 1 < max_seq {
+                next = self.forward_tokens(&[next], cur, true);
+            }
+        }
+        self.cached_tokens.clear();
+        (0, total_prompt, generated)
     }
 
     /// Computes sequence classification / reward / reranker logits using `score_head`
@@ -1090,5 +1205,121 @@ mod tests {
         let evicted = engine.set_trim_level(oktin_hw::governor::TrimLevel::L4RejectNew);
         assert!(evicted >= 3);
         assert_eq!(engine.moe_cache.resident_count(), 1);
+    }
+
+    #[test]
+    fn mock_bitnet_158_loads_and_runs_ternary_forward() {
+        use oktin_loader::{LoaderError, ModelFormat, ModelMetadata, TensorDtype, TensorEntry};
+        struct MockBitNet {
+            meta: ModelMetadata,
+            entries: Vec<TensorEntry>,
+            data: Vec<u8>,
+        }
+        impl ModelFormatLoader for MockBitNet {
+            fn format(&self) -> ModelFormat {
+                ModelFormat::SafeTensors
+            }
+            fn metadata(&self) -> &ModelMetadata {
+                &self.meta
+            }
+            fn tensor_entries(&self) -> &[TensorEntry] {
+                &self.entries
+            }
+            fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
+                let e = self
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+                let s = e.data_offset as usize;
+                Ok(&self.data[s..s + e.byte_len])
+            }
+            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> {
+                Ok(())
+            }
+        }
+        let h = 64usize;
+        let id = 64usize;
+        let vocab = 16usize;
+        let mut data = Vec::<u8>::new();
+        let mut entries = Vec::<TensorEntry>::new();
+        let mut push_f32 = |name: &str, shape: Vec<usize>, vals: &[f32]| {
+            let offset = data.len() as u64;
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: TensorDtype::F32,
+                shape,
+                data_offset: offset,
+                byte_len: vals.len() * 4,
+                quant_meta: None,
+            });
+        };
+        let ones = |n: usize| vec![1.0f32; n];
+        let pat = |n: usize| {
+            (0..n)
+                .map(|i| match i % 3 {
+                    0 => 0.5f32,
+                    1 => -0.5f32,
+                    _ => 0.0f32,
+                })
+                .collect::<Vec<_>>()
+        };
+        push_f32("model.embed_tokens.weight", vec![vocab, h], &pat(vocab * h));
+        push_f32("model.norm.weight", vec![h], &ones(h));
+        push_f32("model.layers.0.input_layernorm.weight", vec![h], &ones(h));
+        push_f32(
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![h],
+            &ones(h),
+        );
+        for suffix in [
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.o_proj.weight",
+            "mlp.gate_proj.weight",
+            "mlp.up_proj.weight",
+            "mlp.down_proj.weight",
+        ] {
+            push_f32(
+                &format!("model.layers.0.{suffix}"),
+                vec![id, h],
+                &pat(id * h),
+            );
+        }
+
+        let loader = MockBitNet {
+            meta: ModelMetadata {
+                format: ModelFormat::SafeTensors,
+                model_type: "bitnet".to_string(),
+                architectures: vec!["BitNetForCausalLM".to_string()],
+                hidden_size: h as u32,
+                layer_count: 1,
+                vocab_size: vocab as u32,
+                num_attention_heads: 2,
+                num_key_value_heads: 2,
+                intermediate_size: id as u32,
+                is_causal: true,
+                rms_norm_eps: 1e-5,
+                ..ModelMetadata::default()
+            },
+            entries,
+            data,
+        };
+
+        let mut engine =
+            CpuResidentEngine::load(&loader, 16, false).expect("BitNet b1.58 model must load");
+        assert!(engine.is_native_ternary);
+        assert!(matches!(
+            engine.layers[0].q_w,
+            HostWeight::Ternary158 { .. }
+        ));
+        let logits = engine.forward_logits(&[1, 2, 3], 0);
+        assert_eq!(logits.len(), vocab);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert!(logits.iter().any(|&v| v != 0.0));
     }
 }
