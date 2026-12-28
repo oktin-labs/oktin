@@ -17,7 +17,7 @@ Think of Oktin as the **quiet engine under the hood**. It does one job well: ope
 <p>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.101%2B-black?style=flat-square" alt="Rust" height="20" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4-black?style=flat-square" alt="Release v0.1.4" height="20" /></a>
-  <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/License-Apache--2.0%20OR%20MIT-black?style=flat-square" alt="License" height="20" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-black?style=flat-square" alt="License" height="20" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-black?style=flat-square" alt="Security Audit" height="20" /></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Dependencies-30%20crates-black?style=flat-square" alt="Dependencies" height="20" /></a>
   <a href="https://github.com/sponsors/oktin-labs"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-black?style=flat-square" alt="Sponsor" height="20" /></a>
@@ -31,7 +31,7 @@ Think of Oktin as the **quiet engine under the hood**. It does one job well: ope
 - **No file conversion:** Download standard decoder-only Hugging Face `SafeTensors` models (Llama, Qwen2/2.5, Mistral, Gemma-style) and memory-map (`mmap`) them directly — no GGUF conversion needed, and no duplicate converted weight copies wasting disk space. Pre-quantized packed checkpoints (`AWQ`/`GPTQ`), `PEFT`/LoRA adapters, diffusion models, and custom `auto_map` Python code are outside scope; experimental vision/audio projection paths are feature-gated (`--features vision`, `--features audio`). Optional `.oktin` cache makes restarts faster (`--verify-cache` checks file integrity).
 - **Gentle on your laptop:** Automatically saves memory (`2-bit` to `8-bit` weights + compressed KV cache) and lowers its own priority when your computer gets busy or warm so your browser, music, and IDE stay smooth.
 - **Private by default:** Talks over a private local socket (`0700` folder / `0600` file) with no open internet ports. Local inference already keeps prompts off external servers, and ZDR prevents local disk/HTTP gateway logging, chat history, and `.kv` spill files by default.
-- **Free for any use:** Dual-licensed under **`Apache-2.0 OR MIT`** — free for personal, school, or commercial projects.
+- **Free for any use:** Licensed under **`Apache-2.0`** — free for personal, school, or commercial projects, with an explicit patent grant.
 
 *The engine runtime is pure Rust. GPU kernels are written directly in native GPU languages (`CUDA`, `HIP`, `Metal`, `Vulkan`).*
 
@@ -244,6 +244,6 @@ See the full list on [GitHub Contributors](https://github.com/oktin-labs/oktin/g
 
 ## License
 
-Dual-licensed under **[Apache-2.0](LICENSE-APACHE)** OR **[MIT](LICENSE-MIT)**. Free to use, modify, embed, and build anything on top of Oktin for personal, academic, or commercial purposes.
+Licensed under **[Apache License 2.0](LICENSE)** (see also **[NOTICE](NOTICE)**). Free to use, modify, embed, and build anything on top of Oktin for personal, academic, or commercial purposes.
 
 [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md)

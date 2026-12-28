@@ -48,4 +48,4 @@ oktin doctor --reprobe --json
 
 ## License
 
-All contributions are dual-licensed under **Apache-2.0 OR MIT**.
+All contributions are licensed under **Apache-2.0**.

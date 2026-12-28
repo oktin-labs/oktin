@@ -20,4 +20,4 @@ You do not have to run Oktin from a terminal window. Developers can plug Oktin d
 
 ## Versioning & License
 
-Public CLI `--json` fields, `oktin schema`, and `oktin_abi_version` follow `SemVer`. All core crates are dual-licensed **`Apache-2.0 OR MIT`**.
+Public CLI `--json` fields, `oktin schema`, and `oktin_abi_version` follow `SemVer`. All core crates are licensed under **`Apache-2.0`**.

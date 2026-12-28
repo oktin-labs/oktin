@@ -91,7 +91,7 @@ jobs:
             BIN_DIR="target/${{ matrix.target }}/release"
           fi
           mkdir -p dist stage
-          cp "$BIN_DIR/oktin" "$BIN_DIR/oktin-edge" LICENSE-MIT LICENSE-APACHE stage/
+          cp "$BIN_DIR/oktin" "$BIN_DIR/oktin-edge" LICENSE NOTICE stage/
           if [ -d crates/oktin-ffi/include ]; then
             cp -r crates/oktin-ffi/include stage/
           fi
@@ -103,7 +103,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item target/release/oktin.exe, target/release/oktin-edge.exe, LICENSE-MIT, LICENSE-APACHE stage/
+          Copy-Item target/release/oktin.exe, target/release/oktin-edge.exe, LICENSE, NOTICE stage/
           Compress-Archive -Path stage/* -DestinationPath "dist/${{ matrix.asset }}" -Force
           Remove-Item -Recurse -Force stage
       - uses: actions/upload-artifact@v4

@@ -10,7 +10,7 @@ Submitted upstream entry for [`huggingface/huggingface.js`](https://github.com/h
 - **Direct SafeTensors loading:** Pulls and runs standard decoder-only Hugging Face `SafeTensors` checkpoints (single or sharded) with no GGUF conversion step. Pre-quantized packed checkpoints (`AWQ`/`GPTQ`), `PEFT` adapters, and custom `auto_map` Python code are excluded.
 - **CLI one-liner:** `oktin run <owner/repo> "<prompt>"` auto-pulls and runs the model on the best detected backend.
 - **Headless engine:** `1.603 MiB` CUDA+NVRTC (dynamically loads host NVIDIA driver) / `1.192 MiB` CPU-only Rust binary (`30` crates total) with zero chat UI, Python, Docker, or agent bloat.
-- **Permissive license:** Dual-licensed under `Apache-2.0 OR MIT`.
+- **Permissive license:** Licensed under `Apache-2.0`.
 
 ## Submitted Snippet (`packages/tasks/src/local-apps.ts`)
 

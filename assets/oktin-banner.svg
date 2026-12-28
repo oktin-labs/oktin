@@ -96,6 +96,6 @@
     <rect x="630" y="0" width="218" height="24" rx="5" fill="#1A2128" stroke="#313C46" stroke-width="1"/>
     <text x="739" y="16" text-anchor="middle" fill="#F3EFE9">x86_64 AVX-512 / ARM64 dotprod</text>
 
-    <text x="1092" y="16" text-anchor="end" fill="#7D8893" font-size="11">Apache-2.0 OR MIT</text>
+    <text x="1092" y="16" text-anchor="end" fill="#7D8893" font-size="11">Apache-2.0</text>
   </g>
 </svg>
