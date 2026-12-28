@@ -329,6 +329,25 @@ impl CpuResidentEngine {
         )
     }
 
+    /// Reads an exact cold-layer neuron bundle from `file` using alignment-safe positional I/O.
+    pub fn read_cold_layer_bundle(
+        file: &std::fs::File,
+        offset: u64,
+        payload_bytes: usize,
+        storage: oktin_hw::profile::StorageClass,
+        page_size: usize,
+        sector_size: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        crate::flash_stream::read_neuron_bundle(
+            file,
+            offset,
+            payload_bytes,
+            storage,
+            page_size,
+            sector_size,
+        )
+    }
+
     /// Executes a native BitNet b1.58 ternary matvec strictly gated by checkpoint metadata.
     pub fn run_ternary_matvec_checked(
         arch_name: &str,
@@ -1046,6 +1065,68 @@ mod tests {
         )
         .expect("native ternary");
         assert!((y[0] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_read_cold_layer_bundle_aligned_temp_file() {
+        use std::io::Write;
+
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "oktin_cpu_resident_bundle_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let guard = TempFileGuard(path.clone());
+        let data: Vec<u8> = (0..(16 * 1024)).map(|i| ((i * 37) % 251) as u8).collect();
+        {
+            let mut f = std::fs::File::create(&guard.0).expect("create temp file");
+            f.write_all(&data).expect("write temp file");
+            f.sync_all().expect("sync temp file");
+        }
+
+        let file = std::fs::File::open(&guard.0).expect("open temp file");
+        let got_aligned = CpuResidentEngine::read_cold_layer_bundle(
+            &file,
+            4096,
+            4096,
+            oktin_hw::profile::StorageClass::Nvme,
+            4096,
+            4096,
+        )
+        .expect("aligned bundle read");
+        assert_eq!(got_aligned, data[4096..8192]);
+
+        let got_unaligned = CpuResidentEngine::read_cold_layer_bundle(
+            &file,
+            4200,
+            1000,
+            oktin_hw::profile::StorageClass::Ufs,
+            4096,
+            512,
+        )
+        .expect("unaligned bundle read");
+        assert_eq!(got_unaligned, data[4200..5200]);
+
+        let err = CpuResidentEngine::read_cold_layer_bundle(
+            &file,
+            data.len() as u64,
+            16,
+            oktin_hw::profile::StorageClass::Nvme,
+            4096,
+            4096,
+        )
+        .expect_err("OOB bundle read must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

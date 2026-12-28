@@ -53,6 +53,8 @@ pub struct ResidentCudaEngine {
     pub k_scales: Vec<DeviceBuf>,
     pub v_scales: Vec<DeviceBuf>,
     pub kv_quant: oktin_protocol::KvMode,
+    pub seq_pool: MultiSeqKvPool,
+    pub pipeline_bridge: Option<InterGpuBridge>,
     // Scratch buffers
     d_hidden: DeviceBuf,
     d_normed: DeviceBuf,
@@ -251,6 +253,11 @@ impl ResidentCudaEngine {
             std::ptr::null_mut()
         };
 
+        let slot_bytes = k_bytes
+            .saturating_add(v_bytes)
+            .saturating_add(scale_bytes.saturating_mul(2));
+        let max_slots = 8;
+
         Ok(Self {
             d_hidden: DeviceBuf::alloc(cfg.hidden * 4)?,
             d_normed: DeviceBuf::alloc(cfg.hidden * 4)?,
@@ -297,6 +304,8 @@ impl ResidentCudaEngine {
             k_scales,
             v_scales,
             kv_quant,
+            seq_pool: MultiSeqKvPool::new(max_slots, slot_bytes),
+            pipeline_bridge: None,
             cached_tokens: Vec::new(),
             host_logits_scratch: Vec::new(),
             host_hidden_scratch: Vec::new(),
@@ -358,5 +367,42 @@ impl ResidentCudaEngine {
 
     pub fn has_score_head(&self) -> bool {
         self.score_head.is_some()
+    }
+
+    pub fn allocate_sequence(&mut self, seq_id: u64) -> Option<usize> {
+        self.seq_pool.allocate_slot(seq_id)
+    }
+
+    pub fn release_sequence(&mut self, seq_id: u64) -> bool {
+        self.seq_pool.release_slot(seq_id)
+    }
+
+    pub fn attach_inter_gpu_bridge(&mut self, bridge: InterGpuBridge) {
+        self.pipeline_bridge = Some(bridge);
+    }
+
+    /// Transfers `self.d_hidden` via `pipeline_bridge` if attached.
+    ///
+    /// Returns `Ok(false)` when no bridge is attached, or `Ok(true)` after a non-P2P loopback
+    /// transfer (`bridge.src_dev == bridge.dst_dev && !bridge.use_p2p`). Cross-device transfers
+    /// require an explicit peer destination pointer on `bridge.dst_dev` via
+    /// `InterGpuBridge::transfer_hidden`.
+    pub fn handoff_hidden_to_peer(&mut self) -> Result<bool, CudaError> {
+        let Some(ref bridge) = self.pipeline_bridge else {
+            return Ok(false);
+        };
+        if bridge.src_dev != bridge.dst_dev || bridge.use_p2p {
+            return Err(CudaError::KernelError(-1));
+        }
+        unsafe {
+            bridge.transfer_hidden(
+                self.d_hidden.as_ptr(),
+                self.decode_stream,
+                self.d_hidden.as_ptr(),
+                self.decode_stream,
+                self.d_hidden.bytes(),
+            )?;
+        }
+        Ok(true)
     }
 }

@@ -393,6 +393,190 @@ fn find_top_level_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn is_json_bool_prefix(rest: &str, keyword: &str) -> bool {
+    rest.strip_prefix(keyword).is_some_and(|after| {
+        after
+            .as_bytes()
+            .first()
+            .is_none_or(|b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'))
+    })
+}
+
+fn slice_balanced_object(s: &str) -> Option<&str> {
+    if !s.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in s.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_json_string_prefix(rest: &str) -> Option<String> {
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in chars.by_ref() {
+        if esc {
+            match ch {
+                '"' | '\\' | '/' => out.push(ch),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0c'),
+                _ => out.push(ch),
+            }
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+pub(crate) fn wants_stream_usage(json: &str) -> bool {
+    let Some(rest) = find_top_level_key(json, "stream_options") else {
+        return false;
+    };
+    let Some(obj) = slice_balanced_object(rest) else {
+        return false;
+    };
+    find_top_level_key(obj, "include_usage").is_some_and(|v| is_json_bool_prefix(v, "true"))
+}
+
+pub(crate) fn wants_return_progress(json: &str) -> bool {
+    find_top_level_key(json, "return_progress").is_some_and(|v| is_json_bool_prefix(v, "true"))
+}
+
+pub(crate) fn parse_tool_choice_directive(json: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(rest) = find_top_level_key(json, "tool_choice") {
+        if let Some(choice) = parse_json_string_prefix(rest) {
+            match choice.as_str() {
+                "none" => parts.push("Do not call any tools; respond directly.".to_string()),
+                "required" => parts.push("You must call at least one tool.".to_string()),
+                "auto" => {}
+                _ => {}
+            }
+        } else if let Some(obj) = slice_balanced_object(rest)
+            && find_top_level_key(obj, "type")
+                .and_then(parse_json_string_prefix)
+                .as_deref()
+                == Some("function")
+            && let Some(fn_rest) = find_top_level_key(obj, "function")
+            && let Some(fn_obj) = slice_balanced_object(fn_rest)
+            && let Some(name) =
+                find_top_level_key(fn_obj, "name").and_then(parse_json_string_prefix)
+        {
+            let clean: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '.' | ':'))
+                .take(64)
+                .collect();
+            if !clean.is_empty() {
+                parts.push(format!("Call the tool \"{clean}\"."));
+            }
+        }
+    }
+    if find_top_level_key(json, "parallel_tool_calls")
+        .is_some_and(|v| is_json_bool_prefix(v, "false"))
+    {
+        parts.push("Call at most one tool per turn.".to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+pub(crate) fn extract_model_context_window(models_json: &str, model_id: &str) -> u64 {
+    if let Some(arr_rest) = find_top_level_key(models_json, "models")
+        && arr_rest.starts_with('[')
+    {
+        let rest = arr_rest;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut obj_start: Option<usize> = None;
+        for (i, ch) in rest.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => {
+                    if depth == 1 {
+                        obj_start = Some(i);
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 1
+                        && let Some(start) = obj_start.take()
+                    {
+                        let obj = &rest[start..=i];
+                        if extract_json_string(obj, "id").as_deref() == Some(model_id)
+                            && let Some(ctx) = parse_u64_field(obj, "context_window")
+                                .or_else(|| parse_u64_field(obj, "max_model_len"))
+                                .or_else(|| parse_u64_field(obj, "context_len"))
+                        {
+                            return ctx;
+                        }
+                    }
+                }
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    parse_u64_field(models_json, "context_window")
+        .or_else(|| parse_u64_field(models_json, "max_model_len"))
+        .unwrap_or(2048)
+}
+
 pub(crate) fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
     let rest = find_top_level_key(json, key)?;
     let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -496,6 +680,93 @@ mod tests {
         let a = next_req_id("cmp");
         let b = next_req_id("cmp");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_wants_stream_usage() {
+        assert!(wants_stream_usage(
+            r#"{"stream":true,"stream_options":{"include_usage":true}}"#
+        ));
+        assert!(!wants_stream_usage(
+            r#"{"stream":true,"stream_options":{"include_usage":false}}"#
+        ));
+        assert!(!wants_stream_usage(
+            r#"{"prompt":"\"stream_options\":{\"include_usage\":true}"}"#
+        ));
+        assert!(!wants_stream_usage(r#"{"stream":true}"#));
+        assert!(!wants_stream_usage(
+            r#"{"stream_options":{"include_usage":"true"}}"#
+        ));
+        assert!(!wants_stream_usage(
+            r#"{"stream_options":{"include_usage":trueish}}"#
+        ));
+    }
+
+    #[test]
+    fn test_wants_return_progress() {
+        assert!(wants_return_progress(
+            r#"{"stream":true,"return_progress":true}"#
+        ));
+        assert!(!wants_return_progress(
+            r#"{"stream":true,"return_progress":false}"#
+        ));
+        assert!(!wants_return_progress(
+            r#"{"prompt":"\"return_progress\":true"}"#
+        ));
+        assert!(!wants_return_progress(r#"{"stream":true}"#));
+        assert!(!wants_return_progress(r#"{"return_progress":"true"}"#));
+    }
+
+    #[test]
+    fn test_parse_tool_choice_directive() {
+        assert_eq!(
+            parse_tool_choice_directive(r#"{"tool_choice":"none"}"#).as_deref(),
+            Some("Do not call any tools; respond directly.")
+        );
+        assert_eq!(
+            parse_tool_choice_directive(r#"{"tool_choice":"required"}"#).as_deref(),
+            Some("You must call at least one tool.")
+        );
+        assert_eq!(
+            parse_tool_choice_directive(r#"{"tool_choice":"auto"}"#),
+            None
+        );
+        assert_eq!(
+            parse_tool_choice_directive(
+                r#"{"tool_choice":{"type":"function","function":{"name":"get_weather"}}}"#
+            )
+            .as_deref(),
+            Some("Call the tool \"get_weather\".")
+        );
+        assert_eq!(
+            parse_tool_choice_directive(
+                r#"{"tool_choice":"required","parallel_tool_calls":false}"#
+            )
+            .as_deref(),
+            Some("You must call at least one tool. Call at most one tool per turn.")
+        );
+        assert_eq!(
+            parse_tool_choice_directive(r#"{"parallel_tool_calls":false}"#).as_deref(),
+            Some("Call at most one tool per turn.")
+        );
+        assert_eq!(
+            parse_tool_choice_directive(
+                r#"{"prompt":"\"tool_choice\":\"none\" \"parallel_tool_calls\":false"}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_extract_model_context_window() {
+        let list = r#"{"ok":true,"models":[{"id":"m1","context_window":8192},{"id":"m2","max_model_len":4096}]}"#;
+        assert_eq!(extract_model_context_window(list, "m1"), 8192);
+        assert_eq!(extract_model_context_window(list, "m2"), 4096);
+        assert_eq!(extract_model_context_window(list, "m3"), 2048);
+        assert_eq!(
+            extract_model_context_window(r#"{"ok":true,"max_model_len":16384}"#, "m1"),
+            16384
+        );
     }
 
     #[test]

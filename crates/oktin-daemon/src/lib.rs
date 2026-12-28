@@ -64,6 +64,7 @@ pub struct DaemonState {
     pub live_trim_level: AtomicU8,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub batch_scheduler: BatchScheduler,
+    pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
     pub load_ms: AtomicU64,
@@ -95,6 +96,13 @@ impl DaemonState {
             .filter(|a| *a != oktin_loader::arch::ModelArch::Unknown)
             .map(|a| a.descriptor())
             .unwrap_or_else(|| Self::detect_arch(&model_name));
+        // Default to 1 because resident engines share a single mutable KV cache and
+        // sampling config per daemon instance; callers may opt into 2..=16 explicitly.
+        let max_concurrent = std::env::var("OKTIN_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(1);
         Self {
             profile,
             model,
@@ -112,7 +120,8 @@ impl DaemonState {
             live_yield_ms: AtomicU64::new(0),
             live_trim_level: AtomicU8::new(0),
             active_requests: Mutex::new(HashMap::new()),
-            batch_scheduler: BatchScheduler::new(1, 32),
+            batch_scheduler: BatchScheduler::new(max_concurrent, 32),
+            profiles: Mutex::new(profiles::ModelProfileRegistry::default()),
             arch_desc,
             zdr: ZdrPolicy::strict(),
             load_ms: AtomicU64::new(0),

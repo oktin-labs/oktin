@@ -415,18 +415,42 @@ fn cmd_up(args: &[String]) {
             let vram = VramBudget::from_info_with_rounding(&gpu_info, base_embed_mb);
             let mb_per_layer = ((weights_per_layer + kv_per_layer) / (1024 * 1024)).max(1);
             let (auto_gpu, _) = vram.plan_layer_offload_guarded(total_layers, mb_per_layer);
-            if device_mode == DeviceMode::Gpu && auto_gpu >= total_layers {
+            let layer_bytes = weights_per_layer.saturating_add(kv_per_layer);
+            let layer_costs = vec![
+                oktin_scheduler::hybrid_dp::LayerCost {
+                    cpu_ms: 1.0,
+                    gpu_ms: 0.25,
+                    transfer_ms: 0.25,
+                    overlap_window_ms: 0.0,
+                    weight_bytes: layer_bytes,
+                };
+                total_layers
+            ];
+            let usable_vram_bytes = vram.usable_vram_mb.saturating_mul(1024 * 1024);
+            let decode_placement = oktin_scheduler::hybrid_dp::plan_stage_placement(
+                &layer_costs,
+                oktin_scheduler::hybrid_dp::ExecStage::Decode,
+                usable_vram_bytes,
+                false,
+            );
+            let dp_gpu = decode_placement
+                .iter()
+                .filter(|p| matches!(p, oktin_scheduler::hybrid_dp::LayerPlacement::Gpu { .. }))
+                .count();
+            // Keep VramBudget rounding guard as a hard upper bound on GPU layers.
+            let planned_gpu = auto_gpu.min(dp_gpu);
+            if device_mode == DeviceMode::Gpu && planned_gpu >= total_layers {
                 None
             } else {
                 if device_mode == DeviceMode::Gpu {
                     device_mode = DeviceMode::Hybrid;
                     println!(
-                        "Auto-hybrid: full model exceeds usable VRAM ({} MiB); offloading {auto_gpu}/{total_layers} layers to GPU and {} to CPU.",
+                        "Auto-hybrid: full model exceeds usable VRAM ({} MiB); offloading {planned_gpu}/{total_layers} layers to GPU (dp={dp_gpu}, guarded={auto_gpu}) and {} to CPU.",
                         vram.usable_vram_mb,
-                        total_layers.saturating_sub(auto_gpu)
+                        total_layers.saturating_sub(planned_gpu)
                     );
                 }
-                Some(gpu_layer_override.unwrap_or(auto_gpu.min(total_layers)))
+                Some(gpu_layer_override.unwrap_or(planned_gpu.min(total_layers)))
             }
         } else {
             gpu_layer_override

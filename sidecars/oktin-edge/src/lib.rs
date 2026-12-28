@@ -1022,6 +1022,7 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
+        let mut context_window = 2048u64;
         if let Ok(mut ipc) = IpcClient::connect_at(gw.oktin_socket()) {
             let _ = ipc.send_request(&Request {
                 id: "edge-model-get".to_string(),
@@ -1031,18 +1032,20 @@ fn handle_http_connection(
                 system: None,
                 target_id: None,
             });
-            if let Ok(Some(line)) = ipc.read_line()
-                && line.contains("\"models\":[")
-                && !line.contains(&format!("\"{}\"", oktin_ipc::escape_json(model_id)))
-            {
-                write_http_response(
-                    &mut stream,
-                    404,
-                    "Not Found",
-                    "application/json",
-                    b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
-                )?;
-                return Ok(());
+            if let Ok(Some(line)) = ipc.read_line() {
+                if line.contains("\"models\":[")
+                    && !line.contains(&format!("\"{}\"", oktin_ipc::escape_json(model_id)))
+                {
+                    write_http_response(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "application/json",
+                        b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
+                    )?;
+                    return Ok(());
+                }
+                context_window = extract_model_context_window(&line, model_id);
             }
         }
         let now = SystemTime::now()
@@ -1051,7 +1054,7 @@ fn handle_http_connection(
             .as_secs();
         let id_esc = oktin_ipc::escape_json(model_id);
         let body = format!(
-            "{{\"id\":\"{id_esc}\",\"object\":\"model\",\"created\":{now},\"owned_by\":\"oktin\",\"context_window\":2048,\"max_model_len\":2048}}"
+            "{{\"id\":\"{id_esc}\",\"object\":\"model\",\"created\":{now},\"owned_by\":\"oktin\",\"context_window\":{context_window},\"max_model_len\":{context_window}}}"
         );
         write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
         return Ok(());
@@ -1459,6 +1462,8 @@ fn handle_http_connection(
 
         let model = extract_json_string(&body_str, "model");
         let is_stream = oktin_ipc::extract_json_bool(&body_str, "stream").unwrap_or(false);
+        let return_progress = is_stream && wants_return_progress(&body_str);
+        let include_stream_usage = is_stream && wants_stream_usage(&body_str);
         let parse_reasoning = extract_json_string(&body_str, "reasoning_format")
             .map(|v| !v.eq_ignore_ascii_case("none"))
             .unwrap_or(true);
@@ -1477,6 +1482,11 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
+        let prompt = if let Some(dir) = parse_tool_choice_directive(&body_str) {
+            format!("[Tool directive: {dir}]\n\n{prompt}")
+        } else {
+            prompt
+        };
 
         let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
             Ok(c) => c,
@@ -1531,14 +1541,19 @@ fn handle_http_connection(
         if is_stream {
             let sse_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n: keep-alive\n\n";
             stream.write_all(sse_header.as_bytes())?;
-            stream.flush()?;
-
             let created = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
             let model_escaped =
                 oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
+            if return_progress {
+                let progress_chunk = format!(
+                    "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_escaped}\",\"choices\":[],\"progress\":{{\"phase\":\"prefill\"}}}}\n\n"
+                );
+                let _ = stream.write_all(progress_chunk.as_bytes());
+            }
+            stream.flush()?;
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
@@ -1670,6 +1685,18 @@ fn handle_http_connection(
                             prompt_tok + output_tok
                         );
                         let _ = stream.write_all(stop_chunk.as_bytes());
+                        if include_stream_usage {
+                            let usage_chunk = format!(
+                                "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                                req_id,
+                                created,
+                                model_escaped,
+                                prompt_tok,
+                                output_tok,
+                                prompt_tok + output_tok
+                            );
+                            let _ = stream.write_all(usage_chunk.as_bytes());
+                        }
                         let _ = stream.write_all(b"data: [DONE]\n\n");
                         let _ = stream.flush();
                         break;

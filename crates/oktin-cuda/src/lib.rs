@@ -1393,4 +1393,190 @@ mod tests {
         let u1 = f32::from_bits((unpacked[1] as u32) << 16);
         assert!((u0 - (-0.5)).abs() < 1e-3 && (u1 - 0.5).abs() < 1e-3);
     }
+
+    #[cfg(all(test, feature = "cuda"))]
+    #[test]
+    fn test_cuda_gdn_conv1d_and_deltanet_live_parity() {
+        let dev = CudaDevice::new(256).expect("CUDA GPU required for live GDN parity test");
+
+        // --- 1. causal_conv1d_silu_step parity (output + state update) ---
+        let conv_dim = 8usize;
+        let kernel_size = 4usize;
+        let hist = kernel_size - 1;
+        let input: Vec<f32> = (0..conv_dim)
+            .map(|i| ((i as f32) * 0.37 - 1.1).sin())
+            .collect();
+        let weight: Vec<f32> = (0..conv_dim * kernel_size)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.5)
+            .collect();
+        let bias: Vec<f32> = (0..conv_dim).map(|i| (i as f32) * 0.1 - 0.35).collect();
+        let init_conv_state: Vec<f32> = (0..conv_dim * hist)
+            .map(|i| ((i as f32) * 0.19 - 0.4).sin() * 0.7)
+            .collect();
+
+        let mut gpu_conv_state = init_conv_state.clone();
+        let gpu_conv_out = dev
+            .causal_conv1d_silu_step(
+                &input,
+                &mut gpu_conv_state,
+                &weight,
+                Some(&bias),
+                conv_dim,
+                kernel_size,
+            )
+            .expect("causal_conv1d_silu_step failed on GPU");
+
+        let mut cpu_conv_state = init_conv_state;
+        let mut cpu_conv_out = vec![0.0f32; conv_dim];
+        for c in 0..conv_dim {
+            let w_row = &weight[c * kernel_size..(c + 1) * kernel_size];
+            let x_c = input[c];
+            let mut acc = bias[c];
+            let st = &mut cpu_conv_state[c * hist..(c + 1) * hist];
+            for k in 0..hist {
+                acc += st[k] * w_row[k];
+            }
+            for k in 0..hist - 1 {
+                st[k] = st[k + 1];
+            }
+            st[hist - 1] = x_c;
+            acc += x_c * w_row[hist];
+            cpu_conv_out[c] = if acc.is_finite() {
+                acc / (1.0 + (-acc).exp())
+            } else {
+                0.0
+            };
+        }
+
+        fn finite_max_abs_diff(gpu: &[f32], cpu: &[f32], label: &str) -> f32 {
+            assert_eq!(gpu.len(), cpu.len(), "{label} length mismatch");
+            let mut max_diff = 0.0f32;
+            for (idx, (&a, &b)) in gpu.iter().zip(cpu.iter()).enumerate() {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{label}[{idx}] non-finite: gpu={a}, cpu={b}"
+                );
+                let d = (a - b).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+            max_diff
+        }
+
+        let conv_out_max_diff = finite_max_abs_diff(&gpu_conv_out, &cpu_conv_out, "conv_out");
+        let conv_state_max_diff =
+            finite_max_abs_diff(&gpu_conv_state, &cpu_conv_state, "conv_state");
+
+        println!(
+            "GDN causal_conv1d_silu_step: out_max_abs_diff={conv_out_max_diff:.3e}, state_max_abs_diff={conv_state_max_diff:.3e}"
+        );
+        assert!(
+            conv_out_max_diff < 1e-4,
+            "conv1d output max_abs_diff {conv_out_max_diff:.3e} >= 1e-4"
+        );
+        assert!(
+            conv_state_max_diff < 1e-4,
+            "conv1d state max_abs_diff {conv_state_max_diff:.3e} >= 1e-4"
+        );
+
+        // --- 2. deltanet_recurrent_step parity (output + state update) ---
+        let num_heads = 4usize;
+        let head_dim = 16usize;
+        let qkv = num_heads * head_dim;
+        let state_elems = qkv * head_dim;
+
+        let init_dn_state: Vec<f32> = (0..state_elems)
+            .map(|i| ((i as f32) * 0.071).sin() * 0.25)
+            .collect();
+        let q: Vec<f32> = (0..qkv).map(|i| ((i as f32) * 0.29).sin() + 0.1).collect();
+        let k: Vec<f32> = (0..qkv).map(|i| ((i as f32) * 0.17).cos() - 0.05).collect();
+        let v: Vec<f32> = (0..qkv).map(|i| ((i as f32) * 0.43).sin() * 0.8).collect();
+        let a_raw: Vec<f32> = (0..num_heads).map(|h| -0.4 + 0.3 * h as f32).collect();
+        let b_raw: Vec<f32> = (0..num_heads).map(|h| 0.5 - 0.4 * h as f32).collect();
+        let a_log: Vec<f32> = (0..num_heads).map(|h| -1.2 + 0.25 * h as f32).collect();
+        let dt_bias: Vec<f32> = (0..num_heads).map(|h| 0.1 + 0.15 * h as f32).collect();
+
+        let mut gpu_dn_state = init_dn_state.clone();
+        let gpu_dn_out = dev
+            .deltanet_recurrent_step(
+                &mut gpu_dn_state,
+                &q,
+                &k,
+                &v,
+                &a_raw,
+                &b_raw,
+                &a_log,
+                &dt_bias,
+                num_heads,
+                head_dim,
+            )
+            .expect("deltanet_recurrent_step failed on GPU");
+
+        let mut cpu_dn_state = init_dn_state;
+        let mut cpu_dn_out = vec![0.0f32; qkv];
+        for h in 0..num_heads {
+            let off = h * head_dim;
+            let q_sq: f32 = q[off..off + head_dim].iter().map(|x| x * x).sum();
+            let k_sq: f32 = k[off..off + head_dim].iter().map(|x| x * x).sum();
+            let q_inv = 1.0f32 / (q_sq + 1e-6).sqrt() / (head_dim as f32).sqrt();
+            let k_inv = 1.0f32 / (k_sq + 1e-6).sqrt();
+            let q_s: Vec<f32> = q[off..off + head_dim].iter().map(|x| x * q_inv).collect();
+            let k_s: Vec<f32> = k[off..off + head_dim].iter().map(|x| x * k_inv).collect();
+
+            let a_exp = a_log[h].exp();
+            let x_sp = a_raw[h] + dt_bias[h];
+            let sp = if x_sp > 20.0 {
+                x_sp
+            } else {
+                x_sp.exp().ln_1p()
+            };
+            let alpha = if a_exp.is_finite() && sp.is_finite() {
+                let g = -a_exp * sp;
+                if g.is_finite() {
+                    let e = g.exp();
+                    if e.is_finite() {
+                        e.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let beta_raw = 1.0f32 / (1.0 + (-b_raw[h]).exp());
+            let beta = if beta_raw.is_finite() { beta_raw } else { 0.0 };
+
+            let mat = &mut cpu_dn_state[h * head_dim * head_dim..(h + 1) * head_dim * head_dim];
+            for i in 0..head_dim {
+                let row = &mut mat[i * head_dim..(i + 1) * head_dim];
+                let dot: f32 = (0..head_dim).map(|j| row[j] * k_s[j]).sum();
+                let delta_i = beta * (v[off + i] - dot * alpha);
+                let mut o_acc = 0.0f32;
+                for j in 0..head_dim {
+                    let updated = row[j] * alpha + delta_i * k_s[j];
+                    row[j] = updated;
+                    o_acc += updated * q_s[j];
+                }
+                cpu_dn_out[off + i] = o_acc;
+            }
+        }
+
+        let dn_out_max_diff = finite_max_abs_diff(&gpu_dn_out, &cpu_dn_out, "dn_out");
+        let dn_state_max_diff = finite_max_abs_diff(&gpu_dn_state, &cpu_dn_state, "dn_state");
+
+        println!(
+            "GDN deltanet_recurrent_step: out_max_abs_diff={dn_out_max_diff:.3e}, state_max_abs_diff={dn_state_max_diff:.3e}"
+        );
+        assert!(
+            dn_out_max_diff < 1e-4,
+            "deltanet output max_abs_diff {dn_out_max_diff:.3e} >= 1e-4"
+        );
+        assert!(
+            dn_state_max_diff < 1e-4,
+            "deltanet state max_abs_diff {dn_state_max_diff:.3e} >= 1e-4"
+        );
+    }
 }

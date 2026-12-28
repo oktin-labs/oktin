@@ -174,12 +174,35 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
 
             let cancel_flag = state.register_request(&req.id);
             let started = Instant::now();
+            // Resolve alias/profile overrides without holding the mutex during inference.
+            let profile_key = req.model.as_deref().unwrap_or(&state.model_name);
+            let profile_overrides = state
+                .profiles
+                .lock()
+                .ok()
+                .map(|mut reg| reg.resolve(profile_key).overrides)
+                .unwrap_or_default();
+            let per_req_spec = state
+                .pending_session_configs
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&req.id));
+            let profile_base_cfg = apply_profile_overrides(
+                oktin_core::cpu_engine::SamplingConfig::default(),
+                &profile_overrides,
+            );
+            let (effective_cfg, req_json_mode) = if let Some(spec) = per_req_spec {
+                parse_sampling_spec_with_base(&spec, profile_base_cfg)
+            } else {
+                (profile_base_cfg, None)
+            };
+            let effective_max_tokens = effective_cfg.max_tokens.clamp(1, 2048);
             // Acquire a scheduler slot (blocks on Condvar until admitted; RAII release on exit/cancel/panic).
             let _slot_guard = match state.batch_scheduler.acquire_slot(BatchTicket {
                 request_id: req.id.clone(),
                 tenant_id: "local".to_string(),
                 prompt_tokens: prompt.len().div_ceil(4),
-                max_new_tokens: 512,
+                max_new_tokens: effective_max_tokens,
             }) {
                 Ok(g) => g,
                 Err(reason) => {
@@ -189,9 +212,14 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 }
             };
 
+            let sys = req.system.as_deref().filter(|s| !s.is_empty()).or_else(|| {
+                profile_overrides
+                    .system_hint
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            });
             let token_ids = if let Some(tok) = &state.tokenizer {
                 let rs = state.arch_desc.chat_role_start;
-                let sys = req.system.as_deref().filter(|s| !s.is_empty());
                 let p_trimmed = prompt.trim_start();
                 if (!rs.is_empty() && p_trimmed.starts_with(rs))
                     || p_trimmed.starts_with("<|im_start|>")
@@ -240,7 +268,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     };
                     tok.encode_with_special(&formatted)
                 }
-            } else if let Some(s) = req.system.as_deref().filter(|s| !s.is_empty()) {
+            } else if let Some(s) = sys {
                 tokenize_words(&format!("{s}\n\n{prompt}"))
             } else {
                 tokenize_words(prompt)
@@ -266,18 +294,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             let token_ids: &[u32] = &_token_ids_guard;
 
             if let Some(loader) = &state.model {
-                let per_req_cfg = state
-                    .pending_session_configs
-                    .lock()
-                    .ok()
-                    .and_then(|mut m| m.remove(&req.id))
-                    .map(|spec| parse_sampling_spec(&spec));
-                let use_json_mode = if let Some((cfg, req_jm)) = per_req_cfg {
-                    apply_sampling_to_engines(state, cfg);
-                    req_jm.unwrap_or(false)
-                } else {
-                    state.json_mode.swap(false, Ordering::SeqCst)
-                };
+                apply_sampling_to_engines(state, effective_cfg);
+                let use_json_mode =
+                    req_json_mode.unwrap_or_else(|| state.json_mode.swap(false, Ordering::SeqCst));
                 #[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
                 let mut json_constraint =
                     use_json_mode.then(oktin_core::grammar::JsonConstraint::object);
@@ -498,7 +517,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     match be.prefill(token_ids) {
                         Ok(mut logits) => {
                             let ttft_ms = started.elapsed().as_millis() as u64;
-                            let max_new = 512usize;
+                            let max_new = effective_max_tokens;
                             let mut pos = token_ids.len();
                             for _ in 0..max_new {
                                 if cancel_flag.load(Ordering::SeqCst) {
@@ -775,7 +794,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         tenant_id: None,
                         model_id: &state.model_name,
                         prompt_tokens: token_ids,
-                        max_new_tokens: 512,
+                        max_new_tokens: effective_max_tokens,
                         eos_token_id: eos_id,
                         layer_streaming,
                     },
@@ -1454,8 +1473,30 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
     }
 }
 
+fn apply_profile_overrides(
+    mut cfg: oktin_core::cpu_engine::SamplingConfig,
+    overrides: &profiles::ProfileOverrides,
+) -> oktin_core::cpu_engine::SamplingConfig {
+    if let Some(m) = overrides.max_tokens {
+        cfg.max_tokens = m.clamp(1, 2048);
+    }
+    if let Some(t) = overrides.temperature {
+        cfg.temperature = t.clamp(0.0, 2.0);
+    }
+    if let Some(p) = overrides.top_p {
+        cfg.top_p = p.clamp(0.01, 1.0);
+    }
+    cfg
+}
+
 fn parse_sampling_spec(spec: &str) -> (oktin_core::cpu_engine::SamplingConfig, Option<bool>) {
-    let mut cfg = oktin_core::cpu_engine::SamplingConfig::default();
+    parse_sampling_spec_with_base(spec, oktin_core::cpu_engine::SamplingConfig::default())
+}
+
+fn parse_sampling_spec_with_base(
+    spec: &str,
+    mut cfg: oktin_core::cpu_engine::SamplingConfig,
+) -> (oktin_core::cpu_engine::SamplingConfig, Option<bool>) {
     let mut req_json_mode: Option<bool> = None;
     for pair in spec.split(';') {
         if let Some((k, v)) = pair.split_once('=') {

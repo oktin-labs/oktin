@@ -1,7 +1,8 @@
 //! Pure-Rust zero-dependency Vision-Language frontend (`--features vision`).
 //!
-//! Includes Base64 decoding, uncompressed PPM (`P6`) and 24/32-bit BMP image decoding,
-//! bilinear resizing, ImageNet/SigLIP normalization, and ViT patchification.
+//! Includes Base64 decoding, uncompressed PPM (`P6`), 24/32-bit BMP, and 8-bit
+//! uncompressed (stored-zlib) PNG image decoding, bilinear resizing,
+//! ImageNet/SigLIP normalization, and ViT patchification.
 
 /// Decoded interleaved RGB8 image buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +80,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decodes a PPM (`P6`) or uncompressed 24/32-bit BMP image into [`RgbImage`].
+/// Decodes a PPM (`P6`), uncompressed 24/32-bit BMP, or 8-bit uncompressed PNG image into [`RgbImage`].
 pub fn decode_image_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
     if bytes.starts_with(b"P6") {
         return decode_ppm(bytes);
@@ -87,10 +88,301 @@ pub fn decode_image_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
     if bytes.starts_with(b"BM") {
         return decode_bmp(bytes);
     }
+    if bytes.starts_with(PNG_SIG) {
+        return decode_png(bytes);
+    }
     Err(
-        "unsupported image format (pure-Rust decoder supports P6 PPM and 24/32-bit BMP)"
+        "unsupported image format (pure-Rust decoder supports P6 PPM, 24/32-bit BMP, and 8-bit uncompressed PNG)"
             .to_string(),
     )
+}
+
+const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_PNG_DIM: usize = 8192;
+const MAX_PNG_PIXELS: usize = 16 * 1024 * 1024;
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+fn inflate_zlib_stored(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
+        return Err("truncated PNG zlib stream".to_string());
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
+        return Err("invalid PNG zlib compression header".to_string());
+    }
+    if !((cmf as u16) * 256 + (flg as u16)).is_multiple_of(31) {
+        return Err("invalid PNG zlib header checksum".to_string());
+    }
+    if (flg & 0x20) != 0 {
+        return Err("PNG zlib preset dictionary is not supported".to_string());
+    }
+    let payload = &data[2..data.len() - 4];
+    let expected_adler = u32::from_be_bytes([
+        data[data.len() - 4],
+        data[data.len() - 3],
+        data[data.len() - 2],
+        data[data.len() - 1],
+    ]);
+
+    let mut out = Vec::with_capacity(expected_len.min(payload.len()));
+    let mut pos = 0usize;
+    let mut saw_final = false;
+    while pos < payload.len() {
+        let hdr = payload[pos];
+        pos += 1;
+        let bfinal = hdr & 0x01;
+        let btype = (hdr >> 1) & 0x03;
+        if btype != 0 {
+            return Err(format!(
+                "compressed PNG deflate block (BTYPE={btype:02b}) is not supported"
+            ));
+        }
+        if payload.len() - pos < 4 {
+            return Err("truncated PNG stored deflate block header".to_string());
+        }
+        let len = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
+        let nlen = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]);
+        pos += 4;
+        if (len ^ nlen) != 0xFFFF {
+            return Err("corrupt PNG stored deflate block length check".to_string());
+        }
+        let len = len as usize;
+        if payload.len() - pos < len {
+            return Err("truncated PNG stored deflate block data".to_string());
+        }
+        if out.len().checked_add(len).is_none_or(|n| n > expected_len) {
+            return Err("PNG inflated data exceeds expected scanline size".to_string());
+        }
+        out.extend_from_slice(&payload[pos..pos + len]);
+        pos += len;
+        if bfinal == 1 {
+            saw_final = true;
+            break;
+        }
+    }
+    if !saw_final {
+        return Err("PNG zlib stream missing final deflate block".to_string());
+    }
+    if pos != payload.len() {
+        return Err("trailing bytes after final PNG deflate block".to_string());
+    }
+    if out.len() != expected_len {
+        return Err(format!(
+            "PNG inflated byte count mismatch: got {}, expected {expected_len}",
+            out.len()
+        ));
+    }
+    let got_adler = adler32(&out);
+    if got_adler != expected_adler {
+        return Err(format!(
+            "PNG Adler-32 checksum mismatch: got 0x{got_adler:08x}, expected 0x{expected_adler:08x}"
+        ));
+    }
+    Ok(out)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
+    if bytes.len() < PNG_SIG.len() || !bytes.starts_with(PNG_SIG) {
+        return Err("invalid PNG signature".to_string());
+    }
+    let mut pos = PNG_SIG.len();
+    let mut ihdr: Option<(usize, usize, usize)> = None; // (width, height, channels)
+    let mut idat = Vec::new();
+    let mut saw_iend = false;
+
+    while pos < bytes.len() {
+        if bytes.len() - pos < 8 {
+            return Err("truncated PNG chunk header".to_string());
+        }
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos.checked_add(8).ok_or("PNG chunk offset overflow")?;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or("PNG chunk length overflow")?;
+        let chunk_end = data_end.checked_add(4).ok_or("PNG chunk CRC overflow")?;
+        if chunk_end > bytes.len() {
+            return Err("truncated PNG chunk data".to_string());
+        }
+        let cdata = &bytes[data_start..data_end];
+        let expected_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        let got_crc = crc32_ieee(&bytes[pos + 4..data_end]);
+        if got_crc != expected_crc {
+            return Err(format!(
+                "PNG chunk CRC32 mismatch: got 0x{got_crc:08x}, expected 0x{expected_crc:08x}"
+            ));
+        }
+
+        match ctype {
+            b"IHDR" => {
+                if ihdr.is_some() {
+                    return Err("duplicate PNG IHDR chunk".to_string());
+                }
+                if cdata.len() != 13 {
+                    return Err("invalid PNG IHDR length".to_string());
+                }
+                let width = u32::from_be_bytes([cdata[0], cdata[1], cdata[2], cdata[3]]) as usize;
+                let height = u32::from_be_bytes([cdata[4], cdata[5], cdata[6], cdata[7]]) as usize;
+                let bit_depth = cdata[8];
+                let color_type = cdata[9];
+                let compression = cdata[10];
+                let filter_method = cdata[11];
+                let interlace = cdata[12];
+                if width == 0
+                    || height == 0
+                    || width > MAX_PNG_DIM
+                    || height > MAX_PNG_DIM
+                    || width.checked_mul(height).is_none_or(|p| p > MAX_PNG_PIXELS)
+                {
+                    return Err("unsupported or oversized PNG dimensions".to_string());
+                }
+                if bit_depth != 8 {
+                    return Err(format!(
+                        "unsupported PNG bit depth {bit_depth} (only 8-bit is supported)"
+                    ));
+                }
+                let ch = match color_type {
+                    2 => 3usize,
+                    6 => 4usize,
+                    _ => {
+                        return Err(format!(
+                            "unsupported PNG color type {color_type} (only RGB=2 and RGBA=6 are supported)"
+                        ));
+                    }
+                };
+                if compression != 0 || filter_method != 0 {
+                    return Err("unsupported PNG compression or filter method".to_string());
+                }
+                if interlace != 0 {
+                    return Err("interlaced PNG images are not supported".to_string());
+                }
+                ihdr = Some((width, height, ch));
+            }
+            b"IDAT" => {
+                if ihdr.is_none() {
+                    return Err("PNG IDAT chunk appeared before IHDR".to_string());
+                }
+                idat.extend_from_slice(cdata);
+            }
+            b"IEND" => {
+                saw_iend = true;
+                break;
+            }
+            _ => {}
+        }
+        pos = chunk_end;
+    }
+
+    let (width, height, ch) = ihdr.ok_or("missing PNG IHDR chunk")?;
+    if !saw_iend {
+        return Err("missing PNG IEND chunk".to_string());
+    }
+    if idat.is_empty() {
+        return Err("missing PNG IDAT chunk".to_string());
+    }
+
+    let row_bytes = width.checked_mul(ch).ok_or("PNG row overflow")?;
+    let stride = row_bytes.checked_add(1).ok_or("PNG stride overflow")?;
+    let expected_raw = height.checked_mul(stride).ok_or("PNG size overflow")?;
+    let inflated = inflate_zlib_stored(&idat, expected_raw)?;
+
+    let raw_len = height.checked_mul(row_bytes).ok_or("PNG pixel overflow")?;
+    let mut raw = vec![0u8; raw_len];
+    for y in 0..height {
+        let filter = inflated[y * stride];
+        let src = &inflated[y * stride + 1..y * stride + stride];
+        let row_start = y * row_bytes;
+        let (prev_rows, cur_rows) = raw.split_at_mut(row_start);
+        let cur = &mut cur_rows[..row_bytes];
+        let prev = if y > 0 {
+            Some(&prev_rows[row_start - row_bytes..row_start])
+        } else {
+            None
+        };
+        for x in 0..row_bytes {
+            let a = if x >= ch { cur[x - ch] } else { 0 };
+            let b = prev.map_or(0, |p| p[x]);
+            let c = if x >= ch {
+                prev.map_or(0, |p| p[x - ch])
+            } else {
+                0
+            };
+            cur[x] = match filter {
+                0 => src[x],
+                1 => src[x].wrapping_add(a),
+                2 => src[x].wrapping_add(b),
+                3 => src[x].wrapping_add(((a as u16 + b as u16) / 2) as u8),
+                4 => src[x].wrapping_add(paeth_predictor(a, b, c)),
+                _ => return Err(format!("unsupported PNG scanline filter type: {filter}")),
+            };
+        }
+    }
+
+    let pixels = if ch == 3 {
+        raw
+    } else {
+        let out_len = width
+            .checked_mul(height)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or("PNG output size overflow")?;
+        let mut rgb = Vec::with_capacity(out_len);
+        for px in raw.as_chunks::<4>().0 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        rgb
+    };
+    Ok(RgbImage {
+        width,
+        height,
+        pixels,
+    })
 }
 
 fn decode_ppm(bytes: &[u8]) -> Result<RgbImage, String> {
@@ -523,5 +815,114 @@ mod tests {
         bmp[18..22].copy_from_slice(&i32::MAX.to_le_bytes());
         bmp[22..26].copy_from_slice(&i32::MAX.to_le_bytes());
         assert!(decode_image_rgb(&bmp).is_err());
+    }
+
+    fn png_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        let crc = crc32_ieee(&out[4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78u8, 0x01u8]; // CMF=8/CINFO=7, FLG check passes (0x7801 % 31 == 0)
+        let len = raw.len() as u16;
+        let nlen = !len;
+        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(raw);
+        out.extend_from_slice(&adler32(raw).to_be_bytes());
+        out
+    }
+
+    fn build_png(
+        width: u32,
+        height: u32,
+        color_type: u8,
+        interlace: u8,
+        scanlines: &[u8],
+    ) -> Vec<u8> {
+        let mut png = PNG_SIG.to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(color_type);
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter method
+        ihdr.push(interlace);
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        let zlib = zlib_stored(scanlines);
+        // Split across two IDAT chunks to exercise concatenation.
+        let mid = zlib.len() / 2;
+        png.extend_from_slice(&png_chunk(b"IDAT", &zlib[..mid]));
+        png.extend_from_slice(&png_chunk(b"IDAT", &zlib[mid..]));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    #[test]
+    fn test_decode_png_rgb_filters_rgba_and_errors() {
+        // Expected 2x2 RGB pixels:
+        // row 0: (10, 20, 30), (40, 50, 60)
+        // row 1: (70, 80, 90), (100, 110, 120)
+        // Row 0 uses Sub filter (1); Row 1 uses Paeth filter (4).
+        let r0 = [10u8, 20, 30, 40, 50, 60];
+        let r1 = [70u8, 80, 90, 100, 110, 120];
+        let mut scanlines = Vec::new();
+        scanlines.push(1); // Sub
+        for x in 0..6 {
+            let a = if x >= 3 { r0[x - 3] } else { 0 };
+            scanlines.push(r0[x].wrapping_sub(a));
+        }
+        scanlines.push(4); // Paeth
+        for x in 0..6 {
+            let a = if x >= 3 { r1[x - 3] } else { 0 };
+            let b = r0[x];
+            let c = if x >= 3 { r0[x - 3] } else { 0 };
+            scanlines.push(r1[x].wrapping_sub(paeth_predictor(a, b, c)));
+        }
+        let png = build_png(2, 2, 2, 0, &scanlines);
+        let img = decode_image_rgb(&png).expect("valid RGB PNG");
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 2);
+        assert_eq!(
+            img.pixels,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+        );
+
+        // RGBA (color_type=6) drops alpha channel cleanly.
+        let rgba_scan = [0u8, 1, 2, 3, 255, 4, 5, 6, 128];
+        let rgba_png = build_png(2, 1, 6, 0, &rgba_scan);
+        let img_rgba = decode_image_rgb(&rgba_png).expect("valid RGBA PNG");
+        assert_eq!(img_rgba.pixels, [1, 2, 3, 4, 5, 6]);
+
+        // Interlaced PNG rejected.
+        let interlaced = build_png(2, 2, 2, 1, &scanlines);
+        assert!(decode_image_rgb(&interlaced).is_err());
+
+        // Compressed deflate block (BTYPE=01) rejected cleanly.
+        let mut comp_png = PNG_SIG.to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        comp_png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        // BFINAL=1, BTYPE=01 => 0x03
+        let bad_zlib = [0x78u8, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+        comp_png.extend_from_slice(&png_chunk(b"IDAT", &bad_zlib));
+        comp_png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        let err = decode_image_rgb(&comp_png).expect_err("compressed PNG must fail");
+        assert!(err.contains("BTYPE=01"));
+
+        // Unsupported format message mentions P6 PPM, 24/32-bit BMP, and 8-bit uncompressed PNG.
+        let uerr = decode_image_rgb(b"GIF89a").expect_err("GIF must fail");
+        assert!(uerr.contains("P6 PPM"));
+        assert!(uerr.contains("24/32-bit BMP"));
+        assert!(uerr.contains("8-bit uncompressed PNG"));
     }
 }
