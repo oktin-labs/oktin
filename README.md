@@ -238,7 +238,7 @@ Thanks to everyone who has contributed to Oktin! GitHub automatically tracks com
   <img src="https://contrib.rocks/image?repo=oktin-labs/oktin&max=20&columns=10" alt="Oktin Contributors" />
 </a>
 
-See the full list on [GitHub Contributors](https://github.com/oktin-labs/oktin/graphs/contributors).
+See the full live list on [GitHub Contributors](https://github.com/oktin-labs/oktin/graphs/contributors) *(if a recent contributor's avatar isn't visible in the image above yet, the CDN cache refreshes automatically within ~72 hours)*.
 
 ---
 
