@@ -996,6 +996,177 @@ fn handle_http_connection(
         return Ok(());
     }
 
+    // Route: GET /v1/models/{id}
+    if method == "GET"
+        && let Some(model_id) = path.strip_prefix("/v1/models/")
+    {
+        if model_id.is_empty() || model_id.contains('/') {
+            write_http_response(
+                &mut stream,
+                404,
+                "Not Found",
+                "application/json",
+                b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let id_esc = oktin_ipc::escape_json(model_id);
+        let body = format!(
+            "{{\"id\":\"{id_esc}\",\"object\":\"model\",\"created\":{now},\"owned_by\":\"oktin\",\"context_window\":2048,\"max_model_len\":2048}}"
+        );
+        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: POST /tokenize (vLLM-compatible lightweight token estimate)
+    if method == "POST" && path == "/tokenize" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let text = extract_json_string(&body_str, "prompt")
+            .unwrap_or_else(|| extract_prompt_from_messages(&body_str));
+        let tokens: Vec<String> = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, _)| i.to_string())
+            .collect();
+        let resp = format!(
+            "{{\"tokens\":[{}],\"count\":{},\"max_model_len\":2048}}",
+            tokens.join(","),
+            tokens.len()
+        );
+        write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: POST /detokenize (vLLM-compatible endpoint)
+    if method == "POST" && path == "/detokenize" {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let prompt = extract_json_string(&body_str, "prompt").unwrap_or_default();
+        let resp = format!("{{\"prompt\":\"{}\"}}", oktin_ipc::escape_json(&prompt));
+        write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/completions & POST /v1/responses (OpenAI legacy & Responses API bridge)
+    if method == "POST" && (path == "/v1/completions" || path == "/v1/responses") {
+        if content_length > MAX_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                b"{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let model =
+            extract_json_string(&body_str, "model").unwrap_or_else(|| "default".to_string());
+        let prompt = extract_json_string(&body_str, "prompt")
+            .or_else(|| extract_json_string(&body_str, "input"))
+            .unwrap_or_else(|| extract_prompt_from_messages(&body_str));
+        if prompt.is_empty() {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"prompt/input is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let req_id = format!("cmp-{}", now_nanos());
+        let _ = ipc.send_request(&Request {
+            id: req_id.clone(),
+            method: Method::InferStream,
+            model: Some(model.clone()),
+            prompt: Some(prompt),
+            system: Some(build_sampling_config(&body_str, true).join(";")),
+            target_id: None,
+        });
+        let mut full_text = String::new();
+        let (mut prompt_tok, mut output_tok) = (0u64, 0u64);
+        while let Ok(Some(line)) = ipc.read_line() {
+            match extract_json_string(&line, "event").as_deref() {
+                Some("delta") => {
+                    if let Some(t) = extract_json_string(&line, "text") {
+                        full_text.push_str(&t);
+                    }
+                }
+                Some("done") => {
+                    prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+                    output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                    break;
+                }
+                Some("error") | Some("cancelled") => break,
+                _ => {}
+            }
+        }
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let txt_esc = oktin_ipc::escape_json(&full_text);
+        let m_esc = oktin_ipc::escape_json(&model);
+        let resp = if path == "/v1/responses" {
+            format!(
+                "{{\"id\":\"resp-{req_id}\",\"object\":\"response\",\"created_at\":{created},\"model\":\"{m_esc}\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{txt_esc}\"}}]}}],\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok},\"total_tokens\":{}}}}}",
+                prompt_tok + output_tok
+            )
+        } else {
+            format!(
+                "{{\"id\":\"cmpl-{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{m_esc}\",\"choices\":[{{\"text\":\"{txt_esc}\",\"index\":0,\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tok},\"completion_tokens\":{output_tok},\"total_tokens\":{}}}}}",
+                prompt_tok + output_tok
+            )
+        };
+        write_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes())?;
+        return Ok(());
+    }
+
     // Route: GET /v1/metering
     if method == "GET" && path == "/v1/metering" {
         let usage = gw

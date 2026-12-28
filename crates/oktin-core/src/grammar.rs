@@ -454,6 +454,138 @@ impl JsonConstraint {
     }
 }
 
+/// Supported JSON field types for lightweight schema enforcement (`properties` / `type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonFieldType {
+    String,
+    Number,
+    Boolean,
+    Null,
+    Object,
+    Array,
+}
+
+/// Lightweight zero-dependency subset of JSON Schema (`required`, `properties.type`, `enum`).
+#[derive(Debug, Clone, Default)]
+pub struct JsonSchemaSubset {
+    pub required: Vec<String>,
+    pub types: Vec<(String, JsonFieldType)>,
+    pub enums: Vec<(String, Vec<String>)>,
+}
+
+/// Validates a top-level JSON object against `schema` (`required`, `properties.type`, `enum`).
+pub fn validate_json_schema_subset(json: &str, schema: &JsonSchemaSubset) -> Result<(), String> {
+    let mut g = JsonConstraint::object();
+    if !g.advance_str(json) || !g.is_complete() {
+        return Err("invalid JSON object syntax".to_string());
+    }
+    let fields = parse_top_level_object_fields(json);
+    for req in &schema.required {
+        if !fields.iter().any(|(k, _)| k == req) {
+            return Err(format!("missing required field '{req}'"));
+        }
+    }
+    for (key, expected) in &schema.types {
+        if let Some((_, raw)) = fields.iter().find(|(k, _)| k == key)
+            && !matches_json_type(raw.trim(), *expected)
+        {
+            return Err(format!("field '{key}' does not match type {expected:?}"));
+        }
+    }
+    for (key, allowed) in &schema.enums {
+        if let Some((_, raw)) = fields.iter().find(|(k, _)| k == key) {
+            let trimmed = raw.trim();
+            let val = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed);
+            if !allowed.iter().any(|a| a == val) {
+                return Err(format!(
+                    "field '{key}' value '{val}' is not in allowed enum"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn matches_json_type(val: &str, ty: JsonFieldType) -> bool {
+    match ty {
+        JsonFieldType::String => val.starts_with('"') && val.ends_with('"'),
+        JsonFieldType::Number => val.parse::<f64>().is_ok_and(|n| n.is_finite()),
+        JsonFieldType::Boolean => val == "true" || val == "false",
+        JsonFieldType::Null => val == "null",
+        JsonFieldType::Object => val.starts_with('{') && val.ends_with('}'),
+        JsonFieldType::Array => val.starts_with('[') && val.ends_with(']'),
+    }
+}
+
+fn parse_top_level_object_fields(json: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let trimmed = json.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return out;
+    };
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        let k_start = i + 1;
+        i += 1;
+        let mut esc = false;
+        while i < bytes.len() {
+            if esc {
+                esc = false;
+            } else if bytes[i] == b'\\' {
+                esc = true;
+            } else if bytes[i] == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        let key = inner[k_start..i].to_string();
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+            i += 1;
+        }
+        let v_start = i;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => break,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        out.push((key, inner[v_start..i].to_string()));
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +674,40 @@ mod tests {
             }
         }
         assert_eq!(kept_fast, kept_ref);
+    }
+
+    #[test]
+    fn test_validate_json_schema_subset() {
+        let schema = JsonSchemaSubset {
+            required: vec!["name".to_string(), "role".to_string()],
+            types: vec![
+                ("name".to_string(), JsonFieldType::String),
+                ("age".to_string(), JsonFieldType::Number),
+                ("active".to_string(), JsonFieldType::Boolean),
+                ("role".to_string(), JsonFieldType::String),
+            ],
+            enums: vec![(
+                "role".to_string(),
+                vec!["admin".to_string(), "user".to_string()],
+            )],
+        };
+        assert!(
+            validate_json_schema_subset(
+                r#"{"name":"Alice","age":30,"active":true,"role":"admin"}"#,
+                &schema
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_json_schema_subset(r#"{"name":"Alice","role":"guest"}"#, &schema).is_err()
+        );
+        assert!(validate_json_schema_subset(r#"{"name":"Alice"}"#, &schema).is_err());
+        assert!(
+            validate_json_schema_subset(
+                r#"{"name":"Alice","age":"thirty","role":"user"}"#,
+                &schema
+            )
+            .is_err()
+        );
     }
 }

@@ -552,14 +552,16 @@ impl oktin_backend::ComputeBackend for RocmTransformerModel {
     }
 }
 
-/// Returns honest compile/runtime status for `--device rocm` diagnostics.
+/// Returns honest compile/runtime status for `--device rocm` diagnostics,
+/// including Windows Vulkan fallback guidance when ROCm/HIP is unavailable.
 pub fn backend_status_report() -> String {
     if !is_compiled() {
-        return "ROCm/HIP: not compiled (rebuild with --features rocm on an AMD host)".to_string();
+        return "ROCm/HIP: not compiled (rebuild with --features rocm and HIP_PATH/ROCM_PATH; on Windows without HIP SDK use --device vulkan or --device cpu fallback)".to_string();
     }
     let count = device_count();
     if count == 0 {
-        "ROCm/HIP: compiled, no AMD GPU detected".to_string()
+        "ROCm/HIP: compiled, no AMD GPU detected (fallback: --device vulkan or --device cpu)"
+            .to_string()
     } else {
         format!("ROCm/HIP: compiled, {count} AMD GPU device(s) detected")
     }
