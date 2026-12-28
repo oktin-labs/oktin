@@ -9,7 +9,7 @@
 No chat UI. No agent bloat. No Python. No Docker. No wrappers.
 
 Think of Oktin as the **quiet engine under the hood**. It does one job well: open a Hugging Face AI model file (`SafeTensors`) and turn your prompt into text on your laptop, desktop, or server. You can use Oktin as:
-- a **tiny command-line app** (`oktin` — **1.63 MiB** with NVIDIA GPU support, **1.23 MiB** CPU-only),
+- a **tiny command-line app** (`oktin` — **1.59 MiB** with NVIDIA GPU support, **1.19 MiB** CPU-only),
 - a **Rust library** (`oktin-engine`) inside your own app,
 - a **C library** (`oktin-ffi`) for Python, Go, Node, Swift, Zig, or C#, or
 - a **local API server** (`oktin-edge`) that works with OpenAI/Anthropic-compatible tools (like OpenCode or Claude Code).
@@ -27,7 +27,7 @@ Think of Oktin as the **quiet engine under the hood**. It does one job well: ope
 
 ## Why People Choose Oktin
 
-- **Tiny & clutter-free:** Only `30` crates total (**1.50 MiB** CUDA+NVRTC binary that dynamically loads your host NVIDIA driver, **1.13 MiB** CPU-only). Nothing extra runs in the background.
+- **Tiny & clutter-free:** Only `30` crates total (**1.59 MiB** CUDA+NVRTC binary that dynamically loads your host NVIDIA driver, **1.19 MiB** CPU-only). Nothing extra runs in the background.
 - **No file conversion:** Download standard decoder-only Hugging Face `SafeTensors` models (Llama, Qwen2/2.5, Mistral, Gemma-style) and memory-map (`mmap`) them directly — no GGUF conversion needed, and no duplicate converted weight copies wasting disk space. Pre-quantized packed checkpoints (`AWQ`/`GPTQ`), `PEFT`/LoRA adapters, vision/diffusion models, and custom `auto_map` Python code are outside scope. Optional `.oktin` cache makes restarts faster (`--verify-cache` checks file integrity).
 - **Gentle on your laptop:** Automatically saves memory (`2-bit` to `8-bit` weights + compressed KV cache) and lowers its own priority when your computer gets busy or warm so your browser, music, and IDE stay smooth.
 - **Private by default:** Talks over a private local socket (`0700` folder / `0600` file) with no open internet ports. Local inference already keeps prompts off external servers, and ZDR prevents local disk/HTTP gateway logging, chat history, and `.kv` spill files by default.
@@ -51,7 +51,7 @@ Think of Oktin as the **quiet engine under the hood**. It does one job well: ope
 | Property | Oktin | `llama.cpp` | `vLLM` / `SGLang` | `TensorRT-LLM` |
 | :--- | :--- | :--- | :--- | :--- |
 | **Main job** | Pure headless LLM engine | Pure LLM engine | Pure LLM serving engine | Pure NVIDIA LLM engine |
-| **Binary / install size** | **1.50 MiB** CUDA / **1.13 MiB** CPU-only | Multi-MiB C++ binary (+ backend libs) | GB-scale serving stack | GB-scale NVIDIA engine stack |
+| **Binary / install size** | **1.59 MiB** CUDA / **1.19 MiB** CPU-only | Multi-MiB C++ binary (+ backend libs) | GB-scale serving stack | GB-scale NVIDIA engine stack |
 | **Dependencies** | **30** crates; zero Python, Docker, or `cuBLAS` | C/C++ toolchain; CUDA/`cuBLAS` optional | Python + CUDA serving dependencies | NVIDIA TensorRT / CUDA / NCCL |
 | **Model format** | Direct HF `SafeTensors` (zero conversion) | Requires `GGUF` conversion | Direct HF `SafeTensors` | Requires TRT engine compilation |
 | **Privacy by default** | `ZdrMode::Strict`, `0600` private socket, zero telemetry | Local CLI/server; privacy flags vary | HTTP server; logging/telemetry configurable | Serving runtime; host-managed privacy |
@@ -199,7 +199,7 @@ Every layer only depends on layers below it (enforced automatically by [`crates/
 
 - **Cooler laptops by default (`cudaDeviceScheduleBlockingSync`):** Stops CUDA from burning a CPU core while waiting for the GPU (`-13 °C to -27 °C` CPU temp). Power users on dedicated servers can opt into spin-wait with `OKTIN_CUDA_SPIN=1`.
 - **Faster prompt reading (Mini-LLM-BLAS, zero `cuBLAS`):** INT8 `__dp4a` double-buffered SMEM Q4_G64 prefill (`M >= 32`) is **1.86×–4.80× faster** (up to **9.25 TF/s** on 4 GiB laptop GPU; parity `1.79e-7..2.98e-7`), and BF16 tiled prefill (`M > 64`) is **1.45×–1.73× faster**.
-- **Release file sizes:** `oktin` CPU-only **1,183,696 B** (`1.13 MiB`, bit-for-bit reproducible), `oktin` CUDA+NVRTC **1,578,688 B** (`1.50 MiB`, `<= 1.8 MiB` gate), `oktin-edge` **476,024 B** (`465 KiB`), `liboktin_ffi.so` **791,200 B** (`773 KiB`), `30` crates total.
+- **Release file sizes (`v0.1.4`):** `oktin` CPU-only **1,243,760 B** (`1.186 MiB`, `<= 1.40 MiB` gate), `oktin` CUDA+NVRTC **1,662,376 B** (`1.585 MiB`, `<= 1.80 MiB` gate), `oktin-edge` **502,824 B** (`0.480 MiB`), `30` crates total.
 
 ### CPU-Only Small Models (`v0.1.3`, `Intel Core i5-11400H` 6C/12T, AVX-512 VNNI, 9 threads, Q4, 3-run median)
 
