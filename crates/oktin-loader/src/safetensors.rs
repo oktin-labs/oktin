@@ -750,6 +750,12 @@ pub fn inspect_model_headers<P: AsRef<Path>>(
                 "safetensors header_len exceeds 100 MiB safety cap".to_string(),
             ));
         }
+        let file_len = f.metadata().map_err(LoaderError::Io)?.len();
+        if (header_len as u64) > file_len.saturating_sub(8) {
+            return Err(LoaderError::InvalidFormat(
+                "safetensors header_len exceeds file size".to_string(),
+            ));
+        }
         let mut header_bytes = vec![0u8; header_len];
         f.read_exact(&mut header_bytes)?;
         let header_str = std::str::from_utf8(&header_bytes)

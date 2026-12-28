@@ -298,7 +298,14 @@ impl Q4CacheWriter {
         static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_path = path.with_extension(format!("oktin.{}.{nonce}.tmp", std::process::id()));
-        let file = File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
         writer.write_all(&[0u8; Q4_CACHE_HEADER_SIZE])?;
         Ok(Self {
@@ -410,6 +417,16 @@ pub fn default_q4_cache_dir() -> PathBuf {
             .join("oktin")
             .join("q4_cache");
     }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: POSIX `geteuid()` takes no arguments, has no side effects, and cannot fail.
+        let uid = unsafe { geteuid() };
+        std::env::temp_dir().join(format!("oktin-q4-cache-{uid}"))
+    }
+    #[cfg(not(unix))]
     std::env::temp_dir().join("oktin-q4-cache")
 }
 

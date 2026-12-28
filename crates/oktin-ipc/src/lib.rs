@@ -31,6 +31,8 @@ pub enum Method {
     Score,
     Classify,
     Transcribe,
+    Tokenize,
+    Detokenize,
     Unknown(String),
 }
 
@@ -52,6 +54,8 @@ impl Method {
             "score" => Method::Score,
             "classify" => Method::Classify,
             "transcribe" => Method::Transcribe,
+            "tokenize" => Method::Tokenize,
+            "detokenize" => Method::Detokenize,
             other => Method::Unknown(other.to_string()),
         }
     }
@@ -73,6 +77,8 @@ impl Method {
             Method::Score => "score",
             Method::Classify => "classify",
             Method::Transcribe => "transcribe",
+            Method::Tokenize => "tokenize",
+            Method::Detokenize => "detokenize",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -355,6 +361,27 @@ pub fn format_transcription(id: &str, text: &str, language: Option<&str>) -> Str
         escape_json(id),
         escape_json(text),
         lang
+    )
+}
+
+pub fn format_tokens(id: &str, tokens: &[u32]) -> String {
+    let body = tokens
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"tokens\",\"tokens\":[{body}],\"count\":{}}}",
+        escape_json(id),
+        tokens.len()
+    )
+}
+
+pub fn format_detokenize(id: &str, text: &str) -> String {
+    format!(
+        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"detokenize\",\"prompt\":\"{}\"}}",
+        escape_json(id),
+        escape_json(text)
     )
 }
 

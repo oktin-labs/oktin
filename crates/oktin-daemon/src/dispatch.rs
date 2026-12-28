@@ -120,71 +120,23 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             );
         }
         Method::SessionConfig => {
-            let mut cfg = oktin_core::cpu_engine::SamplingConfig::default();
-            let mut req_json_mode: Option<bool> = None;
-            if let Some(spec) = req.prompt.as_deref() {
-                for pair in spec.split(';') {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        match k.trim() {
-                            "temperature" => {
-                                if let Ok(f) = v.trim().parse::<f32>() {
-                                    cfg.temperature = f.clamp(0.0, 2.0);
-                                }
-                            }
-                            "top_p" => {
-                                if let Ok(f) = v.trim().parse::<f32>() {
-                                    cfg.top_p = f.clamp(0.01, 1.0);
-                                }
-                            }
-                            "top_k" => {
-                                if let Ok(n) = v.trim().parse::<usize>() {
-                                    cfg.top_k = n;
-                                }
-                            }
-                            "repeat_penalty" => {
-                                if let Ok(f) = v.trim().parse::<f32>() {
-                                    cfg.repeat_penalty = f.clamp(1.0, 2.0);
-                                }
-                            }
-                            "seed" => {
-                                if let Ok(s) = v.trim().parse::<u64>() {
-                                    cfg.seed = s;
-                                }
-                            }
-                            "max_tokens" | "num_predict" => {
-                                if let Ok(m) = v.trim().parse::<usize>() {
-                                    cfg.max_tokens = m.clamp(1, 2048);
-                                }
-                            }
-                            "json_mode" => {
-                                req_json_mode = Some(matches!(v.trim(), "1" | "true"));
-                            }
-                            _ => {}
-                        }
+            if let Some(tid) = req.target_id.as_deref().filter(|s| !s.is_empty())
+                && let Some(spec) = req.prompt.as_deref()
+            {
+                if let Ok(mut map) = state.pending_session_configs.lock() {
+                    if map.len() >= 256 {
+                        map.clear();
                     }
+                    map.insert(tid.to_string(), spec.to_string());
                 }
+                let _ = write_ndjson_line(writer, &format_pong(&req.id));
+                return;
             }
+            let (cfg, req_json_mode) = parse_sampling_spec(req.prompt.as_deref().unwrap_or(""));
             if let Some(jm) = req_json_mode {
                 state.json_mode.store(jm, Ordering::SeqCst);
             }
-            if let Ok(mut cq) = state.cpu_q4_engine.lock()
-                && let Some(ref mut ce) = *cq
-            {
-                ce.set_sampling(cfg);
-            }
-            #[cfg(feature = "cuda")]
-            {
-                if let Ok(mut cg) = state.cuda.engine.lock()
-                    && let Some(ref mut ce) = *cg
-                {
-                    ce.set_sampling(cfg);
-                }
-                if let Ok(mut dg) = state.cuda.draft_engine.lock()
-                    && let Some(ref mut de) = *dg
-                {
-                    de.set_sampling(cfg);
-                }
-            }
+            apply_sampling_to_engines(state, cfg);
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
         }
         Method::InferCancel => {
@@ -314,13 +266,21 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             let token_ids: &[u32] = &_token_ids_guard;
 
             if let Some(loader) = &state.model {
-                // Consume json_mode once per InferStream across both CPU and CUDA paths
-                // so a CPU-only build never leaves the flag stuck on.
+                let per_req_cfg = state
+                    .pending_session_configs
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.remove(&req.id))
+                    .map(|spec| parse_sampling_spec(&spec));
+                let use_json_mode = if let Some((cfg, req_jm)) = per_req_cfg {
+                    apply_sampling_to_engines(state, cfg);
+                    req_jm.unwrap_or(false)
+                } else {
+                    state.json_mode.swap(false, Ordering::SeqCst)
+                };
                 #[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
-                let mut json_constraint = state
-                    .json_mode
-                    .swap(false, Ordering::SeqCst)
-                    .then(oktin_core::grammar::JsonConstraint::object);
+                let mut json_constraint =
+                    use_json_mode.then(oktin_core::grammar::JsonConstraint::object);
                 let role_end = state.arch_desc.chat_role_end;
                 let eos_id = state
                     .tokenizer
@@ -1451,6 +1411,36 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 }
             }
         }
+        Method::Tokenize => {
+            let input = req.prompt.as_deref().unwrap_or("");
+            let mut toks = if let Some(ref tok) = state.tokenizer {
+                tok.encode_with_special(input)
+            } else {
+                tokenize_words(input)
+            };
+            let line = oktin_ipc::format_tokens(&req.id, &toks);
+            if state.zdr.mode != ZdrMode::Standard {
+                oktin_protocol::zeroize_u32(&mut toks);
+            }
+            let _ = write_ndjson_line(writer, &line);
+        }
+        Method::Detokenize => {
+            let input = req.prompt.as_deref().unwrap_or("");
+            let mut toks: Vec<u32> = input
+                .split([',', ' ', '\n', '\t'])
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect();
+            let text = if let Some(ref tok) = state.tokenizer {
+                tok.decode(&toks)
+            } else {
+                String::new()
+            };
+            let line = oktin_ipc::format_detokenize(&req.id, &text);
+            if state.zdr.mode != ZdrMode::Standard {
+                oktin_protocol::zeroize_u32(&mut toks);
+            }
+            let _ = write_ndjson_line(writer, &line);
+        }
         Method::Unknown(other) => {
             let _ = write_ndjson_line(
                 writer,
@@ -1460,6 +1450,73 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     &format!("unsupported method '{other}'"),
                 ),
             );
+        }
+    }
+}
+
+fn parse_sampling_spec(spec: &str) -> (oktin_core::cpu_engine::SamplingConfig, Option<bool>) {
+    let mut cfg = oktin_core::cpu_engine::SamplingConfig::default();
+    let mut req_json_mode: Option<bool> = None;
+    for pair in spec.split(';') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k.trim() {
+                "temperature" => {
+                    if let Ok(f) = v.trim().parse::<f32>() {
+                        cfg.temperature = f.clamp(0.0, 2.0);
+                    }
+                }
+                "top_p" => {
+                    if let Ok(f) = v.trim().parse::<f32>() {
+                        cfg.top_p = f.clamp(0.01, 1.0);
+                    }
+                }
+                "top_k" => {
+                    if let Ok(n) = v.trim().parse::<usize>() {
+                        cfg.top_k = n;
+                    }
+                }
+                "repeat_penalty" => {
+                    if let Ok(f) = v.trim().parse::<f32>() {
+                        cfg.repeat_penalty = f.clamp(1.0, 2.0);
+                    }
+                }
+                "seed" => {
+                    if let Ok(s) = v.trim().parse::<u64>() {
+                        cfg.seed = s;
+                    }
+                }
+                "max_tokens" | "num_predict" => {
+                    if let Ok(m) = v.trim().parse::<usize>() {
+                        cfg.max_tokens = m.clamp(1, 2048);
+                    }
+                }
+                "json_mode" => {
+                    req_json_mode = Some(matches!(v.trim(), "1" | "true"));
+                }
+                _ => {}
+            }
+        }
+    }
+    (cfg, req_json_mode)
+}
+
+fn apply_sampling_to_engines(state: &DaemonState, cfg: oktin_core::cpu_engine::SamplingConfig) {
+    if let Ok(mut cq) = state.cpu_q4_engine.lock()
+        && let Some(ref mut ce) = *cq
+    {
+        ce.set_sampling(cfg);
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(mut cg) = state.cuda.engine.lock()
+            && let Some(ref mut ce) = *cg
+        {
+            ce.set_sampling(cfg);
+        }
+        if let Ok(mut dg) = state.cuda.draft_engine.lock()
+            && let Some(ref mut de) = *dg
+        {
+            de.set_sampling(cfg);
         }
     }
 }

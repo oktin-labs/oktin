@@ -327,18 +327,80 @@ pub(crate) fn wants_json_response_format(json: &str) -> bool {
     false
 }
 
+pub(crate) struct ZeroizeBuf(pub(crate) Vec<u8>);
+
+impl ZeroizeBuf {
+    pub(crate) fn new(len: usize) -> Self {
+        Self(vec![0u8; len])
+    }
+}
+
+impl std::ops::Deref for ZeroizeBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizeBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizeBuf {
+    fn drop(&mut self) {
+        oktin_protocol::zeroize_bytes(&mut self.0);
+    }
+}
+
+fn find_top_level_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let target = format!("\"{key}\"");
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                if depth == 1 && json[i..].starts_with(&target) {
+                    let after = json[i + target.len()..].trim_start();
+                    if let Some(rest) = after.strip_prefix(':') {
+                        return Some(rest.trim_start());
+                    }
+                }
+                in_str = true;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(crate) fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
-    let pattern = format!("\"{key}\":");
-    let pos = json.find(&pattern)?;
-    let rest = json[pos + pattern.len()..].trim_start();
+    let rest = find_top_level_key(json, key)?;
     let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     num_str.parse().ok()
 }
 
 pub(crate) fn parse_num_field(json: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{key}\":");
-    let pos = json.find(&pattern)?;
-    let rest = json[pos + pattern.len()..].trim_start();
+    let rest = find_top_level_key(json, key)?;
     let num_str: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || matches!(*c, '.' | '-' | '+' | 'e' | 'E'))
@@ -348,6 +410,12 @@ pub(crate) fn parse_num_field(json: &str, key: &str) -> Option<String> {
     } else {
         Some(num_str)
     }
+}
+
+pub(crate) fn next_req_id(prefix: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{seq}", now_nanos())
 }
 
 pub(crate) fn now_nanos() -> u128 {
@@ -407,6 +475,27 @@ mod tests {
         assert_eq!(usage.cached_tokens, 500);
         assert_eq!(usage.output_tokens, 500);
         assert!((usage.billed_usd - 0.002).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_parse_numeric_fields_ignore_string_literals() {
+        let payload = r#"{"prompt":"\"max_tokens\":1 \"temperature\":0.0","max_tokens":128,"temperature":0.7}"#;
+        assert_eq!(parse_u64_field(payload, "max_tokens"), Some(128));
+        assert_eq!(
+            parse_num_field(payload, "temperature").as_deref(),
+            Some("0.7")
+        );
+        assert_eq!(
+            parse_u64_field(r#"{"prompt":"\"top_k\":5"}"#, "top_k"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_next_req_id_monotonic() {
+        let a = next_req_id("cmp");
+        let b = next_req_id("cmp");
+        assert_ne!(a, b);
     }
 
     #[test]
