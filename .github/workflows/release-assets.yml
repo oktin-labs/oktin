@@ -63,7 +63,7 @@ jobs:
             archive: zip
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.101
+      - uses: dtolnay/rust-toolchain@1.120
       - uses: Swatinem/rust-cache@v2
       - name: Install musl target & tools
         if: matrix.target != ''
@@ -108,7 +108,7 @@ jobs:
           Copy-Item target/release/oktin.exe, target/release/oktin-edge.exe, LICENSE, NOTICE stage/
           Compress-Archive -Path stage/* -DestinationPath "dist/${{ matrix.asset }}" -Force
           Remove-Item -Recurse -Force stage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: asset-${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -137,8 +137,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.101
-      - uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@1.120
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true

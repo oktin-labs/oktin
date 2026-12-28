@@ -286,8 +286,13 @@ fn is_loopback_host(host: &str) -> bool {
             return false;
         };
         let tail = &rest[end + 1..];
-        if !tail.is_empty() && !tail.starts_with(':') {
-            return false;
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
         }
         &rest[..end]
     } else {
@@ -2626,6 +2631,8 @@ mod admission_tests {
             "127.0.0.2",
             "0.0.0.0",
             "[::1]evil",
+            "[::1]:",
+            "[::1]:abc",
             "[::2]",
             "localhost:",
             "localhost:abc",

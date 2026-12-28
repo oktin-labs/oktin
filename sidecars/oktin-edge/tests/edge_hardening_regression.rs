@@ -7,7 +7,9 @@
 //!    in a 16 MiB body, each costing a synchronous daemon IPC round-trip.
 
 use oktin_edge::{CommercialGateway, EdgeServer, TenantProfile};
-use oktin_ipc::{IpcServer, Request, format_embedding, format_pong};
+use oktin_ipc::{
+    IpcServer, Request, TokenUsage, format_delta, format_done, format_embedding, format_pong,
+};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -35,6 +37,15 @@ fn spawn_embed_daemon(server: IpcServer) {
                 if let Ok(req) = Request::parse_ndjson_line(&line) {
                     if req.method == oktin_ipc::Method::Embed {
                         let _ = writeln!(stream, "{}", format_embedding(&req.id, &[0.5, -0.5], 1));
+                    } else if req.method == oktin_ipc::Method::InferStream {
+                        let usage = TokenUsage {
+                            prompt_tokens: 4,
+                            cached_tokens: 0,
+                            output_tokens: 1,
+                            ttft_ms: 1,
+                        };
+                        let _ = writeln!(stream, "{}", format_delta(&req.id, "ok"));
+                        let _ = writeln!(stream, "{}", format_done(&req.id, usage));
                     } else {
                         let _ = writeln!(stream, "{}", format_pong(&req.id));
                     }
