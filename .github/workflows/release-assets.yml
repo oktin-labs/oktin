@@ -8,7 +8,7 @@ on:
       tag:
         description: Existing release tag to build and attach pre-built binaries to
         required: false
-        default: v0.1.4
+        default: v0.1.4.1
         type: string
 
 permissions:
