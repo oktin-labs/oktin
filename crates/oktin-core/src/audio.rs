@@ -83,12 +83,13 @@ pub fn decode_wav_pcm_f32(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
                 let mut acc = 0.0f32;
                 for c in 0..ch {
                     let off = f * frame_bytes + c * 4;
-                    acc += f32::from_le_bytes([
+                    let v = f32::from_le_bytes([
                         data[off],
                         data[off + 1],
                         data[off + 2],
                         data[off + 3],
                     ]);
+                    acc += if v.is_finite() { v } else { 0.0 };
                 }
                 out.push(acc / ch as f32);
             }
@@ -105,7 +106,9 @@ pub fn resample_linear(samples: &[f32], src_hz: u32, dst_hz: u32) -> Vec<f32> {
         return samples.to_vec();
     }
     let ratio = (src_hz as f64) / (dst_hz as f64);
-    let out_len = ((samples.len() as f64) / ratio).round().max(1.0) as usize;
+    let out_len = ((samples.len() as f64) / ratio)
+        .round()
+        .clamp(1.0, 64_000_000.0) as usize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
         let pos = (i as f64) * ratio;

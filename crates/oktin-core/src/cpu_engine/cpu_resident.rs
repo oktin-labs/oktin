@@ -225,6 +225,11 @@ impl CpuResidentEngine {
                 layer.convert_weights_to_ternary_158();
             }
         }
+        if zdr_strict {
+            for layer in &mut layers {
+                layer.set_zdr_strict(true);
+            }
+        }
         let rope = Rope::new_partial(cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);
         Ok(Self {
             cfg,

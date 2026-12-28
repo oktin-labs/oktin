@@ -400,8 +400,14 @@ fn handle_http_connection(
         return Ok(());
     }
 
-    // Prevent cross-origin browser CSRF when running with --no-auth-loopback.
-    if gw.allow_loopback_no_auth() && has_origin && auth_header.is_none() {
+    let is_empty_auth = match auth_header.as_deref().map(str::trim) {
+        None | Some("" | "Bearer") => true,
+        Some(v) => v
+            .strip_prefix("Bearer ")
+            .map(|t| t.trim().is_empty())
+            .unwrap_or(false),
+    };
+    if gw.allow_loopback_no_auth() && has_origin && is_empty_auth {
         write_http_response(
             &mut stream,
             403,
@@ -465,18 +471,10 @@ fn handle_http_connection(
         return Ok(());
     }
 
-    // Authenticate client (or allow unauthenticated / empty-Bearer loopback when explicitly enabled)
     let is_loopback = stream
         .peer_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
-    let is_empty_auth = match auth_header.as_deref().map(str::trim) {
-        None | Some("" | "Bearer") => true,
-        Some(v) => v
-            .strip_prefix("Bearer ")
-            .map(|t| t.trim().is_empty())
-            .unwrap_or(false),
-    };
     let tenant = if is_empty_auth && gw.allow_loopback_no_auth() && is_loopback {
         TenantProfile {
             tenant_id: "local-loopback".to_string(),
@@ -844,6 +842,10 @@ fn handle_http_connection(
                         );
                         break;
                     }
+                    Some("cancelled") => {
+                        ipc_err = Some("request cancelled".to_string());
+                        break;
+                    }
                     _ => break,
                 }
             }
@@ -1166,14 +1168,50 @@ fn handle_http_connection(
             }
         };
         let req_id = format!("cmp-{}", now_nanos());
-        let _ = ipc.send_request(&Request {
-            id: req_id.clone(),
-            method: Method::InferStream,
-            model: Some(model.clone()),
-            prompt: Some(prompt),
-            system: Some(build_sampling_config(&body_str, true).join(";")),
-            target_id: None,
-        });
+        let samp_parts = build_sampling_config(&body_str, true);
+        if ipc
+            .send_request(&Request {
+                id: format!("{req_id}-cfg"),
+                method: Method::SessionConfig,
+                model: model.clone().into(),
+                prompt: Some(samp_parts.join(";")),
+                system: None,
+                target_id: None,
+            })
+            .is_err()
+        {
+            oktin_protocol::zeroize_bytes(&mut body_bytes);
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC session config failed\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        }
+        let _ = ipc.read_line();
+        if ipc
+            .send_request(&Request {
+                id: req_id.clone(),
+                method: Method::InferStream,
+                model: Some(model.clone()),
+                prompt: Some(prompt),
+                system: None,
+                target_id: None,
+            })
+            .is_err()
+        {
+            oktin_protocol::zeroize_bytes(&mut body_bytes);
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                b"{\"error\":{\"message\":\"IPC inference request failed\",\"type\":\"api_error\"}}",
+            )?;
+            return Ok(());
+        }
         let mut full_text = String::new();
         let (mut prompt_tok, mut cached_tok, mut output_tok) = (0u64, 0u64, 0u64);
         let mut daemon_err: Option<String> = None;
@@ -1850,7 +1888,8 @@ fn handle_http_connection(
                 (502, "Bad Gateway", resp_line)
             }
         } else {
-            // Normalize daemon `"score"` field to Cohere/Jina `"relevance_score"`.
+            let prompt_tok = parse_u64_field(&resp_line, "prompt_tokens").unwrap_or(0);
+            gw.record_tokens(&tenant, prompt_tok, 0, 0);
             (
                 200,
                 "OK",
@@ -1944,6 +1983,8 @@ fn handle_http_connection(
                 (502, "Bad Gateway")
             }
         } else {
+            let prompt_tok = parse_u64_field(&resp_line, "prompt_tokens").unwrap_or(0);
+            gw.record_tokens(&tenant, prompt_tok, 0, 0);
             (200, "OK")
         };
         write_http_response(
@@ -2017,6 +2058,8 @@ fn handle_http_connection(
                 (502, "Bad Gateway")
             }
         } else {
+            let prompt_tok = parse_u64_field(&resp_line, "prompt_tokens").unwrap_or(0);
+            gw.record_tokens(&tenant, prompt_tok, 0, 0);
             (200, "OK")
         };
         write_http_response(

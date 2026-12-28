@@ -87,10 +87,19 @@ pub fn causal_conv1d_silu_step(
     kernel_size: usize,
     out: &mut [f32],
 ) {
-    if kernel_size == 0 || conv_dim == 0 {
+    if kernel_size == 0 || conv_dim == 0 || input.len() < conv_dim || out.len() < conv_dim {
         return;
     }
+    let Some(w_need) = conv_dim.checked_mul(kernel_size) else {
+        return;
+    };
     let hist = kernel_size.saturating_sub(1);
+    let Some(st_need) = conv_dim.checked_mul(hist) else {
+        return;
+    };
+    if weight.len() < w_need || conv_state.len() < st_need {
+        return;
+    }
     for c in 0..conv_dim {
         let w_row = &weight[c * kernel_size..(c + 1) * kernel_size];
         let mut acc = bias.and_then(|b| b.get(c).copied()).unwrap_or(0.0);
@@ -139,6 +148,20 @@ pub fn deltanet_recurrent_step(
 ) {
     let nh = state.cfg.num_heads;
     let hd = state.cfg.head_dim;
+    let qkv = nh.saturating_mul(hd);
+    if nh == 0
+        || hd == 0
+        || q.len() < qkv
+        || k.len() < qkv
+        || v.len() < qkv
+        || out.len() < qkv
+        || a_raw.len() < nh
+        || b_raw.len() < nh
+        || a_log.len() < nh
+        || dt_bias.len() < nh
+    {
+        return;
+    }
     let scale = 1.0 / (hd as f32).sqrt();
     let mut q_h = vec![0.0f32; hd];
     let mut k_h = vec![0.0f32; hd];
@@ -155,9 +178,20 @@ pub fn deltanet_recurrent_step(
         }
         let v_h = &v[off..off + hd];
 
-        let g = -a_log[h].exp() * softplus(a_raw[h] + dt_bias[h]);
-        let alpha = g.exp().clamp(0.0, 1.0);
+        let a_exp = a_log[h].exp();
+        let sp = softplus(a_raw[h] + dt_bias[h]);
+        let g = if a_exp.is_finite() && sp.is_finite() {
+            -a_exp * sp
+        } else {
+            f32::NEG_INFINITY
+        };
+        let alpha = if g.is_finite() {
+            g.exp().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let beta = 1.0 / (1.0 + (-b_raw[h]).exp());
+        let beta = if beta.is_finite() { beta } else { 0.0 };
 
         let mat = &mut state.state[h * hd * hd..(h + 1) * hd * hd];
         // Compute S_{t-1} * k_t

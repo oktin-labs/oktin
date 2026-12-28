@@ -1439,12 +1439,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 .collect::<Vec<_>>()
                                 .join(" ")
                         };
-                        let line = format!(
-                            "{{\"id\":\"{}\",\"ok\":true,\"event\":\"transcribe\",\"text\":\"{}\",\"tokens\":{}}}",
-                            oktin_ipc::escape_json(&req.id),
-                            oktin_ipc::escape_json(&text),
-                            toks.len()
-                        );
+                        let line = oktin_ipc::format_transcription(&req.id, &text, None);
                         let _ = write_ndjson_line(writer, &line);
                     }
                     Err(e) => {

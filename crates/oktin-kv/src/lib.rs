@@ -309,6 +309,9 @@ impl QuantizedPayload {
                     return None;
                 }
                 let scale = f32::from_le_bytes(bytes[1..5].try_into().ok()?);
+                if !scale.is_finite() || scale < 0.0 {
+                    return None;
+                }
                 let len = u32::from_le_bytes(bytes[5..9].try_into().ok()?) as usize;
                 let end = 9usize.checked_add(len)?;
                 let slice = bytes.get(9..end)?;
@@ -320,6 +323,9 @@ impl QuantizedPayload {
                     return None;
                 }
                 let scale = f32::from_le_bytes(bytes[1..5].try_into().ok()?);
+                if !scale.is_finite() || scale < 0.0 {
+                    return None;
+                }
                 let len = u32::from_le_bytes(bytes[5..9].try_into().ok()?) as usize;
                 let plen = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
                 if plen != len.div_ceil(2) {

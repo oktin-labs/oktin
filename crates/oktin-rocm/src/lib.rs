@@ -414,13 +414,22 @@ impl RocmTransformerModel {
             let mut q = layer.q_w.gemv(&normed)?;
             let mut k = layer.k_w.gemv(&normed)?;
             let v = layer.v_w.gemv(&normed)?;
+            if k.len() != kv_dim || v.len() != kv_dim {
+                return Err(RocmError::LoadError("KV projection dim mismatch".into()));
+            }
             if let Some(qn) = &layer.q_norm {
+                if qn.len() != self.head_dim {
+                    return Err(RocmError::LoadError("q_norm dim mismatch".into()));
+                }
                 for head in q.chunks_exact_mut(self.head_dim) {
                     let normed_h = rmsnorm_f32(head, qn, self.rms_eps)?;
                     head.copy_from_slice(&normed_h);
                 }
             }
             if let Some(kn) = &layer.k_norm {
+                if kn.len() != self.head_dim {
+                    return Err(RocmError::LoadError("k_norm dim mismatch".into()));
+                }
                 for head in k.chunks_exact_mut(self.head_dim) {
                     let normed_h = rmsnorm_f32(head, kn, self.rms_eps)?;
                     head.copy_from_slice(&normed_h);

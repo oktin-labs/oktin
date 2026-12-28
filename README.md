@@ -230,6 +230,47 @@ oktin doctor --reprobe --json | python3 -m json.tool
 
 ---
 
+## Contributors
+
+Thanks to everyone who has contributed code, fixes, reviews, and hardware reports to Oktin:
+
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/alifakbxr">
+        <img src="https://avatars.githubusercontent.com/u/65815803?s=64&v=4" width="64" height="64" alt="alifakbxr" /><br />
+        <sub><b>@alifakbxr</b></sub>
+      </a><br />
+      <sub>Alif Akbar</sub>
+    </td>
+    <td align="center">
+      <a href="https://github.com/tuwchia">
+        <img src="https://avatars.githubusercontent.com/u/13282807?s=64&v=4" width="64" height="64" alt="tuwchia" /><br />
+        <sub><b>@tuwchia</b></sub>
+      </a><br />
+      <sub>TuWenChia</sub>
+    </td>
+    <td align="center">
+      <a href="https://github.com/mf450s">
+        <img src="https://avatars.githubusercontent.com/u/85843054?s=64&v=4" width="64" height="64" alt="mf450s" /><br />
+        <sub><b>@mf450s</b></sub>
+      </a><br />
+      <sub>Contributor</sub>
+    </td>
+    <td align="center">
+      <a href="https://github.com/AnandaAp">
+        <img src="https://avatars.githubusercontent.com/u/42529423?s=64&v=4" width="64" height="64" alt="AnandaAp" /><br />
+        <sub><b>@AnandaAp</b></sub>
+      </a><br />
+      <sub>Anlian Coder</sub>
+    </td>
+  </tr>
+</table>
+
+See the full list on [GitHub Contributors](https://github.com/oktin-labs/oktin/graphs/contributors).
+
+---
+
 ## License
 
 Dual-licensed under **[Apache-2.0](LICENSE-APACHE)** OR **[MIT](LICENSE-MIT)**. Free to use, modify, embed, and build anything on top of Oktin for personal, academic, or commercial purposes.

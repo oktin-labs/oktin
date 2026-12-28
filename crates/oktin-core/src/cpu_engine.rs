@@ -1614,12 +1614,33 @@ impl CpuLayer {
             let conv1d_w = decode_tensor_to_f32(&c_name, c_entry.dtype, read(&c_name)?)?;
             let conv1d_b = vec_opt("linear_attn.conv1d.bias")?;
             let conv_dim = in_proj_qkv.out_dim();
-            let conv_kernel = c_entry.shape.last().copied().unwrap_or(1).max(1);
+            let conv_kernel = c_entry.shape.last().copied().unwrap_or(0);
+            if conv_dim < 3 || !conv_dim.is_multiple_of(3) || conv_kernel == 0 {
+                return Err(format!(
+                    "invalid GDN conv1d dimensions in {c_name}: conv_dim={conv_dim}, kernel={conv_kernel}"
+                ));
+            }
             let qkv_dim = conv_dim / 3;
-            let head_dim = out_proj.in_dim().min(qkv_dim).max(1);
-            let num_heads = (qkv_dim / head_dim).max(1);
+            let head_dim = out_proj.in_dim().min(qkv_dim);
+            if head_dim == 0 || !qkv_dim.is_multiple_of(head_dim) {
+                return Err(format!(
+                    "invalid GDN head dimensions: qkv_dim={qkv_dim}, head_dim={head_dim}"
+                ));
+            }
+            let num_heads = qkv_dim / head_dim;
+            let conv_w_need = conv_dim
+                .checked_mul(conv_kernel)
+                .ok_or_else(|| format!("GDN conv1d weight overflow in {c_name}"))?;
+            if conv1d_w.len() < conv_w_need {
+                return Err(format!("GDN conv1d weight truncated in {c_name}"));
+            }
             let a_log = vec_opt("linear_attn.A_log")?.unwrap_or_else(|| vec![0.0; num_heads]);
             let dt_bias = vec_opt("linear_attn.dt_bias")?.unwrap_or_else(|| vec![0.0; num_heads]);
+            if a_log.len() < num_heads || dt_bias.len() < num_heads {
+                return Err(format!(
+                    "GDN A_log/dt_bias shorter than num_heads={num_heads}"
+                ));
+            }
             Some(CpuLinearAttn {
                 in_proj_qkv,
                 conv1d_w,
@@ -1972,18 +1993,43 @@ impl CpuLayer {
 
     /// Drops cached positions `>= len` (longest-common-prefix KV reuse).
     pub fn truncate(&mut self, len: usize, kv_dim: usize) {
-        self.k_cache.truncate(len * kv_dim);
-        self.v_cache.truncate(len * kv_dim);
+        let new_len = len.saturating_mul(kv_dim);
+        if self.zdr_strict {
+            if new_len < self.k_cache.len() {
+                self.k_cache[new_len..].fill(0);
+            }
+            if new_len < self.v_cache.len() {
+                self.v_cache[new_len..].fill(0);
+            }
+        }
+        self.k_cache.truncate(new_len);
+        self.v_cache.truncate(new_len);
         if self.turbo_seed != 0 && self.turbo_n_kv > 0 && self.turbo_padded_hd > 0 {
             self.truncate_turbo(len, self.turbo_n_kv, self.turbo_padded_hd);
         }
     }
 
     pub fn truncate_turbo(&mut self, len: usize, n_kv: usize, padded_hd: usize) {
-        self.k_turbo.truncate(len * n_kv * padded_hd);
-        self.v_turbo.truncate(len * n_kv * padded_hd);
-        self.k_turbo_scale.truncate(len * n_kv);
-        self.v_turbo_scale.truncate(len * n_kv);
+        let kv_len = len.saturating_mul(n_kv).saturating_mul(padded_hd);
+        let sc_len = len.saturating_mul(n_kv);
+        if self.zdr_strict {
+            if kv_len < self.k_turbo.len() {
+                self.k_turbo[kv_len..].fill(0);
+            }
+            if kv_len < self.v_turbo.len() {
+                self.v_turbo[kv_len..].fill(0);
+            }
+            if sc_len < self.k_turbo_scale.len() {
+                self.k_turbo_scale[sc_len..].fill(0.0);
+            }
+            if sc_len < self.v_turbo_scale.len() {
+                self.v_turbo_scale[sc_len..].fill(0.0);
+            }
+        }
+        self.k_turbo.truncate(kv_len);
+        self.v_turbo.truncate(kv_len);
+        self.k_turbo_scale.truncate(sc_len);
+        self.v_turbo_scale.truncate(sc_len);
     }
 
     pub fn clear(&mut self) {

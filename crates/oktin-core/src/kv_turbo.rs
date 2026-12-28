@@ -61,7 +61,11 @@ pub fn quantize_rotated_i8_into(rotated: &[f32], out_q: &mut Vec<i8>) -> f32 {
         .iter()
         .filter(|v| v.is_finite())
         .fold(0.0f32, |acc, &v| acc.max(v.abs()));
-    let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+    let scale = if max_abs < 1e-30 {
+        1.0
+    } else {
+        max_abs / 127.0
+    };
     let inv = 1.0 / scale;
     for &v in rotated {
         let q = if v.is_finite() {

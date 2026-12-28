@@ -406,9 +406,12 @@ impl VisionProjector {
             }
             return Err("vision projector dimension mismatch".to_string());
         }
-        let out_cap = n_patches
-            .checked_mul(self.lm_hidden)
-            .ok_or_else(|| "vision output size overflow".to_string())?;
+        let Some(out_cap) = n_patches.checked_mul(self.lm_hidden) else {
+            if zeroize {
+                oktin_protocol::zeroize_f32(&mut patches);
+            }
+            return Err("vision output size overflow".to_string());
+        };
         let mut out = Vec::with_capacity(out_cap);
         let mut vis = vec![0.0f32; self.vis_dim];
         for i in 0..n_patches {
