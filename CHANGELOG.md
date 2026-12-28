@@ -26,7 +26,7 @@ All notable changes to Oktin are documented here, separated into **Added** (new 
   - Used `saturating_mul` for `avail_ram_mb * 4` (`governor.rs`) and `base_ram * 92` (`lib.rs`) so unreadable `/proc/meminfo` (`u64::MAX`) no longer panics/aborts in containers or wraps in release builds.
 - **Release CI & Docs Hygiene (#67, #68, #70, #78):**
   - Added `timeout-minutes: 15` and `continue-on-error` for `macos-latest` in `.github/workflows/release-assets.yml` so stalled macOS runners never block Linux/Windows release assets.
-  - Aligned GitHub Actions updates via `dev`: `actions/labeler@v7`, `dtolnay/rust-toolchain@1.120`, and matched `actions/upload-artifact@v7` + `actions/download-artifact@v7`.
+  - Aligned GitHub Actions updates via `dev`: `actions/labeler@v7`, matched `actions/upload-artifact@v7` + `actions/download-artifact@v7`, and kept `dtolnay/rust-toolchain@1.101` pinned (reverted nonexistent `1.120`).
   - Added `contrib.rocks` ~72h CDN cache note in `README.md` and synced docs for ROCm dispatch/parity.
   - *SemVer note:* `Cargo.toml` crate version remains `0.1.4` because Cargo/SemVer requires three-component versions (`MAJOR.MINOR.PATCH`); `v0.1.4.1` is the patch release tag.
 
