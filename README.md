@@ -179,7 +179,7 @@ Every layer only depends on layers below it (enforced automatically by [`crates/
 | **CPU (SIMD + scalar)** | `oktin-core` | Implemented, tested, **hardware-validated** (`x86_64` AVX-512/AVX2); CI-compiled for `aarch64` with runtime NEON/dotprod dispatch, awaiting physical ARM64 receipt |
 | **NVIDIA CUDA** | `oktin-cuda` | Implemented, tested, **hardware-validated** (`RTX 3050 Laptop GPU`, `Q4_G64`, `k8v4`) |
 | **Vulkan 1.3** | `oktin-vulkan` | Implemented, compiled (`--features vulkan`), 18/18 FP64-free SPIR-V shaders validated (`glslangValidator`), live Vulkan 1.3 parity tested |
-| **AMD ROCm / HIP** | `oktin-rocm` | Implemented, compiled, Parity Oracle tested; partial hardware receipt (dual-GPU detection verified on R9700 `gfx1201` + RX 7800 XT `gfx1101`, ROCm 7.2.4, PR #49) |
+| **AMD ROCm / HIP** | `oktin-rocm` | Daemon `Q4_G64` dispatch (`rocm_loader.rs`), real AMD GPU banner detection, and 6-kernel live HIP `oktin parity --all-backends` wired (#65); partial hardware receipts (dual-GPU detection on R9700 `gfx1201` + RX 7800 XT `gfx1101`, ROCm 7.2.4, PR #49; raw HIP kernels on RX 9070 XT `gfx1201`, #53); live end-to-end daemon hardware verification pending (#54) |
 | **Apple Metal** | `oktin-metal` | Implemented, CI-compiled (`macos-latest`), Parity Oracle tested; awaiting Apple Silicon receipt |
 
 *Honesty note: non-NVIDIA backends remain CI-checked, awaiting hardware receipts.* Help verify your hardware by running [`scripts/verify_hardware.sh`](scripts/verify_hardware.sh) and submitting a [Benchmark Receipt](.github/ISSUE_TEMPLATE/benchmark_receipt.yml).

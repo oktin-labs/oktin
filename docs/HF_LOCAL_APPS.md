@@ -3,7 +3,7 @@
 Submitted upstream entry for [`huggingface/huggingface.js`](https://github.com/huggingface/huggingface.js) at `packages/tasks/src/local-apps.ts` so SafeTensors model pages on Hugging Face can surface Oktin directly.
 
 - **Upstream PR:** https://github.com/huggingface/huggingface.js/pull/3133 (`alifakbxr:feat/add-oktin-local-app` → `huggingface:main`)
-- **Status:** Open, awaiting upstream review. Non-NVIDIA backends remain *CI-checked, awaiting hardware receipts* (except partial ROCm/HIP dual-GPU detection receipt on R9700 + RX 7800 XT, PR #49).
+- **Status:** Open, awaiting upstream review. Non-NVIDIA backends remain *CI-checked, awaiting hardware receipts* (except partial ROCm/HIP receipts: dual-GPU detection on R9700 + RX 7800 XT, PR #49, and raw HIP kernels on RX 9070 XT, #53; daemon `Q4_G64` ROCm dispatch & 6-kernel live HIP parity are wired in #65, awaiting live hardware verification in #54).
 
 ## Highlights
 

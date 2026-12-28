@@ -2,6 +2,16 @@
 
 All notable changes to Oktin are documented here, separated into **Added** (new features) and **Fixed** (bug fixes, security hardening, thermal/stability fixes, and cleanup).
 
+## [Unreleased]
+
+### Added
+
+- **ROCm Daemon Dispatch & Live HIP Parity (`oktin-rocm`, `oktin-daemon`, #65):**
+  - Added `crates/oktin-daemon/src/rocm_loader.rs` (`#[cfg(feature = "rocm")]`) to pack SafeTensors weights into the `Q4_G64` layout expected by `backends/rocm/q4_gemv.hip` and load `RocmTransformerModel` into `state.backend_engine`; `dispatch.rs` calls `be.trim()` before `be.prefill(token_ids)`.
+  - Bound `oktin_hip_swiglu_silu_mul`, `oktin_hip_add_inplace_f32`, `oktin_hip_argmax_sample`, and `oktin_hip_rep_penalty` in `crates/oktin-rocm/src/lib.rs`, and added `run_live_hip_parity()` (6 live HIP kernels vs CPU reference, tolerance `1e-4`), invoked by `oktin parity --all-backends` on `--features rocm` builds.
+  - Added `detect_active_gpu_banner()` in `crates/oktin-daemon/src/main.rs` (CUDA then ROCm) to report the real active AMD GPU and free VRAM in the startup banner, removed the obsolete `rocm_dispatch_unwired` warning, and added an explicit `gpu_fallback_to_cpu` warning if `--device gpu` falls back with no GPU engine loaded.
+  - *Honesty note:* verified via `cargo fmt`, `cargo clippy` (default & `--features cuda,nvrtc`), and `cargo test --locked --workspace` on an RTX 3050 host; live AMD `--features rocm` daemon verification is pending on Issue #54 (`@mhndayesh`, RX 9070 XT `gfx1201`).
+
 ## [0.1.4] - 2026-12-28
 
 ### Added

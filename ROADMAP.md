@@ -14,7 +14,7 @@ Oktin is a **pure headless Rust LLM inference engine** (CLI + `oktin-engine` SDK
 |---|---|---|
 | CPU (`x86_64` AVX2/AVX-512) | **Hardware-validated** | Linux & Windows tested |
 | NVIDIA CUDA / NVRTC | **Hardware-validated** | `sm_50` (Maxwell) through `sm_89` (Ada); `oktin_dp4a` portable fallback for `< sm_61` |
-| AMD ROCm / HIP | **Partial hardware receipt** | Dual-GPU device detection verified (`R9700 gfx1201` + `RX 7800 XT gfx1101`, ROCm 7.2.4, PR #49); full inference & Windows HIP SDK pending |
+| AMD ROCm / HIP | **Partial hardware receipt** | Daemon `Q4_G64` dispatch (`rocm_loader.rs`), GPU banner detection, and 6-kernel live HIP `parity --all-backends` wired (#65); dual-GPU detection verified (`R9700 gfx1201` + `RX 7800 XT gfx1101`, ROCm 7.2.4, PR #49) and raw HIP kernels on `RX 9070 XT` (#53); live end-to-end daemon & Windows HIP SDK verification pending (#54) |
 | Apple Silicon Metal | **CI-checked** | Awaiting hardware receipts |
 | Vulkan 1.3 | **CI-checked** | Awaiting hardware receipts |
 | CPU (`aarch64` NEON/dotprod) | **CI-checked** | Awaiting physical ARM64/SBC receipts |
