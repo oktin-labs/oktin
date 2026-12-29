@@ -89,15 +89,15 @@ pub(crate) fn cmd_doctor() {
             "[WARN] GPU Detected    : None (CPU-only mode)\n       Fix: verify GPU drivers with 'nvidia-smi' or continue with '--device cpu'."
         );
     }
-    if cuda_compiled {
-        println!("[✓] GPU Backend        : Compiled with --features cuda");
-    } else if gpu.available {
-        println!(
-            "[WARN] GPU Backend     : CPU-only build, but NVIDIA GPU was detected\n       Fix: cargo build --release -p oktin-daemon --features cuda"
-        );
-    } else {
-        println!("[i] GPU Backend        : CPU build (pass --features cuda on NVIDIA systems)");
-    }
+    println!(
+        "{}",
+        gpu_backend_status(
+            cuda_compiled,
+            oktin_rocm::is_compiled(),
+            gpu.available,
+            &gpu.compute_cap
+        )
+    );
     let unified = oktin_hw::backend::is_unified_memory_host();
     if unified {
         let ub = oktin_hw::backend::UnifiedMemoryBudget::compute(
@@ -140,6 +140,11 @@ pub(crate) fn cmd_doctor() {
         println!(
             "[✓] ROCm Preflight     : {} ({}; experimental HIP kernel)",
             rocm.device_name, rocm.gfx_arch
+        );
+    } else if is_amd_gpu(gpu.available, &gpu.compute_cap) {
+        println!(
+            "[✓] ROCm Preflight     : {} ({}; detected via HIP runtime)",
+            gpu.name, gpu.compute_cap
         );
     } else {
         println!("[i] ROCm Preflight     : Not detected (install rocminfo for AMD probe)");
@@ -214,6 +219,31 @@ fn gpu_info_with_rocm_fallback() -> CudaDeviceInfo {
             has_dp4a: false,
         },
         Err(_) => cuda,
+    }
+}
+
+fn is_amd_gpu(gpu_available: bool, compute_cap: &str) -> bool {
+    gpu_available && compute_cap.starts_with("gfx")
+}
+
+fn gpu_backend_status(
+    cuda_compiled: bool,
+    rocm_compiled: bool,
+    gpu_available: bool,
+    compute_cap: &str,
+) -> &'static str {
+    if cuda_compiled {
+        "[✓] GPU Backend        : Compiled with --features cuda"
+    } else if is_amd_gpu(gpu_available, compute_cap) {
+        if rocm_compiled {
+            "[✓] GPU Backend        : Compiled with --features rocm"
+        } else {
+            "[WARN] GPU Backend     : CPU-only build, but AMD GPU was detected\n       Fix: cargo build --release -p oktin-daemon --features rocm"
+        }
+    } else if gpu_available {
+        "[WARN] GPU Backend     : CPU-only build, but NVIDIA GPU was detected\n       Fix: cargo build --release -p oktin-daemon --features cuda"
+    } else {
+        "[i] GPU Backend        : CPU build (pass --features cuda on NVIDIA or --features rocm on AMD systems)"
     }
 }
 
@@ -406,5 +436,30 @@ mod tests {
             cpu_only,
             "oktin run <model> --device cpu --quant q4 --mode shared"
         );
+    }
+
+    #[test]
+    fn gpu_backend_status_distinguishes_amd_from_nvidia() {
+        let amd_rocm = gpu_backend_status(false, true, true, "gfx1201");
+        assert!(amd_rocm.contains("--features rocm") && amd_rocm.starts_with("[✓]"));
+
+        let amd_cpu_build = gpu_backend_status(false, false, true, "gfx1100");
+        assert!(amd_cpu_build.contains("AMD GPU") && amd_cpu_build.contains("--features rocm"));
+        assert!(!amd_cpu_build.contains("NVIDIA"));
+
+        let nvidia_cpu_build = gpu_backend_status(false, false, true, "8.6");
+        assert!(
+            nvidia_cpu_build.contains("NVIDIA GPU") && nvidia_cpu_build.contains("--features cuda")
+        );
+
+        assert!(gpu_backend_status(true, false, true, "8.6").contains("--features cuda"));
+        assert!(gpu_backend_status(false, false, false, "").starts_with("[i]"));
+    }
+
+    #[test]
+    fn is_amd_gpu_requires_gfx_arch_and_availability() {
+        assert!(is_amd_gpu(true, "gfx1201"));
+        assert!(!is_amd_gpu(false, "gfx1201"));
+        assert!(!is_amd_gpu(true, "8.6"));
     }
 }

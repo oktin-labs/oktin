@@ -2,6 +2,12 @@
 
 All notable changes to Oktin are documented here, separated into **Added** (new features) and **Fixed** (bug fixes, security hardening, thermal/stability fixes, and cleanup).
 
+## [Unreleased]
+
+### Fixed
+
+- **ROCm `doctor` text & Windows wheel SDK archiver (thanks `@mhndayesh`, #54):** `oktin doctor` no longer reports "NVIDIA GPU detected, use `--features cuda`" on AMD builds (it now distinguishes `gfx*` GPUs, reports `--features rocm`, and shows HIP-runtime detection in the ROCm line), and `crates/oktin-rocm/build.rs` also looks for `llvm-ar.exe` under `<root>\lib\llvm\bin\` (ROCm wheel SDK layout). Not yet verified on AMD hardware.
+
 ## [0.1.4.1] - 2026-12-29
 
 ### Added

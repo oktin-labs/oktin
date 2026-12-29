@@ -113,9 +113,14 @@ fn archive_static_lib(out_dir: &Path, obj_path: &Path, hip_root: Option<&Path>) 
         let ar = find_on_path("llvm-ar.exe")
             .or_else(|| find_on_path("ar.exe"))
             .or_else(|| {
-                hip_root
-                    .map(|r| r.join("bin").join("llvm-ar.exe"))
-                    .filter(|p| p.is_file())
+                hip_root.and_then(|r| {
+                    [
+                        r.join("bin").join("llvm-ar.exe"),
+                        r.join("lib").join("llvm").join("bin").join("llvm-ar.exe"),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                })
             })
             .expect("neither lib.exe nor llvm-ar.exe found to archive ROCm static lib");
         let status = Command::new(ar)
