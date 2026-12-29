@@ -62,6 +62,7 @@ fn cmd_up(args: &[String]) {
         not(any(feature = "cuda", feature = "rocm")),
         allow(unused_assignments)
     )]
+    #[cfg_attr(all(feature = "rocm", not(feature = "cuda")), allow(unused_mut))]
     let mut device_mode = match parse_flag_value(args, "--device") {
         Some(raw) => match oktin_daemon::normalize_device_label(&raw) {
             Some(_) => DeviceMode::parse(&raw),

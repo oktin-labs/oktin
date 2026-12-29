@@ -69,6 +69,11 @@ extern "C" int oktin_hip_memcpy_d2h(void* dst, const void* src, size_t bytes) {
     return (int)hipMemcpy(dst, src, bytes, hipMemcpyDeviceToHost);
 }
 
+extern "C" int oktin_hip_memcpy_d2d(void* dst, const void* src, size_t bytes) {
+    if (bytes == 0) return 0;
+    return (int)hipMemcpy(dst, src, bytes, hipMemcpyDeviceToDevice);
+}
+
 extern "C" int oktin_hip_synchronize() {
     return (int)hipDeviceSynchronize();
 }
@@ -124,11 +129,16 @@ extern "C" int oktin_hip_q4_g64_gemv(
     int in_dim
 ) {
     if (out_dim <= 0 || in_dim <= 0) return -1;
-    int dev = 0;
-    hipGetDevice(&dev);
-    int warp = 64;
-    hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev);
-    if (warp != 32 && warp != 64) warp = 64;
+    static int cached_warp = 0;
+    int warp = cached_warp;
+    if (warp != 32 && warp != 64) {
+        int dev = 0;
+        hipGetDevice(&dev);
+        warp = 64;
+        hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev);
+        if (warp != 32 && warp != 64) warp = 64;
+        cached_warp = warp;
+    }
     hipLaunchKernelGGL(
         kernel_q4_g64_gemv_hip,
         dim3((unsigned)out_dim),
@@ -166,11 +176,16 @@ extern "C" int oktin_hip_bf16_gemv(
     int in_dim
 ) {
     if (out_dim <= 0 || in_dim <= 0) return -1;
-    int dev = 0;
-    hipGetDevice(&dev);
-    int warp = 64;
-    hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev);
-    if (warp != 32 && warp != 64) warp = 64;
+    static int cached_warp = 0;
+    int warp = cached_warp;
+    if (warp != 32 && warp != 64) {
+        int dev = 0;
+        hipGetDevice(&dev);
+        warp = 64;
+        hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev);
+        if (warp != 32 && warp != 64) warp = 64;
+        cached_warp = warp;
+    }
     hipLaunchKernelGGL(
         kernel_bf16_gemv_hip,
         dim3((unsigned)out_dim),

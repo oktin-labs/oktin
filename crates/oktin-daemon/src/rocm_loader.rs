@@ -2,7 +2,9 @@
 
 use oktin_loader::{ModelFormatLoader, ModelMetadata, TensorDtype};
 #[cfg(feature = "rocm")]
-use oktin_rocm::{RocmResidentWeight, RocmTransformerLayer, RocmTransformerModel};
+use oktin_rocm::{
+    HipBuf, RocmDecodeScratch, RocmResidentWeight, RocmTransformerLayer, RocmTransformerModel,
+};
 
 /// Converts an IEEE-754 binary16 bit pattern to `f32` (handles subnormals, Inf, and NaN).
 #[cfg_attr(not(feature = "rocm"), allow(dead_code))]
@@ -182,6 +184,29 @@ fn load_opt_vec(loader: &dyn ModelFormatLoader, name: &str) -> Result<Option<Vec
 }
 
 #[cfg(feature = "rocm")]
+fn upload_vec_checked(vec: &[f32], expected_len: usize, name: &str) -> Result<HipBuf, String> {
+    if vec.len() != expected_len {
+        return Err(format!(
+            "tensor '{name}' dim mismatch: expected {expected_len}, got {}",
+            vec.len()
+        ));
+    }
+    HipBuf::upload_f32(vec).map_err(|e| format!("ROCm upload failed for '{name}': {e}"))
+}
+
+#[cfg(feature = "rocm")]
+fn upload_opt_vec_checked(
+    opt: Option<Vec<f32>>,
+    expected_len: usize,
+    name: &str,
+) -> Result<Option<HipBuf>, String> {
+    match opt {
+        Some(v) => Ok(Some(upload_vec_checked(&v, expected_len, name)?)),
+        None => Ok(None),
+    }
+}
+
+#[cfg(feature = "rocm")]
 pub fn load_rocm_model(loader: &dyn ModelFormatLoader) -> Result<RocmTransformerModel, String> {
     let meta = loader.metadata();
     let layer_prefix = if loader
@@ -204,7 +229,8 @@ pub fn load_rocm_model(loader: &dyn ModelFormatLoader) -> Result<RocmTransformer
         .map(|row| row.to_vec())
         .collect();
 
-    let final_norm = read_tensor_f32(loader, "model.norm.weight")?.0;
+    let final_norm_vec = read_tensor_f32(loader, "model.norm.weight")?.0;
+    let final_norm = upload_vec_checked(&final_norm_vec, hidden, "model.norm.weight")?;
     let lm_head_name = if loader
         .tensor_entries()
         .iter()
@@ -218,18 +244,47 @@ pub fn load_rocm_model(loader: &dyn ModelFormatLoader) -> Result<RocmTransformer
 
     let (layer_count, num_heads, num_kv_heads, head_dim, rms_eps, rope_theta) =
         resolve_rocm_dims(meta, hidden);
+    let q_dim = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
 
     let mut layers = Vec::with_capacity(layer_count);
+    let mut max_inter_dim = hidden;
     for i in 0..layer_count {
         let p = format!("{layer_prefix}{i}.");
-        let attn_norm = read_tensor_f32(loader, &format!("{p}input_layernorm.weight"))?.0;
-        let ffn_norm = read_tensor_f32(loader, &format!("{p}post_attention_layernorm.weight"))?.0;
-        let q_bias = load_opt_vec(loader, &format!("{p}self_attn.q_proj.bias"))?;
-        let k_bias = load_opt_vec(loader, &format!("{p}self_attn.k_proj.bias"))?;
-        let v_bias = load_opt_vec(loader, &format!("{p}self_attn.v_proj.bias"))?;
-        let o_bias = load_opt_vec(loader, &format!("{p}self_attn.o_proj.bias"))?;
-        let q_norm = load_opt_vec(loader, &format!("{p}self_attn.q_norm.weight"))?;
-        let k_norm = load_opt_vec(loader, &format!("{p}self_attn.k_norm.weight"))?;
+        let attn_norm_name = format!("{p}input_layernorm.weight");
+        let ffn_norm_name = format!("{p}post_attention_layernorm.weight");
+        let q_bias_name = format!("{p}self_attn.q_proj.bias");
+        let k_bias_name = format!("{p}self_attn.k_proj.bias");
+        let v_bias_name = format!("{p}self_attn.v_proj.bias");
+        let o_bias_name = format!("{p}self_attn.o_proj.bias");
+        let q_norm_name = format!("{p}self_attn.q_norm.weight");
+        let k_norm_name = format!("{p}self_attn.k_norm.weight");
+
+        let attn_norm = upload_vec_checked(
+            &read_tensor_f32(loader, &attn_norm_name)?.0,
+            hidden,
+            &attn_norm_name,
+        )?;
+        let ffn_norm = upload_vec_checked(
+            &read_tensor_f32(loader, &ffn_norm_name)?.0,
+            hidden,
+            &ffn_norm_name,
+        )?;
+        let q_bias =
+            upload_opt_vec_checked(load_opt_vec(loader, &q_bias_name)?, q_dim, &q_bias_name)?;
+        let k_bias =
+            upload_opt_vec_checked(load_opt_vec(loader, &k_bias_name)?, kv_dim, &k_bias_name)?;
+        let v_bias =
+            upload_opt_vec_checked(load_opt_vec(loader, &v_bias_name)?, kv_dim, &v_bias_name)?;
+        let o_bias =
+            upload_opt_vec_checked(load_opt_vec(loader, &o_bias_name)?, hidden, &o_bias_name)?;
+        let q_norm =
+            upload_opt_vec_checked(load_opt_vec(loader, &q_norm_name)?, head_dim, &q_norm_name)?;
+        let k_norm =
+            upload_opt_vec_checked(load_opt_vec(loader, &k_norm_name)?, head_dim, &k_norm_name)?;
+
+        let gate_w = quantize_and_upload_q4(loader, &format!("{p}mlp.gate_proj.weight"))?;
+        max_inter_dim = max_inter_dim.max(gate_w.out_dim);
         layers.push(RocmTransformerLayer {
             attn_norm,
             q_w: quantize_and_upload_q4(loader, &format!("{p}self_attn.q_proj.weight"))?,
@@ -243,11 +298,14 @@ pub fn load_rocm_model(loader: &dyn ModelFormatLoader) -> Result<RocmTransformer
             q_norm,
             k_norm,
             ffn_norm,
-            gate_w: quantize_and_upload_q4(loader, &format!("{p}mlp.gate_proj.weight"))?,
+            gate_w,
             up_w: quantize_and_upload_q4(loader, &format!("{p}mlp.up_proj.weight"))?,
             down_w: quantize_and_upload_q4(loader, &format!("{p}mlp.down_proj.weight"))?,
         });
     }
+
+    let scratch = RocmDecodeScratch::alloc(hidden, q_dim, kv_dim, max_inter_dim, lm_head.out_dim)
+        .map_err(|e| format!("ROCm scratch alloc failed: {e}"))?;
 
     Ok(RocmTransformerModel {
         embed_table,
@@ -259,8 +317,10 @@ pub fn load_rocm_model(loader: &dyn ModelFormatLoader) -> Result<RocmTransformer
         head_dim,
         rms_eps,
         rope_theta,
-        k_caches: Vec::new(),
-        v_caches: Vec::new(),
+        d_k_caches: Vec::new(),
+        d_v_caches: Vec::new(),
+        kv_cap: 0,
+        scratch,
         seq_pos: 0,
     })
 }

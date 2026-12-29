@@ -52,6 +52,7 @@ mod ffi {
         pub fn oktin_hip_free(dev_ptr: *mut c_void) -> i32;
         pub fn oktin_hip_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn oktin_hip_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        pub fn oktin_hip_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn oktin_hip_synchronize() -> i32;
         pub fn oktin_hip_q4_g64_gemv(
             d_weight_q4: *const u8,
@@ -68,6 +69,13 @@ mod ffi {
             hidden: i32,
             eps: f32,
         ) -> i32;
+        pub fn oktin_hip_rope_apply(
+            d_vec: *mut f32,
+            num_heads: i32,
+            head_dim: i32,
+            pos: i32,
+            theta: f32,
+        ) -> i32;
         pub fn oktin_hip_swiglu_silu_mul(
             d_gate: *const f32,
             d_up: *const f32,
@@ -75,6 +83,23 @@ mod ffi {
             n: i32,
         ) -> i32;
         pub fn oktin_hip_add_inplace_f32(d_a: *mut f32, d_b: *const f32, n: i32) -> i32;
+        pub fn oktin_hip_kv_append_f32(
+            d_cache: *mut f32,
+            d_src: *const f32,
+            pos: i32,
+            kv_dim: i32,
+        ) -> i32;
+        pub fn oktin_hip_gqa_attention_kv(
+            d_q: *const f32,
+            d_k_cache: *const f32,
+            d_v_cache: *const f32,
+            d_out_y: *mut f32,
+            num_heads: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            seq_len: i32,
+            scale: f32,
+        ) -> i32;
         pub fn oktin_hip_argmax_sample(d_logits: *const f32, n: i32, d_out_idx: *mut u32) -> i32;
         pub fn oktin_hip_rep_penalty(
             d_logits: *mut f32,
@@ -230,6 +255,45 @@ impl HipBuf {
         Ok(())
     }
 
+    pub fn upload_f32(data: &[f32]) -> Result<Self, RocmError> {
+        // SAFETY: f32 is plain-old-data with valid byte representation.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+        };
+        Self::upload_bytes(bytes)
+    }
+
+    pub fn copy_from_f32(&mut self, data: &[f32]) -> Result<(), RocmError> {
+        let byte_len = std::mem::size_of_val(data);
+        if byte_len > self.bytes {
+            return Err(RocmError::LoadError(format!(
+                "H2D copy overflow: {byte_len} > {}",
+                self.bytes
+            )));
+        }
+        let rc = unsafe {
+            ffi::oktin_hip_memcpy_h2d(self.ptr, data.as_ptr() as *const std::ffi::c_void, byte_len)
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        Ok(())
+    }
+
+    pub fn copy_from_device(&mut self, src: &HipBuf, bytes: usize) -> Result<(), RocmError> {
+        if bytes > self.bytes || bytes > src.bytes {
+            return Err(RocmError::LoadError(format!(
+                "D2D copy overflow: {bytes} bytes (src={}, dst={})",
+                src.bytes, self.bytes
+            )));
+        }
+        let rc = unsafe { ffi::oktin_hip_memcpy_d2d(self.ptr, src.ptr, bytes) };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        Ok(())
+    }
+
     pub fn as_ptr(&self) -> *mut std::ffi::c_void {
         self.ptr
     }
@@ -375,26 +439,114 @@ impl RocmResidentWeight {
         d_y.download_f32(&mut out)?;
         Ok(out)
     }
+    /// Launches `q4_g64_gemv` directly on VRAM buffers with zero alloc, H2D, D2H, or sync.
+    pub fn gemv_into(&self, d_x: &HipBuf, d_y: &HipBuf) -> Result<(), RocmError> {
+        let rc = unsafe {
+            ffi::oktin_hip_q4_g64_gemv(
+                self.d_packed.as_ptr() as *const u8,
+                self.d_scales.as_ptr() as *const f32,
+                d_x.as_ptr() as *const f32,
+                d_y.as_ptr() as *mut f32,
+                self.out_dim as i32,
+                self.in_dim as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        Ok(())
+    }
+}
+
+/// Pre-allocated VRAM decode scratch buffers reused across every token step.
+#[cfg(feature = "rocm")]
+pub struct RocmDecodeScratch {
+    pub d_h: HipBuf,
+    pub d_normed: HipBuf,
+    pub d_q: HipBuf,
+    pub d_k: HipBuf,
+    pub d_v: HipBuf,
+    pub d_attn: HipBuf,
+    pub d_o: HipBuf,
+    pub d_gate: HipBuf,
+    pub d_up: HipBuf,
+    pub d_swi: HipBuf,
+    pub d_logits: HipBuf,
+}
+
+#[cfg(feature = "rocm")]
+impl RocmDecodeScratch {
+    pub fn alloc(
+        hidden: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        inter_dim: usize,
+        vocab_size: usize,
+    ) -> Result<Self, RocmError> {
+        let b = |n: usize| n.max(1).saturating_mul(4);
+        Ok(Self {
+            d_h: HipBuf::alloc(b(hidden))?,
+            d_normed: HipBuf::alloc(b(hidden))?,
+            d_q: HipBuf::alloc(b(q_dim))?,
+            d_k: HipBuf::alloc(b(kv_dim))?,
+            d_v: HipBuf::alloc(b(kv_dim))?,
+            d_attn: HipBuf::alloc(b(q_dim))?,
+            d_o: HipBuf::alloc(b(hidden))?,
+            d_gate: HipBuf::alloc(b(inter_dim))?,
+            d_up: HipBuf::alloc(b(inter_dim))?,
+            d_swi: HipBuf::alloc(b(inter_dim))?,
+            d_logits: HipBuf::alloc(b(vocab_size))?,
+        })
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.d_h.bytes()
+            + self.d_normed.bytes()
+            + self.d_q.bytes()
+            + self.d_k.bytes()
+            + self.d_v.bytes()
+            + self.d_attn.bytes()
+            + self.d_o.bytes()
+            + self.d_gate.bytes()
+            + self.d_up.bytes()
+            + self.d_swi.bytes()
+            + self.d_logits.bytes()
+    }
 }
 
 /// Full transformer layer weights resident on AMD ROCm/HIP VRAM.
 #[cfg(feature = "rocm")]
 pub struct RocmTransformerLayer {
-    pub attn_norm: Vec<f32>,
+    pub attn_norm: HipBuf,
     pub q_w: RocmResidentWeight,
     pub k_w: RocmResidentWeight,
     pub v_w: RocmResidentWeight,
     pub o_w: RocmResidentWeight,
-    pub q_bias: Option<Vec<f32>>,
-    pub k_bias: Option<Vec<f32>>,
-    pub v_bias: Option<Vec<f32>>,
-    pub o_bias: Option<Vec<f32>>,
-    pub q_norm: Option<Vec<f32>>,
-    pub k_norm: Option<Vec<f32>>,
-    pub ffn_norm: Vec<f32>,
+    pub q_bias: Option<HipBuf>,
+    pub k_bias: Option<HipBuf>,
+    pub v_bias: Option<HipBuf>,
+    pub o_bias: Option<HipBuf>,
+    pub q_norm: Option<HipBuf>,
+    pub k_norm: Option<HipBuf>,
+    pub ffn_norm: HipBuf,
     pub gate_w: RocmResidentWeight,
     pub up_w: RocmResidentWeight,
     pub down_w: RocmResidentWeight,
+}
+
+#[cfg(feature = "rocm")]
+impl RocmTransformerLayer {
+    fn aux_bytes(&self) -> usize {
+        let opt_b = |b: &Option<HipBuf>| b.as_ref().map_or(0, HipBuf::bytes);
+        self.attn_norm.bytes()
+            + self.ffn_norm.bytes()
+            + opt_b(&self.q_bias)
+            + opt_b(&self.k_bias)
+            + opt_b(&self.v_bias)
+            + opt_b(&self.o_bias)
+            + opt_b(&self.q_norm)
+            + opt_b(&self.k_norm)
+    }
 }
 
 #[cfg_attr(not(feature = "rocm"), allow(dead_code))]
@@ -419,111 +571,287 @@ fn add_opt_bias(dst: &mut [f32], bias: Option<&[f32]>, name: &str) -> Result<(),
 pub struct RocmTransformerModel {
     pub embed_table: Vec<Vec<f32>>,
     pub layers: Vec<RocmTransformerLayer>,
-    pub final_norm: Vec<f32>,
+    pub final_norm: HipBuf,
     pub lm_head: RocmResidentWeight,
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub rms_eps: f32,
     pub rope_theta: f32,
-    pub k_caches: Vec<Vec<f32>>,
-    pub v_caches: Vec<Vec<f32>>,
+    pub d_k_caches: Vec<HipBuf>,
+    pub d_v_caches: Vec<HipBuf>,
+    pub kv_cap: usize,
+    pub scratch: RocmDecodeScratch,
     pub seq_pos: usize,
 }
 
 #[cfg(feature = "rocm")]
 impl RocmTransformerModel {
+    fn ensure_kv_capacity(&mut self, needed_seq: usize) -> Result<(), RocmError> {
+        if !self.d_k_caches.is_empty() && self.kv_cap >= needed_seq {
+            return Ok(());
+        }
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let new_cap = needed_seq.max(2048).next_power_of_two();
+        let new_bytes = new_cap
+            .checked_mul(kv_dim)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| RocmError::LoadError("ROCm KV cache size overflow".into()))?;
+        let copy_bytes = self
+            .seq_pos
+            .min(self.kv_cap)
+            .saturating_mul(kv_dim)
+            .saturating_mul(4);
+
+        let mut new_k = Vec::with_capacity(self.layers.len());
+        let mut new_v = Vec::with_capacity(self.layers.len());
+        for li in 0..self.layers.len() {
+            let mut dk = HipBuf::alloc(new_bytes)?;
+            let mut dv = HipBuf::alloc(new_bytes)?;
+            if copy_bytes > 0
+                && let (Some(old_k), Some(old_v)) =
+                    (self.d_k_caches.get(li), self.d_v_caches.get(li))
+            {
+                dk.copy_from_device(old_k, copy_bytes)?;
+                dv.copy_from_device(old_v, copy_bytes)?;
+            }
+            new_k.push(dk);
+            new_v.push(dv);
+        }
+        self.d_k_caches = new_k;
+        self.d_v_caches = new_v;
+        self.kv_cap = new_cap;
+        Ok(())
+    }
+
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Result<Vec<f32>, RocmError> {
-        let mut h = self
+        let seq_len = pos + 1;
+        self.ensure_kv_capacity(seq_len)?;
+        let embed_row = self
             .embed_table
             .get(token_id as usize)
-            .cloned()
             .ok_or_else(|| RocmError::LoadError(format!("token_id {token_id} OOB")))?;
+        let hidden = embed_row.len();
+        let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
-        let seq_len = pos + 1;
-        if self.k_caches.len() != self.layers.len() {
-            self.k_caches = vec![Vec::new(); self.layers.len()];
-            self.v_caches = vec![Vec::new(); self.layers.len()];
-        }
+        let attn_scale = 1.0f32 / (self.head_dim as f32).sqrt();
+
+        // Single H2D upload per token; zero per-op alloc/copy/sync inside the layer loop.
+        self.scratch.d_h.copy_from_f32(embed_row)?;
+
+        let check_rc = |rc: i32| {
+            if rc != 0 {
+                Err(RocmError::KernelError(rc))
+            } else {
+                Ok(())
+            }
+        };
+
         for (li, layer) in self.layers.iter().enumerate() {
-            let normed = rmsnorm_f32(&h, &layer.attn_norm, self.rms_eps)?;
-            let mut q = layer.q_w.gemv(&normed)?;
-            let mut k = layer.k_w.gemv(&normed)?;
-            let mut v = layer.v_w.gemv(&normed)?;
-            add_opt_bias(&mut q, layer.q_bias.as_deref(), "q_bias")?;
-            add_opt_bias(&mut k, layer.k_bias.as_deref(), "k_bias")?;
-            add_opt_bias(&mut v, layer.v_bias.as_deref(), "v_bias")?;
-            if k.len() != kv_dim || v.len() != kv_dim {
-                return Err(RocmError::LoadError("KV projection dim mismatch".into()));
-            }
-            if let Some(qn) = &layer.q_norm {
-                if qn.len() != self.head_dim {
-                    return Err(RocmError::LoadError("q_norm dim mismatch".into()));
-                }
-                for head in q.chunks_exact_mut(self.head_dim) {
-                    let normed_h = rmsnorm_f32(head, qn, self.rms_eps)?;
-                    head.copy_from_slice(&normed_h);
-                }
-            }
-            if let Some(kn) = &layer.k_norm {
-                if kn.len() != self.head_dim {
-                    return Err(RocmError::LoadError("k_norm dim mismatch".into()));
-                }
-                for head in k.chunks_exact_mut(self.head_dim) {
-                    let normed_h = rmsnorm_f32(head, kn, self.rms_eps)?;
-                    head.copy_from_slice(&normed_h);
-                }
-            }
-            oktin_backend::math::rope_apply(
-                &mut q,
-                self.num_heads,
-                self.head_dim,
-                pos,
-                self.rope_theta,
-            );
-            oktin_backend::math::rope_apply(
-                &mut k,
-                self.num_kv_heads,
-                self.head_dim,
-                pos,
-                self.rope_theta,
-            );
+            let inter_dim = layer.gate_w.out_dim;
 
-            let needed = seq_len * kv_dim;
-            if self.k_caches[li].len() < needed {
-                self.k_caches[li].resize(needed, 0.0);
-                self.v_caches[li].resize(needed, 0.0);
-            }
-            self.k_caches[li][pos * kv_dim..pos * kv_dim + kv_dim].copy_from_slice(&k);
-            self.v_caches[li][pos * kv_dim..pos * kv_dim + kv_dim].copy_from_slice(&v);
+            check_rc(unsafe {
+                ffi::oktin_hip_rmsnorm(
+                    self.scratch.d_h.as_ptr() as *const f32,
+                    layer.attn_norm.as_ptr() as *const f32,
+                    self.scratch.d_normed.as_ptr() as *mut f32,
+                    hidden as i32,
+                    self.rms_eps,
+                )
+            })?;
 
-            let attn = oktin_backend::math::gqa_attention(
-                &q,
-                &self.k_caches[li],
-                &self.v_caches[li],
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                seq_len,
-            );
-            let mut o_out = layer.o_w.gemv(&attn)?;
-            add_opt_bias(&mut o_out, layer.o_bias.as_deref(), "o_bias")?;
-            for (dst, d) in h.iter_mut().zip(o_out.iter()) {
-                *dst += *d;
+            layer
+                .q_w
+                .gemv_into(&self.scratch.d_normed, &self.scratch.d_q)?;
+            layer
+                .k_w
+                .gemv_into(&self.scratch.d_normed, &self.scratch.d_k)?;
+            layer
+                .v_w
+                .gemv_into(&self.scratch.d_normed, &self.scratch.d_v)?;
+
+            if let Some(ref b) = layer.q_bias {
+                check_rc(unsafe {
+                    ffi::oktin_hip_add_inplace_f32(
+                        self.scratch.d_q.as_ptr() as *mut f32,
+                        b.as_ptr() as *const f32,
+                        q_dim as i32,
+                    )
+                })?;
+            }
+            if let Some(ref b) = layer.k_bias {
+                check_rc(unsafe {
+                    ffi::oktin_hip_add_inplace_f32(
+                        self.scratch.d_k.as_ptr() as *mut f32,
+                        b.as_ptr() as *const f32,
+                        kv_dim as i32,
+                    )
+                })?;
+            }
+            if let Some(ref b) = layer.v_bias {
+                check_rc(unsafe {
+                    ffi::oktin_hip_add_inplace_f32(
+                        self.scratch.d_v.as_ptr() as *mut f32,
+                        b.as_ptr() as *const f32,
+                        kv_dim as i32,
+                    )
+                })?;
             }
 
-            let ffn_in = rmsnorm_f32(&h, &layer.ffn_norm, self.rms_eps)?;
-            let gate = layer.gate_w.gemv(&ffn_in)?;
-            let up = layer.up_w.gemv(&ffn_in)?;
-            let swi = oktin_backend::math::swiglu_mul(&gate, &up);
-            let down = layer.down_w.gemv(&swi)?;
-            for (dst, d) in h.iter_mut().zip(down.iter()) {
-                *dst += *d;
+            if let Some(ref qn) = layer.q_norm {
+                for h_idx in 0..self.num_heads {
+                    let off = h_idx * self.head_dim;
+                    check_rc(unsafe {
+                        let ptr = (self.scratch.d_q.as_ptr() as *mut f32).add(off);
+                        ffi::oktin_hip_rmsnorm(
+                            ptr as *const f32,
+                            qn.as_ptr() as *const f32,
+                            ptr,
+                            self.head_dim as i32,
+                            self.rms_eps,
+                        )
+                    })?;
+                }
             }
+            if let Some(ref kn) = layer.k_norm {
+                for h_idx in 0..self.num_kv_heads {
+                    let off = h_idx * self.head_dim;
+                    check_rc(unsafe {
+                        let ptr = (self.scratch.d_k.as_ptr() as *mut f32).add(off);
+                        ffi::oktin_hip_rmsnorm(
+                            ptr as *const f32,
+                            kn.as_ptr() as *const f32,
+                            ptr,
+                            self.head_dim as i32,
+                            self.rms_eps,
+                        )
+                    })?;
+                }
+            }
+
+            check_rc(unsafe {
+                ffi::oktin_hip_rope_apply(
+                    self.scratch.d_q.as_ptr() as *mut f32,
+                    self.num_heads as i32,
+                    self.head_dim as i32,
+                    pos as i32,
+                    self.rope_theta,
+                )
+            })?;
+            check_rc(unsafe {
+                ffi::oktin_hip_rope_apply(
+                    self.scratch.d_k.as_ptr() as *mut f32,
+                    self.num_kv_heads as i32,
+                    self.head_dim as i32,
+                    pos as i32,
+                    self.rope_theta,
+                )
+            })?;
+
+            check_rc(unsafe {
+                ffi::oktin_hip_kv_append_f32(
+                    self.d_k_caches[li].as_ptr() as *mut f32,
+                    self.scratch.d_k.as_ptr() as *const f32,
+                    pos as i32,
+                    kv_dim as i32,
+                )
+            })?;
+            check_rc(unsafe {
+                ffi::oktin_hip_kv_append_f32(
+                    self.d_v_caches[li].as_ptr() as *mut f32,
+                    self.scratch.d_v.as_ptr() as *const f32,
+                    pos as i32,
+                    kv_dim as i32,
+                )
+            })?;
+
+            check_rc(unsafe {
+                ffi::oktin_hip_gqa_attention_kv(
+                    self.scratch.d_q.as_ptr() as *const f32,
+                    self.d_k_caches[li].as_ptr() as *const f32,
+                    self.d_v_caches[li].as_ptr() as *const f32,
+                    self.scratch.d_attn.as_ptr() as *mut f32,
+                    self.num_heads as i32,
+                    self.num_kv_heads as i32,
+                    self.head_dim as i32,
+                    seq_len as i32,
+                    attn_scale,
+                )
+            })?;
+
+            layer
+                .o_w
+                .gemv_into(&self.scratch.d_attn, &self.scratch.d_o)?;
+            if let Some(ref b) = layer.o_bias {
+                check_rc(unsafe {
+                    ffi::oktin_hip_add_inplace_f32(
+                        self.scratch.d_o.as_ptr() as *mut f32,
+                        b.as_ptr() as *const f32,
+                        hidden as i32,
+                    )
+                })?;
+            }
+            check_rc(unsafe {
+                ffi::oktin_hip_add_inplace_f32(
+                    self.scratch.d_h.as_ptr() as *mut f32,
+                    self.scratch.d_o.as_ptr() as *const f32,
+                    hidden as i32,
+                )
+            })?;
+
+            check_rc(unsafe {
+                ffi::oktin_hip_rmsnorm(
+                    self.scratch.d_h.as_ptr() as *const f32,
+                    layer.ffn_norm.as_ptr() as *const f32,
+                    self.scratch.d_normed.as_ptr() as *mut f32,
+                    hidden as i32,
+                    self.rms_eps,
+                )
+            })?;
+            layer
+                .gate_w
+                .gemv_into(&self.scratch.d_normed, &self.scratch.d_gate)?;
+            layer
+                .up_w
+                .gemv_into(&self.scratch.d_normed, &self.scratch.d_up)?;
+            check_rc(unsafe {
+                ffi::oktin_hip_swiglu_silu_mul(
+                    self.scratch.d_gate.as_ptr() as *const f32,
+                    self.scratch.d_up.as_ptr() as *const f32,
+                    self.scratch.d_swi.as_ptr() as *mut f32,
+                    inter_dim as i32,
+                )
+            })?;
+            layer
+                .down_w
+                .gemv_into(&self.scratch.d_swi, &self.scratch.d_o)?;
+            check_rc(unsafe {
+                ffi::oktin_hip_add_inplace_f32(
+                    self.scratch.d_h.as_ptr() as *mut f32,
+                    self.scratch.d_o.as_ptr() as *const f32,
+                    hidden as i32,
+                )
+            })?;
         }
-        let final_h = rmsnorm_f32(&h, &self.final_norm, self.rms_eps)?;
+
+        check_rc(unsafe {
+            ffi::oktin_hip_rmsnorm(
+                self.scratch.d_h.as_ptr() as *const f32,
+                self.final_norm.as_ptr() as *const f32,
+                self.scratch.d_normed.as_ptr() as *mut f32,
+                hidden as i32,
+                self.rms_eps,
+            )
+        })?;
+        self.lm_head
+            .gemv_into(&self.scratch.d_normed, &self.scratch.d_logits)?;
+
+        // Single sync + single D2H logits download per token.
+        check_rc(unsafe { ffi::oktin_hip_synchronize() })?;
         self.seq_pos = seq_len;
-        self.lm_head.gemv(&final_h)
+        let mut logits = vec![0.0f32; self.lm_head.out_dim];
+        self.scratch.d_logits.download_f32(&mut logits)?;
+        Ok(logits)
     }
 }
 
@@ -554,34 +882,39 @@ impl oktin_backend::ComputeBackend for RocmTransformerModel {
     }
 
     fn kv_alloc(&mut self, seq_len: usize) -> Result<usize, oktin_protocol::EngineError> {
-        let kv_dim = self.num_kv_heads * self.head_dim;
-        let elems = seq_len * kv_dim;
-        self.k_caches = vec![vec![0.0; elems]; self.layers.len()];
-        self.v_caches = vec![vec![0.0; elems]; self.layers.len()];
-        Ok(self.layers.len() * elems * 8)
+        self.ensure_kv_capacity(seq_len.max(1))
+            .map_err(|e| oktin_protocol::EngineError::new("rocm", e.to_string()))?;
+        let total: usize = self
+            .d_k_caches
+            .iter()
+            .chain(self.d_v_caches.iter())
+            .map(HipBuf::bytes)
+            .sum();
+        Ok(total)
     }
 
     fn trim(&mut self) -> usize {
         let freed: usize = self
-            .k_caches
+            .d_k_caches
             .iter()
-            .chain(self.v_caches.iter())
-            .map(|v| v.capacity() * 4)
+            .chain(self.d_v_caches.iter())
+            .map(HipBuf::bytes)
             .sum();
-        self.k_caches.clear();
-        self.v_caches.clear();
+        self.d_k_caches.clear();
+        self.d_v_caches.clear();
+        self.kv_cap = 0;
         self.seq_pos = 0;
         freed
     }
 
     fn stats(&self) -> oktin_backend::BackendStats {
         let active_kv_bytes: u64 = self
-            .k_caches
+            .d_k_caches
             .iter()
-            .chain(self.v_caches.iter())
-            .map(|v| (v.len() * 4) as u64)
+            .chain(self.d_v_caches.iter())
+            .map(|v| v.bytes() as u64)
             .sum();
-        let weights_bytes: u64 = self
+        let mat_bytes: u64 = self
             .layers
             .iter()
             .flat_map(|l| {
@@ -592,9 +925,16 @@ impl oktin_backend::ComputeBackend for RocmTransformerModel {
             .chain(std::iter::once(&self.lm_head))
             .map(|w| (w.d_packed.bytes() + w.d_scales.bytes()) as u64)
             .sum();
+        let aux_bytes: u64 = self
+            .layers
+            .iter()
+            .map(|l| l.aux_bytes() as u64)
+            .sum::<u64>()
+            + self.final_norm.bytes() as u64
+            + self.scratch.total_bytes() as u64;
         oktin_backend::BackendStats {
             active_kv_bytes,
-            weights_bytes,
+            weights_bytes: mat_bytes + aux_bytes,
             gpu_layers: self.layers.len(),
             cpu_layers: 0,
         }
@@ -802,6 +1142,90 @@ pub fn run_live_hip_parity() -> Result<Vec<(&'static str, f32)>, RocmError> {
         }
         results.push(("rep_penalty", rep_err));
 
+        // 7. rope_apply
+        let num_heads = 2usize;
+        let head_dim = 8usize;
+        let pos = 3usize;
+        let theta = 10_000.0f32;
+        let rope_in: Vec<f32> = (0..(num_heads * head_dim))
+            .map(|i| (i as f32) * 0.1 - 0.5)
+            .collect();
+        let d_rope = HipBuf::upload_f32(&rope_in)?;
+        let rc = unsafe {
+            ffi::oktin_hip_rope_apply(
+                d_rope.as_ptr() as *mut f32,
+                num_heads as i32,
+                head_dim as i32,
+                pos as i32,
+                theta,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let sync = unsafe { ffi::oktin_hip_synchronize() };
+        if sync != 0 {
+            return Err(RocmError::KernelError(sync));
+        }
+        let mut gpu_rope = vec![0.0f32; rope_in.len()];
+        d_rope.download_f32(&mut gpu_rope)?;
+        let mut cpu_rope = rope_in.clone();
+        oktin_backend::math::rope_apply(&mut cpu_rope, num_heads, head_dim, pos, theta);
+        let rope_err = max_err(&gpu_rope, &cpu_rope);
+        if rope_err > 1e-4 {
+            return Err(RocmError::LoadError(format!(
+                "rope_apply parity failed: max_abs_err={rope_err:.3e}"
+            )));
+        }
+        results.push(("rope_apply", rope_err));
+
+        // 8. gqa_attention_kv
+        let kv_heads = 1usize;
+        let seq_len = 2usize;
+        let kv_dim = kv_heads * head_dim;
+        let k_vals: Vec<f32> = (0..(seq_len * kv_dim))
+            .map(|i| (i as f32) * 0.05 - 0.3)
+            .collect();
+        let v_vals: Vec<f32> = (0..(seq_len * kv_dim))
+            .map(|i| (i as f32) * 0.07 - 0.2)
+            .collect();
+        let d_q = HipBuf::upload_f32(&rope_in)?;
+        let d_k = HipBuf::upload_f32(&k_vals)?;
+        let d_v = HipBuf::upload_f32(&v_vals)?;
+        let d_attn = HipBuf::alloc(rope_in.len() * 4)?;
+        let rc = unsafe {
+            ffi::oktin_hip_gqa_attention_kv(
+                d_q.as_ptr() as *const f32,
+                d_k.as_ptr() as *const f32,
+                d_v.as_ptr() as *const f32,
+                d_attn.as_ptr() as *mut f32,
+                num_heads as i32,
+                kv_heads as i32,
+                head_dim as i32,
+                seq_len as i32,
+                1.0f32 / (head_dim as f32).sqrt(),
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let sync = unsafe { ffi::oktin_hip_synchronize() };
+        if sync != 0 {
+            return Err(RocmError::KernelError(sync));
+        }
+        let mut gpu_attn = vec![0.0f32; rope_in.len()];
+        d_attn.download_f32(&mut gpu_attn)?;
+        let cpu_attn = oktin_backend::math::gqa_attention(
+            &rope_in, &k_vals, &v_vals, num_heads, kv_heads, head_dim, seq_len,
+        );
+        let attn_err = max_err(&gpu_attn, &cpu_attn);
+        if attn_err > 1e-4 {
+            return Err(RocmError::LoadError(format!(
+                "gqa_attention_kv parity failed: max_abs_err={attn_err:.3e}"
+            )));
+        }
+        results.push(("gqa_attention_kv", attn_err));
+
         Ok(results)
     }
 }
@@ -879,6 +1303,7 @@ mod tests {
             "oktin_hip_rep_penalty",
             "oktin_hip_argmax_sample",
             "oktin_hip_device_info",
+            "oktin_hip_memcpy_d2d",
         ];
         for sym in required_symbols {
             assert!(
