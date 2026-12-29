@@ -7,6 +7,7 @@ All notable changes to Oktin are documented here, separated into **Added** (new 
 ### Fixed
 
 - **ROCm `doctor` text & Windows wheel SDK archiver (thanks `@mhndayesh`, #54):** `oktin doctor` no longer reports "NVIDIA GPU detected, use `--features cuda`" on AMD builds (it now distinguishes `gfx*` GPUs, reports `--features rocm`, and shows HIP-runtime detection in the ROCm line), and `crates/oktin-rocm/build.rs` also looks for `llvm-ar.exe` under `<root>\lib\llvm\bin\` (ROCm wheel SDK layout). Not yet verified on AMD hardware.
+- **ROCm `--features rocm` build, `cmd_up` GPU gate & Q/K/V/O attention bias (thanks `@mhndayesh`, #54):** Fixed 12 API-drift compile errors in `crates/oktin-daemon/src/rocm_loader.rs` (`TensorDtype`, `weights_slice()`, self-contained `f16_bits_to_f32()`, `Option<usize>` `head_dim`, `u32`→`usize` casts) and moved pure-Rust loader helpers out of `#![cfg(feature = "rocm")]` with unit tests so default CI guards against future drift; changed `cmd_up` in `crates/oktin-daemon/src/main.rs` from `not(feature = "cuda")` to `not(any(feature = "cuda", feature = "rocm"))` so `--features rocm` honors `--device gpu`/`auto`; and added optional `q_bias`/`k_bias`/`v_bias`/`o_bias` support in `RocmTransformerLayer` and `RocmTransformerModel::forward_token()` (needed for Qwen2-family models). Live AMD inference verification on RX 9070 XT is still pending on #54.
 
 ## [0.1.4.1] - 2026-12-29
 

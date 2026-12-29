@@ -385,12 +385,33 @@ pub struct RocmTransformerLayer {
     pub k_w: RocmResidentWeight,
     pub v_w: RocmResidentWeight,
     pub o_w: RocmResidentWeight,
+    pub q_bias: Option<Vec<f32>>,
+    pub k_bias: Option<Vec<f32>>,
+    pub v_bias: Option<Vec<f32>>,
+    pub o_bias: Option<Vec<f32>>,
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
     pub gate_w: RocmResidentWeight,
     pub up_w: RocmResidentWeight,
     pub down_w: RocmResidentWeight,
+}
+
+#[cfg_attr(not(feature = "rocm"), allow(dead_code))]
+fn add_opt_bias(dst: &mut [f32], bias: Option<&[f32]>, name: &str) -> Result<(), RocmError> {
+    if let Some(b) = bias {
+        if b.len() != dst.len() {
+            return Err(RocmError::LoadError(format!(
+                "{name} dim mismatch: expected {}, got {}",
+                dst.len(),
+                b.len()
+            )));
+        }
+        for (d, &v) in dst.iter_mut().zip(b.iter()) {
+            *d += v;
+        }
+    }
+    Ok(())
 }
 
 /// Full autoregressive transformer decoder on AMD ROCm/HIP implementing `ComputeBackend`.
@@ -428,7 +449,10 @@ impl RocmTransformerModel {
             let normed = rmsnorm_f32(&h, &layer.attn_norm, self.rms_eps)?;
             let mut q = layer.q_w.gemv(&normed)?;
             let mut k = layer.k_w.gemv(&normed)?;
-            let v = layer.v_w.gemv(&normed)?;
+            let mut v = layer.v_w.gemv(&normed)?;
+            add_opt_bias(&mut q, layer.q_bias.as_deref(), "q_bias")?;
+            add_opt_bias(&mut k, layer.k_bias.as_deref(), "k_bias")?;
+            add_opt_bias(&mut v, layer.v_bias.as_deref(), "v_bias")?;
             if k.len() != kv_dim || v.len() != kv_dim {
                 return Err(RocmError::LoadError("KV projection dim mismatch".into()));
             }
@@ -482,7 +506,8 @@ impl RocmTransformerModel {
                 self.head_dim,
                 seq_len,
             );
-            let o_out = layer.o_w.gemv(&attn)?;
+            let mut o_out = layer.o_w.gemv(&attn)?;
+            add_opt_bias(&mut o_out, layer.o_bias.as_deref(), "o_bias")?;
             for (dst, d) in h.iter_mut().zip(o_out.iter()) {
                 *dst += *d;
             }
@@ -861,5 +886,18 @@ mod tests {
                 "missing HIP kernel symbol '{sym}' in backends/rocm/q4_gemv.hip"
             );
         }
+    }
+
+    #[test]
+    fn test_add_opt_bias() {
+        let mut x = vec![1.0f32, -2.0, 3.5];
+        add_opt_bias(&mut x, None, "q_bias").unwrap();
+        assert_eq!(x, vec![1.0, -2.0, 3.5]);
+
+        add_opt_bias(&mut x, Some(&[0.5, 2.0, -1.5]), "q_bias").unwrap();
+        assert_eq!(x, vec![1.5, 0.0, 2.0]);
+
+        let err = add_opt_bias(&mut x, Some(&[1.0, 2.0]), "k_bias").unwrap_err();
+        assert!(err.to_string().contains("k_bias dim mismatch"));
     }
 }

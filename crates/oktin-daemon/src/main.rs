@@ -58,7 +58,10 @@ fn cmd_up(args: &[String]) {
         unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
     }
     let model_path = parse_flag_value(args, "--model").map(PathBuf::from);
-    #[cfg_attr(not(feature = "cuda"), allow(unused_assignments))]
+    #[cfg_attr(
+        not(any(feature = "cuda", feature = "rocm")),
+        allow(unused_assignments)
+    )]
     let mut device_mode = match parse_flag_value(args, "--device") {
         Some(raw) => match oktin_daemon::normalize_device_label(&raw) {
             Some(_) => DeviceMode::parse(&raw),
@@ -74,7 +77,7 @@ fn cmd_up(args: &[String]) {
         },
         None => DeviceMode::Cpu,
     };
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         device_mode = DeviceMode::Cpu;
     }
