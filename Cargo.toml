@@ -39,12 +39,9 @@ panic = "abort"
 strip = true
 
 [profile.release.package.oktin-core]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.oktin-quant]
-opt-level = 3
-
-[profile.release.package.oktin-backend]
 opt-level = 3
 
 [profile.release.package.oktin-cuda]
