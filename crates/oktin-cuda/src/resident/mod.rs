@@ -482,7 +482,7 @@ impl ResidentCudaEngine {
 
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
         let penalty_changed = (self.repetition_penalty - cfg.repeat_penalty).abs() > 1e-6;
-        let greedy_changed = !(self.sampling.temperature > 0.0) != !(cfg.temperature > 0.0);
+        let greedy_changed = (self.sampling.temperature > 0.0) != (cfg.temperature > 0.0);
         self.sampling = cfg;
         self.repetition_penalty = cfg.repeat_penalty;
         self.rng_state = cfg.seed;

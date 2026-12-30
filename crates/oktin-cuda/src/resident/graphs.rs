@@ -1048,7 +1048,8 @@ impl ResidentCudaEngine {
                         self.repetition_penalty,
                     ))?;
                 }
-                if !(self.sampling.temperature > 0.0) {
+                let use_sampling = self.sampling.temperature > 0.0;
+                if !use_sampling {
                     chk(oktin_argmax_fast(
                         self.d_logits.as_f32_ptr(),
                         cfg.vocab as i32,
@@ -1184,7 +1185,8 @@ impl ResidentCudaEngine {
                     self.repetition_penalty,
                 ))?;
             }
-            if !(self.sampling.temperature > 0.0) {
+            let use_sampling = self.sampling.temperature > 0.0;
+            if !use_sampling {
                 chk(oktin_argmax_fast(
                     self.d_logits.as_f32_ptr(),
                     cfg.vocab as i32,
