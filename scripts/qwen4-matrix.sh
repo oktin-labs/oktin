@@ -4,14 +4,14 @@ set -euo pipefail
 # untrusted data. This script never executes generated source.
 # Usage: bash scripts/qwen4-matrix.sh NEW_OUTPUT_DIR [LOOPBACK_PORT] [35|38]
 export LC_ALL=C
+source "$(dirname "$0")/qwen4-inputs.sh"
+digest_expected=$(matrix_digest "${3:-35}")
 mkdir -- "${1:?supply a fresh output directory}"
 cd -- "$1"
 url=http://127.0.0.1:${2:-18888}
 model=Qwen/Qwen4-35B-A3B
-digest_expected=df97a8daa9935dc1235d81ec298f5d32223c03e548f17181c08a895c95b5d68e
 if [[ ${3:-35} == 38 ]]; then
     model=Qwen/Qwen3.8-Flash-Next
-    digest_expected=a8715b5ae98c68e18eaf6f303874f36f9bea3113d30de15868146df5d9792d93
 fi
 cat > tasks.json <<'EOF'
 {
@@ -26,11 +26,11 @@ EOF
 awk 'BEGIN{for(i=0;i<9500;i++)printf " Shelf %d in section %d contains %d blue notebooks and %d yellow folders.\n",i,i%117,i*39%535,i*57%913}' >log.txt
 size=$(wc -c < log.txt)
 awk -v mid=$((size/3)) 'BEGIN{print "Read this log. Find the single ORBIT archive code."} {print;pos+=length($0)+1; if(!inserted && pos>mid){print "The only ORBIT archive code is XQT84P9K.";inserted=1}}' log.txt >full
-head -c 383087 full >head
+head -c 383087 full >./head
 if [[ ${3:-35} == 38 ]]; then
-    printf ' contains 99 blue notebooks and 433 ' >>head
+    printf ' contains 99 blue notebooks and 433 ' >>./head
 fi
-echo >>head
+echo >>./head
 : >names
 : >hashes
 request(){

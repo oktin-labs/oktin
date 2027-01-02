@@ -135,8 +135,33 @@ always compute the full vocabulary.
 
 Single-token 35B steps use CUDA graphs while every selected slot is in the
 dense window. The graph key includes slot order. Inputs and positions are
-updated on the execution stream before replay. Prefill and sparse decode
-use ordinary launches. Set `OKTIN_NO_CUDA_GRAPH=1` to disable replay.
+updated on the execution stream before replay. Set `OKTIN_NO_CUDA_GRAPH=1`
+to disable replay. The 2–4 slot decode path batches the history update and
+recurrence on both models. It keeps a separate state pointer for each slot.
+
+Additional opt-in settings for paired measurements follow. Restart with an
+empty cache after changing any setting. None of these settings by itself
+establishes parity with the archived Python worker.
+
+| Setting | Scope | Effect |
+|---|---|---|
+| `OKTIN_Q4_SPARSE_GRAPH=1` | 35B | Allow graph replay across sparse positions in the same 256-group bucket. Keys include the per-slot bounds. The device masks incomplete groups. |
+| `OKTIN_Q4_TILED=1` | 35B | Retain a tiled BF16 copy of the input and Z projections for up to eight rows. Adds about 1.72 GiB. |
+| `OKTIN_Q4_FP8_HC=1` | Both | Use block E4M3 for the down projection and injection. Round up-projection operands in MXFP8 groups of 32 before BF16 GEMM. |
+| `OKTIN_Q4_FP8_GDN_OUT=1` | 35B | Pack the GDN output projection into 128 × 128 E4M3 blocks with FP32 scales. QKVZ stays BF16. |
+| `OKTIN_Q4_GDN_BF16_QK=1` | Both | Round the normalized Q and K operands to BF16 during prefill of 128 or more positions. State remains FP32. |
+| `OKTIN_Q4_COMPACT_QSA=1` | Both | Diagnostic online softmax on sparse prefill of at least 512 rows. Rounds unnormalized tile weights and uses FP32 sigmoid for the output gate. This changes rounding and has regressed parallel quality on Thor in a combined profile. |
+
+The sparse index, compact attention and block-FP8 GPU checks can be run
+independently of the checkpoints.
+
+```sh
+cd crates/oktin-cuda
+nvcc -O3 --use_fast_math -std=c++17 -arch=sm_121 tests/sparse_graph.cu -o check-index
+nvcc -O3 --use_fast_math -std=c++17 -arch=sm_121 tests/compact_qsa.cu kernels/qwen4_qsa.cu -o check-attn
+nvcc -O3 --use_fast_math -std=c++17 -arch=sm_121 tests/qwen4_fp8.cu -o check-fp8
+./check-index && ./check-attn && ./check-fp8
+```
 
 Run the following test on an idle GPU with the checkpoint available.
 It compares the greedy path with full-vocabulary selection after restoring
@@ -175,6 +200,33 @@ matrix, evaluate the four programs from `answers.jsonl` in isolated,
 network-free sandboxes using the original 100 cases per task (seed 74113).
 Do not execute the generated code on the host. A short-prompt or
 reasoning-enabled run is a different benchmark.
+
+### Matrix release check
+
+Have the grading harness record the SHA-256 of the exact `answers.jsonl`
+it consumes and the canonical fixture digest before evaluation. Write
+these as the first JSON line of the score file. Follow with four lines of
+the form `["paint",2,[0,7]]` (task, count, sorted zero-based passed case IDs).
+The checker verifies this binding, but still trusts the sandbox grader.
+It never executes model output.
+
+```json
+{"answers_sha256":"<hex digest of answers.jsonl>","fixtures_sha256":"f02b661b3f8dce10403df648e37d7852d748f481c8ab1052fe1bade65c487dd3"}
+```
+
+```sh
+bash scripts/qwen4-gate.sh agx1 35 run-matrix scores.jsonl
+```
+
+Use `agx1` or `dgx1` and `35` or `38`. The last output is a Boolean.
+A nonzero exit means a failed check or invalid input. The quality score,
+six exact lookups, stable inventory responses, total time, median time
+for 384 generated tokens, cold inventory request and immediate repeat
+must pass together on the same run. The two inventory timings include
+128 output tokens. Baselines are the January 1 bench_long results from
+69ccce8b with the measured worker patches. Those runs were offline.
+The new series includes loopback HTTP. Keep the 1- and 4-client throughput
+check separate and require it before releasing a concurrent server.
 
 ## Offline comparison with a teacher
 
