@@ -827,6 +827,56 @@ pub enum HostWeight {
     },
 }
 
+// Indexed collection preserves the order expected by the down projection.
+fn map_ffn_rows(
+    up: &[f32],
+    width: usize,
+    prepare: impl Fn(usize, &[f32]) -> PreparedInput + Sync,
+) -> Vec<PreparedInput> {
+    let rows = up.len() / width;
+    let workers = cpu_threads();
+    if up.len() >= 64 * 1024 && rows >= 8 && workers > 1 {
+        run_in_cpu_pool(|| {
+            up.par_chunks_exact(width)
+                .enumerate()
+                .with_min_len((rows / workers).max(1))
+                .map(|(i, row)| prepare(i, row))
+                .collect()
+        })
+    } else {
+        up.chunks_exact(width)
+            .enumerate()
+            .map(|(i, row)| prepare(i, row))
+            .collect()
+    }
+}
+
+fn prepare_ffn_inputs(
+    gate: &[f32],
+    up: &[f32],
+    id: usize,
+    use_gelu: bool,
+    need_down_prep: bool,
+) -> Vec<PreparedInput> {
+    map_ffn_rows(up, id, |i, u| {
+        let g = &gate[i * id..(i + 1) * id];
+        PreparedInput::new_for(
+            g.iter()
+                .zip(u)
+                .map(|(&g, &u)| {
+                    let a = if use_gelu {
+                        gelu_tanh(g)
+                    } else {
+                        g / (1.0 + (-g).exp())
+                    };
+                    a * u
+                })
+                .collect(),
+            need_down_prep,
+        )
+    })
+}
+
 impl HostWeight {
     /// Builds a host weight from raw BF16 bytes, quantizing to `Q4_G64` when requested and possible.
     #[cold]
@@ -3566,25 +3616,7 @@ impl CpuLayer {
             let mut up = vec![0.0f32; t * id];
             self.gate_w.matmul(&post, &mut gate);
             self.up_w.matmul(&post, &mut up);
-            let act: Vec<PreparedInput> = gate
-                .chunks_exact(id)
-                .zip(up.chunks_exact(id))
-                .map(|(g, u)| {
-                    let v: Vec<f32> = g
-                        .iter()
-                        .zip(u)
-                        .map(|(&gv, &uv)| {
-                            let a = if cfg.use_gelu_tanh {
-                                gelu_tanh(gv)
-                            } else {
-                                gv / (1.0 + (-gv).exp())
-                            };
-                            a * uv
-                        })
-                        .collect();
-                    PreparedInput::new_for(v, need_down_prep)
-                })
-                .collect();
+            let act = prepare_ffn_inputs(&gate, &up, id, cfg.use_gelu_tanh, need_down_prep);
             let mut out = vec![0.0f32; t * h];
             self.down_w.matmul(&act, &mut out);
             if let Some(ref pfn) = self.post_ffn_norm {
@@ -4001,10 +4033,9 @@ impl CpuLayer {
                 }
             }
             let act = SensitiveInputs::new(
-                up[..t * id]
-                    .chunks_exact(id)
-                    .map(|u| PreparedInput::new_for(u.to_vec(), need_down_prep))
-                    .collect(),
+                map_ffn_rows(&up[..t * id], id, |_, u| {
+                    PreparedInput::new_for(u.to_vec(), need_down_prep)
+                }),
                 strict_paged,
             );
             self.down_w.matmul(&act, &mut proj);
@@ -4504,6 +4535,115 @@ mod v014_arch_tests {
             attn_head(None, &qh, &kc_nan, &vc, hd, seq, 0.25, 0.0, &mut a);
             attn_head(Some(tok), &qh, &kc_nan, &vc, hd, seq, 0.25, 0.0, &mut b);
             assert_eq!(a, b, "seq={seq} zero/all-nan mismatch");
+        }
+    }
+
+    #[test]
+    fn ffn_preparation_preserves_token_order_and_packing() {
+        let id = 4096;
+        for (rows, gelu, pack) in [(7, false, true), (16, true, false), (17, false, true)] {
+            let gate: Vec<_> = (0..rows * id)
+                .map(|i| (i % 257) as f32 * 0.037 - 5.)
+                .collect();
+            let up: Vec<_> = gate.iter().copied().rev().collect();
+            let prepared = prepare_ffn_inputs(&gate, &up, id, gelu, pack);
+            assert_eq!(prepared.len(), rows);
+            for (j, row) in prepared.iter().enumerate() {
+                let expected = PreparedInput::new_for(
+                    (j * id..(j + 1) * id)
+                        .map(|i| {
+                            let g = gate[i];
+                            let a = if gelu {
+                                gelu_tanh(g)
+                            } else {
+                                g / (1. + (-g).exp())
+                            };
+                            a * up[i]
+                        })
+                        .collect(),
+                    pack,
+                );
+                assert_eq!(row.x, expected.x);
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                {
+                    assert_eq!(row.prep.q8_eo, expected.prep.q8_eo);
+                    assert_eq!(row.prep.q8_scales, expected.prep.q8_scales);
+                }
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(row.prep.q8_bias, expected.prep.q8_bias);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnni_prefill_keeps_all_lanes_and_token_scales_distinct() {
+        if !has_avx512_vnni() {
+            return;
+        }
+        let (id, od) = (3 * Q4_GROUP_SIZE, 132);
+        let raw: Vec<_> = (0..id * od)
+            .flat_map(|i| f32_to_bf16_bits(((i * 13 % 41) as f32 - 20.) / 32.).to_le_bytes())
+            .collect();
+        let mut w = HostWeight::from_bf16(&raw, od, id, true);
+        w.repack_q4_4row_tiles();
+        // Sweep every source byte, with a different magnitude and sign
+        // per token and group. A misplaced quarter changes the output.
+        let xs: Vec<_> = (0..Q4_GROUP_SIZE)
+            .map(|j| {
+                let mut x = vec![0.; id];
+                for (g, group) in x.as_chunks_mut::<Q4_GROUP_SIZE>().0.iter_mut().enumerate() {
+                    let sign = if (j + g) % 2 == 0 { 1. } else { -1. };
+                    group[(j + 17 * g) % Q4_GROUP_SIZE] = sign * (j + 1) as f32 / (g + 1) as f32;
+                }
+                PreparedInput::new(x)
+            })
+            .collect();
+        let mut actual = vec![f32::NAN; od * xs.len()];
+        w.matmul(&xs, &mut actual);
+        for (token, row) in xs.iter().zip(actual.chunks_exact(od)) {
+            for (r, value) in row.iter().enumerate() {
+                assert_eq!(value.to_bits(), w.dot_row(r, token.as_ref()).to_bits());
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnni_blocks_cover_row_and_token_tails() {
+        if !has_avx512_vnni() {
+            return;
+        }
+        let (id, od) = (2048, 2051);
+        let raw: Vec<_> = (0..id * od)
+            .flat_map(|i| f32_to_bf16_bits((i % 31) as f32 / 32.0 - 0.5).to_le_bytes())
+            .collect();
+        let xs: Vec<_> = (0..9)
+            .map(|j| {
+                PreparedInput::new(
+                    (0..id)
+                        .map(|i| ((i + j * 7) % 37) as f32 / 32.0 - 0.5)
+                        .collect(),
+                )
+            })
+            .collect();
+        for width in [1, 4, 16] {
+            let mut w = HostWeight::from_bf16(&raw, od, id, true);
+            let HostWeight::Q4(m) = &mut w else {
+                panic!("expected Q4")
+            };
+            match width {
+                4 => m.repack_4row_tiles(),
+                16 => m.repack_16row_tiles(),
+                _ => {}
+            }
+            let mut out = vec![f32::NAN; od * xs.len()];
+            w.matmul(&xs, &mut out);
+            for (x, row) in xs.iter().zip(out.chunks_exact(od)) {
+                for (r, &actual) in row.iter().enumerate() {
+                    assert!((actual - w.dot_row(r, x.as_ref())).abs() < 1e-4);
+                }
+            }
         }
     }
 

@@ -983,6 +983,17 @@ impl CpuResidentEngine {
         if tokens.is_empty() {
             return 0;
         }
+        // Stay in the existing pool across projections and attention. Nested
+        // operations still consult the elastic worker budget for task sizing.
+        run_in_cpu_pool(|| self.forward_tokens_inner(tokens, start_pos, compute_logits))
+    }
+
+    fn forward_tokens_inner(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_logits: bool,
+    ) -> u32 {
         let h = self.cfg.hidden;
         let embed_scale = if self.cfg.scale_embeddings {
             (h as f32).sqrt()
