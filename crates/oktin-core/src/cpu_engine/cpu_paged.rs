@@ -363,6 +363,82 @@ impl CpuPagedCache {
         Ok(())
     }
 
+    /// Serialize in logical-block, layer, K/V, token order. Only complete pages are reusable.
+    pub(super) fn export_blocks(&self, blocks: &[usize], out: &mut Vec<u8>) -> Result<(), String> {
+        for &id in blocks {
+            for layer in &self.layers {
+                let page = layer
+                    .pages
+                    .get(id)
+                    .and_then(Option::as_deref)
+                    .ok_or("KV page is not initialized")?;
+                if page.initialized.len() != self.block_size || !page.initialized.iter().all(|&v| v)
+                {
+                    return Err("KV page is not fully initialized".into());
+                }
+                for value in page.k.iter().chain(&page.v) {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocate every replacement first so malformed input or allocation failure cannot
+    /// overwrite an unrelated live sequence or partially replace the requested pages.
+    pub(super) fn import_blocks(
+        &mut self,
+        blocks: &[usize],
+        kv_dim: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let (chunks, remainder) = bytes.as_chunks::<2>();
+        let mut input = chunks.iter();
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(
+                blocks
+                    .len()
+                    .checked_mul(self.layers.len())
+                    .ok_or("KV size overflow")?,
+            )
+            .map_err(|_| "KV page allocation failed")?;
+        for &id in blocks {
+            for layer_idx in 0..self.layers.len() {
+                let mut page = CpuKvPage::new(self.block_size, kv_dim)?;
+                for value in page.k.iter_mut().chain(&mut page.v) {
+                    let raw = input.next().ok_or("invalid KV snapshot size")?;
+                    *value = u16::from_le_bytes([raw[0], raw[1]]);
+                }
+                page.initialized.fill(true);
+                pages.push((id, layer_idx, Box::new(page)));
+            }
+        }
+        if !remainder.is_empty() || input.next().is_some() {
+            return Err("invalid KV snapshot size".into());
+        }
+        if let Some(&max_id) = blocks.iter().max() {
+            for layer in &mut self.layers {
+                if max_id >= layer.pages.len() {
+                    layer
+                        .pages
+                        .try_reserve(max_id + 1 - layer.pages.len())
+                        .map_err(|_| "KV page table allocation failed")?;
+                }
+            }
+        }
+        for (id, layer_idx, page) in pages {
+            let layer = &mut self.layers[layer_idx];
+            if id >= layer.pages.len() {
+                layer.pages.resize_with(id + 1, || None);
+            }
+            layer.remove(id);
+            layer.live_bytes += page.bytes();
+            layer.pages[id] = Some(page);
+        }
+        Ok(())
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.layers.iter().map(|layer| layer.live_bytes).sum()
     }

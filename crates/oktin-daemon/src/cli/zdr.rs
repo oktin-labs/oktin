@@ -7,6 +7,9 @@ fn scan_kv_files(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let p = entry.path();
+        if p.is_symlink() {
+            continue;
+        }
         if p.is_dir() {
             scan_kv_files(&p, out);
         } else if p
@@ -54,6 +57,14 @@ pub fn cmd_zdr(args: &[String]) {
         }
     }
 
+    if let Some(root) = super::parse_flag_value(args, "--kv-cache-ssd") {
+        let dedicated = Path::new(&root).join("oktin-ssd-v1");
+        if !dedicated.is_symlink() {
+            scan_kv_files(&dedicated, &mut kv_files);
+        }
+        kv_files.sort();
+        kv_files.dedup();
+    }
     let mut purged = 0usize;
     if purge {
         for p in &kv_files {

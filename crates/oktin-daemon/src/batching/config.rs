@@ -62,7 +62,9 @@ impl BatchOptions {
                 }
                 "--socket" | "--model" | "--device" | "--quant" | "--kv-quant" | "--gpu-layers"
                 | "--mode" | "--memory-guard" | "--draft-model" | "--speculative"
-                | "--speculative-k" | "--zdr-mode" | "--devices" | "--gpu-split" => {
+                | "--speculative-k" | "--zdr-mode" | "--devices" | "--gpu-split"
+                | "--kv-cache-ssd" | "--kv-cache-scope" | "--kv-cache-ssd-mib"
+                | "--kv-cache-ram-mib" => {
                     if inline.is_none() {
                         iter.next();
                     }

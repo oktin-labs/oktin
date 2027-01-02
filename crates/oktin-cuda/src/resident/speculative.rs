@@ -612,6 +612,29 @@ impl ResidentCudaEngine {
         max_new_tokens: usize,
         eos_token_id: Option<u32>,
         draft_k: usize,
+        on_token: F,
+    ) -> Result<(usize, usize, usize, oktin_protocol::SpeculativeStats), CudaError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_speculative_stream_with_policy(
+            draft,
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            oktin_protocol::SpeculativeOptions::fixed(draft_k),
+            on_token,
+        )
+    }
+
+    /// Use measured per-round throughput to select lookahead when `adaptive` is true.
+    pub fn generate_speculative_stream_with_policy<F>(
+        &mut self,
+        draft: &mut Self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        options: oktin_protocol::SpeculativeOptions,
         mut on_token: F,
     ) -> Result<(usize, usize, usize, oktin_protocol::SpeculativeStats), CudaError>
     where
@@ -622,7 +645,10 @@ impl ResidentCudaEngine {
         }
         self.ensure_kv_allocated()?;
         draft.ensure_kv_allocated()?;
-        let k = draft_k.clamp(1, 8);
+        let k = options.draft_k.clamp(1, 8);
+        let mut policy = options
+            .adaptive
+            .then(|| oktin_protocol::AdaptiveSpeculation::new(k));
         let max_len = self.cfg.max_seq.min(draft.cfg.max_seq);
 
         // Always bind the target stream first; draft binds its own stream inside forward_token.
@@ -698,9 +724,29 @@ impl ResidentCudaEngine {
                 break;
             }
             let room = (max_new_tokens - emitted).min(max_len - cur_len - 1);
-            let round_k = k.min(room);
+            let round_k = policy.as_mut().map_or(k, |p| p.next_k()).min(room);
+            let started = policy.as_ref().map(|_| std::time::Instant::now());
             if round_k == 0 {
-                break;
+                // The draft can catch up from committed target tokens before the next probe.
+                self.cached_tokens.push(prev_tok);
+                let next_tok = self.forward_token(prev_tok, cur_len)?;
+                if let (Some(policy), Some(started)) = (&mut policy, started) {
+                    policy.record(
+                        0,
+                        0,
+                        0,
+                        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                }
+                if eos_token_id == Some(next_tok) {
+                    break;
+                }
+                emitted += 1;
+                if !on_token(next_tok) {
+                    break;
+                }
+                prev_tok = next_tok;
+                continue;
             }
 
             // Ensure draft has identical committed prefix before proposing.
@@ -735,6 +781,8 @@ impl ResidentCudaEngine {
             verify_input.push(prev_tok);
             verify_input.extend_from_slice(&draft_tokens);
             let preds = self.verify_tokens_batch_gpu(&verify_input, cur_len)?;
+            let elapsed =
+                started.map(|start| start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
 
             // 3) Exact greedy verification + rollback.
             stats.rounds += 1;
@@ -789,6 +837,9 @@ impl ResidentCudaEngine {
             self.truncate_kv(committed_end);
             draft.truncate_kv(committed_end);
             stats.emitted = emitted;
+            if !stop && let (Some(policy), Some(elapsed)) = (&mut policy, elapsed) {
+                policy.record(round_k, draft_tokens.len(), accepted, elapsed);
+            }
 
             if stop {
                 break;
@@ -811,6 +862,29 @@ impl ResidentCudaEngine {
         eos_token_id: Option<u32>,
         draft_k: usize,
         is_cancelled: &mut dyn FnMut() -> bool,
+        on_token: F,
+    ) -> Result<(usize, usize, usize, oktin_protocol::SpeculativeStats), CudaError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_ngram_speculative_stream_with_policy(
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            oktin_protocol::SpeculativeOptions::fixed(draft_k),
+            is_cancelled,
+            on_token,
+        )
+    }
+
+    /// Use measured per-round throughput to select lookahead when `adaptive` is true.
+    pub fn generate_ngram_speculative_stream_with_policy<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        options: oktin_protocol::SpeculativeOptions,
+        is_cancelled: &mut dyn FnMut() -> bool,
         mut on_token: F,
     ) -> Result<(usize, usize, usize, oktin_protocol::SpeculativeStats), CudaError>
     where
@@ -831,7 +905,10 @@ impl ResidentCudaEngine {
         }
         self.ensure_kv_allocated()?;
         let max_len = self.cfg.max_seq;
-        let k = draft_k.clamp(1, 8);
+        let k = options.draft_k.clamp(1, 8);
+        let mut policy = options
+            .adaptive
+            .then(|| oktin_protocol::AdaptiveSpeculation::new(k));
         unsafe {
             if !self.decode_stream.is_null() {
                 oktin_cuda_set_active_stream(self.decode_stream);
@@ -916,7 +993,8 @@ impl ResidentCudaEngine {
                 break;
             }
             let room = (max_new_tokens - emitted).min(max_len - cur_len - 1);
-            let round_k = k.min(room);
+            let round_k = policy.as_mut().map_or(k, |p| p.next_k()).min(room);
+            let started = policy.as_ref().map(|_| std::time::Instant::now());
             draft_tokens.clear();
             if !verify_oom && round_k > 0 && ema.should_draft() {
                 oktin_protocol::propose_ngram_draft(&hist, 5, 2, round_k, &mut draft_tokens);
@@ -925,6 +1003,14 @@ impl ResidentCudaEngine {
                 // Push `prev_tok` before forward_token so repetition_penalty includes it.
                 self.cached_tokens.push(prev_tok);
                 let next_tok = self.forward_token(prev_tok, cur_len)?;
+                if let (Some(policy), Some(started)) = (&mut policy, started) {
+                    policy.record(
+                        round_k,
+                        0,
+                        0,
+                        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                }
                 if eos_token_id == Some(next_tok) {
                     break;
                 }
@@ -963,6 +1049,8 @@ impl ResidentCudaEngine {
                 }
             }
             let preds = self.verify_tokens_batch_gpu(&verify_input, cur_len)?;
+            let elapsed =
+                started.map(|start| start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             stats.rounds += 1;
             stats.proposed += draft_tokens.len();
 
@@ -1014,6 +1102,9 @@ impl ResidentCudaEngine {
             }
             self.truncate_kv(committed_end);
             ema.record(accepted, draft_tokens.len());
+            if !stop && let (Some(policy), Some(elapsed)) = (&mut policy, elapsed) {
+                policy.record(round_k, draft_tokens.len(), accepted, elapsed);
+            }
             if stop {
                 break;
             }

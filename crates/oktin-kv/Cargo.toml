@@ -8,6 +8,10 @@ description = "Native shared, quantized (Q8/Q4), and tiered (HOT/WARM/COLD) KV C
 
 [dependencies]
 oktin-protocol = { path = "../oktin-protocol" }
+sha2 = "0.10.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

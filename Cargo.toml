@@ -42,7 +42,7 @@ strip = true
 opt-level = "s"
 
 [profile.release.package.oktin-quant]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.oktin-cuda]
 opt-level = "z"

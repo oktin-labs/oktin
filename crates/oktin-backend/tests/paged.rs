@@ -66,3 +66,23 @@ fn single_decode_row_is_valid_but_empty_batch_is_not() {
     batch.logits_rows.clear();
     assert!(batch.validate(1, 1).is_err());
 }
+
+#[test]
+fn shared_page_is_read_only_and_at_the_same_logical_position() {
+    let mut batch = PagedBatch {
+        block_size: 2,
+        tokens: vec![1, 2],
+        positions: vec![2, 2],
+        seq_indices: vec![0, 1],
+        block_tables: vec![vec![0, 1], vec![0, 2]],
+        logits_rows: vec![0, 1],
+    };
+    batch.validate(8, 4).unwrap();
+    batch.positions[1] = 1;
+    assert!(batch.validate(8, 4).is_err());
+    batch.positions[1] = 4;
+    batch.block_tables[1] = vec![2, 0, 3];
+    assert!(batch.validate(8, 4).is_err());
+    batch.block_tables[1] = vec![0, 0, 3];
+    assert!(batch.validate(8, 4).is_err());
+}

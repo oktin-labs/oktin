@@ -31,6 +31,11 @@ pub struct MoeExpertCache {
     step: u64,
     eam_scores: HashMap<ExpertKey, f32>,
     resident: HashMap<ExpertKey, CachedExpert>,
+    prewarm_bytes: usize,
+    history_allowed: bool,
+    route_counts: HashMap<ExpertKey, u64>,
+    #[cfg(test)]
+    pub(crate) last_prewarm_bytes: usize,
 }
 
 impl MoeExpertCache {
@@ -41,6 +46,11 @@ impl MoeExpertCache {
             step: 0,
             eam_scores: HashMap::new(),
             resident: HashMap::new(),
+            prewarm_bytes: 0,
+            history_allowed: true,
+            route_counts: HashMap::new(),
+            #[cfg(test)]
+            last_prewarm_bytes: 0,
         }
     }
 
@@ -66,11 +76,15 @@ impl MoeExpertCache {
         gate_weight: f32,
         trim_level: TrimLevel,
     ) -> Option<ExpertPrecision> {
-        if !self.is_moe {
+        if !self.is_moe || !self.history_allowed {
             return None;
         }
-        self.step += 1;
+        self.step = self.step.saturating_add(1);
         let key = ExpertKey { layer, expert_id };
+        if self.prewarm_bytes > 0 && trim_level == TrimLevel::L0Normal {
+            let count = self.route_counts.entry(key).or_default();
+            *count = count.saturating_add(1);
+        }
         let prev = self.eam_scores.get(&key).copied().unwrap_or(0.0);
         self.eam_scores.insert(key, prev * 0.9 + gate_weight);
 
@@ -113,10 +127,83 @@ impl MoeExpertCache {
             .collect()
     }
 
+    /// Configures the page-touch budget and whether request-derived history may
+    /// be retained. Disallowing history immediately clears all routing state.
+    pub(crate) fn configure_prewarm(&mut self, budget: usize, history_allowed: bool) {
+        self.history_allowed = history_allowed;
+        self.prewarm_bytes = if self.is_moe && history_allowed {
+            budget
+        } else {
+            0
+        };
+        if !history_allowed {
+            self.eam_scores.clear();
+            self.eam_scores.shrink_to_fit();
+            self.resident.clear();
+            self.resident.shrink_to_fit();
+            self.step = 0;
+        }
+        if self.prewarm_bytes == 0 {
+            self.route_counts.clear();
+            self.route_counts.shrink_to_fit();
+        }
+        #[cfg(test)]
+        {
+            self.last_prewarm_bytes = 0;
+        }
+    }
+
+    /// Most frequently routed experts, with deterministic tie breaking.
+    pub(crate) fn hot_experts(&self) -> Vec<ExpertKey> {
+        let mut counts: Vec<_> = self
+            .route_counts
+            .iter()
+            .map(|(&key, &count)| (key, count))
+            .collect();
+        counts.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.layer.cmp(&b.0.layer))
+                .then_with(|| a.0.expert_id.cmp(&b.0.expert_id))
+        });
+        counts.into_iter().map(|(key, _)| key).collect()
+    }
+
+    pub(crate) fn prewarm_configured(&self) -> bool {
+        self.prewarm_bytes > 0 && self.history_allowed
+    }
+
+    pub(crate) fn seed_frequency(&mut self, key: ExpertKey, count: u64) -> bool {
+        if !self.prewarm_configured() || count == 0 {
+            return false;
+        }
+        let current = self.route_counts.entry(key).or_default();
+        *current = current.saturating_add(count);
+        true
+    }
+
+    /// A trim event or insufficient RAM headroom disables prewarming for this step.
+    pub(crate) fn prewarm_budget(&self, trim: TrimLevel, available_mb: u64) -> usize {
+        let requested_mb = (self.prewarm_bytes as u64).div_ceil(1024 * 1024);
+        let required_mb = 1024u64.saturating_add(requested_mb.saturating_mul(2));
+        if !self.history_allowed
+            || trim != TrimLevel::L0Normal
+            || available_mb == u64::MAX
+            || available_mb < required_mb
+        {
+            0
+        } else {
+            self.prewarm_bytes
+        }
+    }
+
     /// Shrinks resident expert pool under OS memory pressure (`TrimLevel`).
     pub fn apply_trim(&mut self, trim_level: TrimLevel) -> usize {
         if !self.is_moe {
             return 0;
+        }
+        if trim_level >= TrimLevel::L2EvictColdKv {
+            self.route_counts.clear();
+            self.route_counts.shrink_to_fit();
         }
         let target_cap = match trim_level {
             TrimLevel::L0Normal | TrimLevel::L1ShrinkScratch => self.max_resident,
@@ -186,5 +273,52 @@ mod tests {
         let evicted = moe.apply_trim(TrimLevel::L4RejectNew);
         assert!(evicted >= 3);
         assert_eq!(moe.resident_count(), 1);
+    }
+
+    #[test]
+    fn prewarm_uses_opt_in_frequency_and_stops_under_pressure_or_zdr() {
+        let mut cache = MoeExpertCache::new(true, 8);
+        cache.record_activation(0, 0, 0.5, TrimLevel::L0Normal);
+        assert!(cache.hot_experts().is_empty());
+        assert_eq!(cache.prewarm_budget(TrimLevel::L0Normal, 8192), 0);
+
+        cache.configure_prewarm(1024 * 1024, true);
+        cache.record_activation(1, 3, 0.1, TrimLevel::L0Normal);
+        cache.record_activation(0, 2, 0.9, TrimLevel::L0Normal);
+        cache.record_activation(1, 3, 0.1, TrimLevel::L0Normal);
+        assert_eq!(
+            cache.hot_experts()[0],
+            ExpertKey {
+                layer: 1,
+                expert_id: 3
+            }
+        );
+        assert_eq!(cache.prewarm_budget(TrimLevel::L0Normal, 8192), 1024 * 1024);
+        assert_eq!(cache.prewarm_budget(TrimLevel::L1ShrinkScratch, 8192), 0);
+        assert_eq!(cache.prewarm_budget(TrimLevel::L0Normal, 512), 0);
+
+        cache.configure_prewarm(1024 * 1024, false);
+        assert!(cache.hot_experts().is_empty());
+        assert!(cache.eam_scores.is_empty());
+        assert_eq!(cache.resident_count(), 0);
+        cache.record_activation(0, 1, 1.0, TrimLevel::L0Normal);
+        assert!(cache.eam_scores.is_empty());
+        assert_eq!(cache.prewarm_budget(TrimLevel::L0Normal, 8192), 0);
+    }
+
+    #[test]
+    fn trim_levels_bound_residency_and_drop_prewarm_history() {
+        let mut cache = MoeExpertCache::new(true, 8);
+        cache.configure_prewarm(4096, true);
+        for id in 0..8 {
+            cache.record_activation(0, id, 0.5, TrimLevel::L0Normal);
+        }
+        assert_eq!(cache.apply_trim(TrimLevel::L1ShrinkScratch), 0);
+        assert_eq!(cache.apply_trim(TrimLevel::L2EvictColdKv), 2);
+        assert!(cache.hot_experts().is_empty());
+        assert_eq!(cache.apply_trim(TrimLevel::L3DowngradeOrUnload), 2);
+        assert_eq!(cache.apply_trim(TrimLevel::L4RejectNew), 2);
+        assert_eq!(cache.apply_trim(TrimLevel::L0Normal), 0);
+        assert_eq!(cache.resident_count(), 2);
     }
 }

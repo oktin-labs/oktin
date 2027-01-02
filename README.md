@@ -58,6 +58,7 @@ oktin parity --all-backends                  # 18-op accuracy & live backend par
 oktin zdr --check --json                     # verify strict zero data retention
 oktin inspect Qwen/Qwen3-1.7B --json         # header-only compat & RAM/VRAM estimate
 oktin bench --model qwen3-1.7b --device gpu --runs 2 --json
+oktin metrics --format json                 # host metrics + inference with --features inference-metrics
 echo "Hi" | oktin -q                         # quiet piped stdout for scripts/bots
 echo "Hi" | oktin --json-stream              # NDJSON stream (<think> / <tool_call> parsed)
 ```
@@ -67,12 +68,14 @@ echo "Hi" | oktin --json-stream              # NDJSON stream (<think> / <tool_ca
 Set `OKTIN_SPECULATIVE` for processes you start, or use `--speculative` to override it for one launch. The setting applies to `oktin serve` / `up`, daemons started by `run`, `bench` or piped input, and workers launched by `oktin-edge --worker-bin`. An already running daemon or external worker keeps its own settings.
 
 ```bash
-oktin serve --model "$MODEL" --speculative ngram
+oktin serve --model "$MODEL" --speculative ngram --speculative-adaptive
 oktin run "$MODEL" --speculative off
 oktin serve --device gpu --model "$MODEL" --speculative draft --draft-model "$DRAFT"
 ```
 
 The daemon supports `off`, greedy suffix `ngram`, and `draft` with a supplied draft model and CUDA execution. Explicit `off` suppresses both legacy n-gram settings and draft weight loading. Without either new setting, legacy `--speculative-ngram`, `OKTIN_SPECULATIVE_NGRAM=1` and `--draft-model` still apply. No draft is selected automatically.
+
+`--speculative-adaptive` is an optional per-request controller for CPU n-gram and CUDA n-gram or draft speculation. It measures single-token and speculative throughput, adjusts the lookahead up to `--speculative-k` (1–8), and temporarily bypasses slow drafts before retrying them. Timing excludes token-stream callbacks. Speculation remains exact greedy verification, and the flag has no effect when speculation is off. Fixed lookahead remains the default; results depend on the model, workload, and hardware.
 
 Edge passes the chosen mode to its child as `OKTIN_SPECULATIVE`. The worker determines which modes it implements, including `mtp` and `dflash2`. The standard daemon rejects those two modes at startup.
 
@@ -84,6 +87,8 @@ oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 ```
 
 Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `GET /v1/models/{id}`, `/tokenize`, `/detokenize`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify`, `/v1/audio/transcriptions`, `/v1/mode`, `/v1/trim`, `/health`, `/metrics`. *(Non-loopback bind requires an API key; Oktin only parses wire envelopes and never executes tools or agent loops.)*
+
+To enable the optional loop guard, add `"loop_guard": true` at the top level of an inference request. It stops four or more exact cycles of 1–16 generated token IDs spanning at least 32 tokens, and reports `loop_guard` as the finish reason (`incomplete_details.reason` for Responses). For chat or Messages history it also rejects three identical completed tool call/result pairs, or three alternating pairs, with HTTP 409 and error code `loop_guard`. It matches complete, single tool calls and their associated results exactly; a new user turn or a changed result clears the pattern. The guard is disabled by default and may stop intentional repetition when enabled. Direct UDS clients can opt in with `loop_guard=1` in `session.config`, setting `target_id` to the subsequent inference request ID.
 
 #### Model IDs and aliases
 

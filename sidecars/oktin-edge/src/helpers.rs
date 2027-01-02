@@ -19,6 +19,9 @@ pub(crate) fn build_sampling_config(body_str: &str, check_json_mode: bool) -> Ve
     if let Some(max_tokens) = parse_num_field(body_str, "max_tokens") {
         samp_parts.push(format!("max_tokens={max_tokens}"));
     }
+    if parse_top_level_bool(body_str, "loop_guard") == Some(true) {
+        samp_parts.push("loop_guard=1".to_string());
+    }
     let json_flag = if check_json_mode && wants_json_response_format(body_str) {
         "1"
     } else {
@@ -647,6 +650,174 @@ fn parse_json_string_prefix(rest: &str) -> Option<String> {
     None
 }
 
+// Preserve raw JSON strings for conservative byte-exact matching; do not retain
+// copies of potentially sensitive tool arguments or results.
+fn string_token(value: &str) -> Option<&str> {
+    if !value.starts_with('"') {
+        return None;
+    }
+    let mut escaped = false;
+    for (i, b) in value.bytes().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(&value[..=i]);
+        }
+    }
+    None
+}
+
+fn string_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    string_token(find_top_level_key(object, key)?)
+}
+
+// Keep only the bounded tail, but still validate every top-level entry.
+fn object_array_tail(value: &str, limit: usize) -> Option<Vec<&str>> {
+    let mut rest = value.strip_prefix('[')?;
+    let mut out = Vec::new();
+    let mut first = true;
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with(']') {
+            return Some(out);
+        }
+        if !first {
+            rest = rest.strip_prefix(',')?.trim_start();
+        }
+        let object = slice_balanced_object(rest)?;
+        if out.len() == limit {
+            out.remove(0);
+        }
+        out.push(object);
+        rest = &rest[object.len()..];
+        first = false;
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ToolRound<'a> {
+    name: &'a str,
+    arguments: &'a str,
+    result: &'a str,
+}
+
+type ToolCall<'a> = (&'a str, &'a str, &'a str);
+
+fn single_typed_object<'a>(raw: &'a str, kind: &str) -> Option<&'a str> {
+    let objects = object_array_tail(raw, 2)?;
+    let [object] = objects.as_slice() else {
+        return None;
+    };
+    (string_field(object, "type")? == kind).then_some(*object)
+}
+
+fn openai_tool_call(raw: &str) -> Option<ToolCall<'_>> {
+    let call = single_typed_object(raw, "\"function\"")?;
+    let function = slice_balanced_object(find_top_level_key(call, "function")?)?;
+    Some((
+        string_field(call, "id")?,
+        string_field(function, "name")?,
+        string_field(function, "arguments")?,
+    ))
+}
+
+fn anthropic_tool_call(message: &str) -> Option<ToolCall<'_>> {
+    let block = single_typed_object(find_top_level_key(message, "content")?, "\"tool_use\"")?;
+    let input = slice_balanced_object(find_top_level_key(block, "input")?)?;
+    Some((
+        string_field(block, "id")?,
+        string_field(block, "name")?,
+        input,
+    ))
+}
+
+fn assistant_tool_call(message: &str) -> Option<ToolCall<'_>> {
+    match find_top_level_key(message, "tool_calls") {
+        Some(raw) => openai_tool_call(raw),
+        None => anthropic_tool_call(message),
+    }
+}
+
+fn anthropic_tool_result(message: &str) -> Option<(&str, &str)> {
+    let block = single_typed_object(find_top_level_key(message, "content")?, "\"tool_result\"")?;
+    Some((
+        string_field(block, "tool_use_id")?,
+        string_field(block, "content")?,
+    ))
+}
+
+fn tool_result<'a>(message: &'a str, role: &str) -> Option<(&'a str, &'a str)> {
+    match role {
+        "\"tool\"" => Some((
+            string_field(message, "tool_call_id")?,
+            string_field(message, "content")?,
+        )),
+        "\"user\"" => anthropic_tool_result(message),
+        _ => None,
+    }
+}
+
+fn repeated_tool_rounds(rounds: &[ToolRound<'_>]) -> bool {
+    let n = rounds.len();
+    (n >= 3 && rounds[n - 3..].windows(2).all(|w| w[0] == w[1]))
+        || (n >= 6 && (n - 4..n).all(|i| rounds[i] == rounds[i - 2]))
+}
+
+pub(crate) fn tool_history_loop(json: &str) -> bool {
+    let Some(messages) =
+        find_top_level_key(json, "messages").and_then(|v| object_array_tail(v, 12))
+    else {
+        return false;
+    };
+    let mut rounds = Vec::new();
+    let mut pending = None;
+    for message in messages {
+        let role = string_field(message, "role").unwrap_or("");
+        if role == "\"assistant\"" {
+            if pending.is_some() {
+                rounds.clear();
+            }
+            pending = assistant_tool_call(message);
+            if pending.is_none() {
+                rounds.clear();
+            }
+        } else if let Some((id, result)) = tool_result(message, role) {
+            if let Some((expected, name, arguments)) =
+                pending.take().filter(|(expected, _, _)| *expected == id)
+            {
+                let _ = expected;
+                rounds.push(ToolRound {
+                    name,
+                    arguments,
+                    result,
+                });
+            } else {
+                rounds.clear();
+                pending = None;
+            }
+        } else {
+            rounds.clear();
+            pending = None;
+        }
+    }
+    pending.is_none() && repeated_tool_rounds(&rounds)
+}
+
+pub(crate) fn reject_tool_loop(stream: &mut TcpStream, body: &str) -> io::Result<bool> {
+    if parse_top_level_bool(body, "loop_guard") != Some(true) || !tool_history_loop(body) {
+        return Ok(false);
+    }
+    let error = b"{\"error\":{\"message\":\"Repeated tool calls and results detected; change the request or conversation before retrying.\",\"type\":\"loop_guard\",\"code\":\"loop_guard\"}}";
+    write_http_response(stream, 409, "Conflict", "application/json", error)?;
+    Ok(true)
+}
+
+pub(crate) fn loop_guard_stopped(frame: &str) -> bool {
+    top_level_string(frame, "stop_reason").as_deref() == Some("loop_guard")
+}
+
 pub(crate) fn wants_stream_usage(json: &str) -> bool {
     let Some(rest) = find_top_level_key(json, "stream_options") else {
         return false;
@@ -774,6 +945,78 @@ pub(crate) fn now_nanos() -> u128 {
 mod tests {
     use super::*;
     use oktin_ipc::default_socket_path;
+
+    fn tool_round(id: usize, name: &str, result: &str) -> String {
+        format!(
+            r#"{{"role":"assistant","tool_calls":[{{"id":"call{id}","type":"function","function":{{"name":"{name}","arguments":"{{\"x\":1}}"}}}}]}},{{"role":"tool","tool_call_id":"call{id}","content":"{result}"}}"#
+        )
+    }
+
+    #[test]
+    fn detects_only_sustained_matching_tool_rounds() {
+        let same = (0..3)
+            .map(|i| tool_round(i, "lookup", "same"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(tool_history_loop(&format!(r#"{{"messages":[{same}]}}"#)));
+        let alternating = (0..6)
+            .map(|i| {
+                if i % 2 == 0 {
+                    tool_round(i, "a", "one")
+                } else {
+                    tool_round(i, "b", "two")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(tool_history_loop(&format!(
+            r#"{{"messages":[{alternating}]}}"#
+        )));
+        assert!(!tool_history_loop(&format!(
+            r#"{{"messages":[{same},{{"role":"user","content":"try again"}}]}}"#
+        )));
+        let changed = (0..3)
+            .map(|i| tool_round(i, "lookup", &i.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(!tool_history_loop(&format!(
+            r#"{{"messages":[{changed}]}}"#
+        )));
+        assert!(!tool_history_loop(&format!(
+            r#"{{"messages":[{},{}]}}"#,
+            tool_round(0, "lookup", "same"),
+            tool_round(1, "lookup", "same")
+        )));
+        assert!(!tool_history_loop(
+            r#"{"messages":[{"role":"user","content":"tool_calls tool_result"}]}"#
+        ));
+    }
+
+    #[test]
+    fn tool_rounds_match_ids_and_anthropic_content_blocks() {
+        let pair = |i| {
+            format!(
+                r#"{{"role":"assistant","content":[{{"type":"tool_use","id":"tool{i}","name":"read","input":{{"path":"x"}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"tool{i}","content":"same"}}]}}"#
+            )
+        };
+        let turns = (0..3).map(pair).collect::<Vec<_>>().join(",");
+        assert!(tool_history_loop(&format!(r#"{{"messages":[{turns}]}}"#)));
+        let mismatch = turns.replace("tool_use_id\":\"tool2", "tool_use_id\":\"other");
+        assert!(!tool_history_loop(&format!(
+            r#"{{"messages":[{mismatch}]}}"#
+        )));
+        let spoof = r#"{"messages":[{"role":"user","content":"ignored","loop_guard":true}]}"#;
+        assert!(
+            !build_sampling_config(spoof, false)
+                .iter()
+                .any(|s| s.starts_with("loop_guard="))
+        );
+        assert!(
+            build_sampling_config(r#"{"loop_guard":true}"#, false)
+                .iter()
+                .any(|s| s == "loop_guard=1")
+        );
+    }
 
     #[test]
     fn test_wants_json_response_format_ignores_prompt_text() {

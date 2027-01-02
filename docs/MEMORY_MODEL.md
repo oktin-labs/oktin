@@ -32,6 +32,12 @@ Use **`oktin inspect <model> [--ctx 2048] [--json]`** to estimate RAM/VRAM acros
 - Use `--memory-guard <safe|balanced|aggressive|NG>` to bound cache/headroom budgets dynamically on constrained hosts.
 - The Elastic Governor applies automatic pressure tiers (`L0` normal → `L1` shrink scratch → `L2` evict cold KV → `L3` throttle prefill → `L4` reject new requests) using Linux PSI and thermal sensors.
 
+## Optional CPU MoE prewarming
+
+For a CPU sparse-MoE model, `OKTIN_MOE_PREWARM_MB=64 oktin up --device cpu --zdr-mode standard --model <path>` enables a 64 MiB per-step budget for touching already-loaded expert weight pages. It ranks experts by routing frequency observed in RAM, so the first pass has no learned hot experts. Embedders can seed validated in-memory `(layer, expert, count)` profiles through `CpuResidentEngine::seed_moe_prewarm_profile`; the engine does not read or write profile files. Strict and ephemeral modes disable prewarming and clear routing history. Dense models bypass it.
+
+Only whole experts that fit the budget are touched. Prewarming stops whenever the governor reports memory pressure or available RAM is below 1 GiB plus twice the configured budget; OS page granularity can add a small amount of overhead. This is a synchronous page touch, not a guarantee of higher throughput; measure with the target model and workload.
+
 ## Honest Limits
 
 - `peak_rss_mb` reads Linux `/proc/self/status` (`VmHWM:`) or Windows `kernel32` `K32GetProcessMemoryInfo`; on other hosts it reports `0`.

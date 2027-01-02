@@ -1,6 +1,8 @@
 pub mod block_hash;
 pub mod paged;
 pub mod radix;
+pub mod ssd;
+mod warm;
 
 use oktin_protocol::{fnv1a_64, fnv1a_64_update, zeroize_bytes, zeroize_f32};
 use std::collections::HashMap;

@@ -256,6 +256,11 @@ impl PagedKvAllocator {
         true
     }
 
+    /// Only the final owner may clear a physical page.
+    pub fn is_exclusive(&self, id: usize) -> bool {
+        self.blocks.get(id).is_some_and(|b| b.ref_count == 1)
+    }
+
     /// Releases every block referenced by `table` and resets the table to empty.
     pub fn deallocate(&mut self, table: &mut PagedBlockTable, strict_zdr: bool) {
         let block_ids = std::mem::take(&mut table.block_ids);

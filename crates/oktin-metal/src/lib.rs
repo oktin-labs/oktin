@@ -206,6 +206,15 @@ pub struct MetalTransformerModel {
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 impl MetalTransformerModel {
+    fn kv_geometry(&self) -> Result<oktin_backend::host_kv::KvGeometry, String> {
+        oktin_backend::host_kv::KvGeometry::new(
+            self.layers.len(),
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        )
+    }
+
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Result<Vec<f32>, MetalError> {
         let mut h = self
             .embed_table
@@ -293,6 +302,10 @@ impl oktin_backend::ComputeBackend for MetalTransformerModel {
         "metal"
     }
 
+    fn kv_transfer(&mut self) -> Option<&mut dyn oktin_backend::KvTransfer> {
+        Some(self)
+    }
+
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, oktin_protocol::EngineError> {
         let mut last = Vec::new();
         for &tok in tokens {
@@ -361,6 +374,63 @@ impl oktin_backend::ComputeBackend for MetalTransformerModel {
     }
 }
 
+// Metal dispatches wait for completion before returning, and these are the
+// host vectors read directly by attention, so there is no pending device copy.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl oktin_backend::KvTransfer for MetalTransformerModel {
+    fn kv_layout(&self) -> Result<String, String> {
+        let norms: String = self
+            .layers
+            .iter()
+            .map(|l| {
+                format!(
+                    "{}{}",
+                    u8::from(l.q_norm.is_some()),
+                    u8::from(l.k_norm.is_some())
+                )
+            })
+            .collect();
+        Ok(self.kv_geometry()?.layout(
+            "metal",
+            &format!(
+                "rope={:08x}:eps={:08x}:qk_norm={norms}",
+                self.rope_theta.to_bits(),
+                self.rms_eps.to_bits()
+            ),
+        ))
+    }
+
+    fn kv_block_bytes(&self, block_size: usize) -> Result<usize, String> {
+        self.kv_geometry()?.block_bytes(block_size)
+    }
+
+    fn export_kv(&mut self, block_size: usize, blocks: &[usize]) -> Result<Vec<u8>, String> {
+        self.kv_geometry()?.export_host(
+            block_size,
+            blocks,
+            self.seq_pos,
+            &self.k_caches,
+            &self.v_caches,
+            None,
+        )
+    }
+
+    fn import_kv(
+        &mut self,
+        block_size: usize,
+        blocks: &[usize],
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let (keys, values, position) = self
+            .kv_geometry()?
+            .import_host(block_size, blocks, bytes, None)?;
+        self.k_caches = keys;
+        self.v_caches = values;
+        self.seq_pos = position;
+        Ok(())
+    }
+}
+
 /// Returns honest compile/runtime status for `--device metal` diagnostics.
 pub fn backend_status_report() -> String {
     if !cfg!(target_os = "macos") {
@@ -382,6 +452,108 @@ pub fn backend_status_report() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn snapshot_model() -> MetalTransformerModel {
+        fn identity(out_dim: usize) -> MetalResidentWeight {
+            let mut packed = vec![0x88; out_dim * 32];
+            for i in 0..out_dim.min(64) {
+                let offset = i * 32 + i / 2;
+                packed[offset] = if i % 2 == 0 { 0x89 } else { 0x98 };
+            }
+            MetalResidentWeight::upload(packed, vec![1.0; out_dim], out_dim, 64)
+        }
+        let embed_table = (0..4)
+            .map(|i| {
+                let mut v = vec![0.1; 64];
+                v[i] = 1.0 + i as f32;
+                v
+            })
+            .collect();
+        let layer = MetalTransformerLayer {
+            attn_norm: vec![1.0; 64],
+            q_w: identity(64),
+            k_w: identity(64),
+            v_w: identity(64),
+            o_w: identity(64),
+            q_norm: None,
+            k_norm: None,
+            ffn_norm: vec![1.0; 64],
+            gate_w: identity(64),
+            up_w: identity(64),
+            down_w: identity(64),
+        };
+        MetalTransformerModel {
+            embed_table,
+            layers: vec![layer],
+            final_norm: vec![1.0; 64],
+            lm_head: identity(4),
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 64,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+            k_caches: vec![],
+            v_caches: vec![],
+            seq_pos: 0,
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_snapshot_preserves_prefix_and_rejects_bad_input() {
+        use oktin_backend::{ComputeBackend, KvTransfer};
+        let mut source = snapshot_model();
+        source.k_caches = vec![(0..128).map(|v| v as f32).collect()];
+        source.v_caches = vec![(0..128).map(|v| -(v as f32)).collect()];
+        source.seq_pos = 2;
+        let bytes = source.export_kv(2, &[0]).unwrap();
+        let mut target = snapshot_model();
+        target
+            .kv_transfer()
+            .unwrap()
+            .import_kv(2, &[0], &bytes)
+            .unwrap();
+        assert_eq!(target.seq_pos, 2);
+        assert_eq!(target.k_caches, source.k_caches);
+        assert_eq!(target.v_caches, source.v_caches);
+        assert!(
+            target
+                .import_kv(2, &[0], &bytes[..bytes.len() - 1])
+                .is_err()
+        );
+        assert_eq!(target.seq_pos, 2);
+        assert_eq!(target.k_caches, source.k_caches);
+        target.import_kv(2, &[], &[]).unwrap();
+        assert_eq!(target.seq_pos, 0);
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_restored_prefix_continues_prefill_and_decode() {
+        use oktin_backend::{ComputeBackend, KvTransfer};
+        if !available() {
+            return;
+        }
+        let mut uninterrupted = snapshot_model();
+        uninterrupted.prefill(&[0, 1]).unwrap();
+        let bytes = uninterrupted.export_kv(2, &[0]).unwrap();
+        let expected = uninterrupted.prefill(&[2]).unwrap();
+        let expected_decode = uninterrupted.decode_step(3, 3).unwrap();
+        let mut restored = snapshot_model();
+        restored.import_kv(2, &[0], &bytes).unwrap();
+        let actual = restored.prefill(&[2]).unwrap();
+        let actual_decode = restored.decode_step(3, 3).unwrap();
+        assert_eq!(restored.seq_pos, 4);
+        assert_eq!(expected.len(), actual.len());
+        for (a, b) in expected
+            .iter()
+            .zip(&actual)
+            .chain(expected_decode.iter().zip(&actual_decode))
+        {
+            assert!((a - b).abs() < 1e-5, "{a} != {b}");
+        }
+    }
 
     #[test]
     fn test_metal_feature_gate_honest_reporting() {

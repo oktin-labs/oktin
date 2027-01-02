@@ -587,6 +587,36 @@ pub struct RocmTransformerModel {
 
 #[cfg(feature = "rocm")]
 impl RocmTransformerModel {
+    fn kv_geometry(&self) -> Result<oktin_backend::host_kv::KvGeometry, String> {
+        let geometry = oktin_backend::host_kv::KvGeometry::new(
+            self.layers.len(),
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        )?;
+        let dimensions = [
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.num_kv_heads
+                .checked_mul(self.head_dim)
+                .ok_or("KV dimension overflow")?,
+        ];
+        if dimensions.iter().any(|&v| v > i32::MAX as usize) {
+            return Err("ROCm attention dimension exceeds kernel limit".into());
+        }
+        Ok(geometry)
+    }
+
+    fn synchronize_kv() -> Result<(), String> {
+        // SAFETY: this is a runtime synchronization for the current HIP device.
+        let rc = unsafe { ffi::oktin_hip_synchronize() };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc).to_string());
+        }
+        Ok(())
+    }
+
     fn ensure_kv_capacity(&mut self, needed_seq: usize) -> Result<(), RocmError> {
         if !self.d_k_caches.is_empty() && self.kv_cap >= needed_seq {
             return Ok(());
@@ -861,6 +891,10 @@ impl oktin_backend::ComputeBackend for RocmTransformerModel {
         "rocm"
     }
 
+    fn kv_transfer(&mut self) -> Option<&mut dyn oktin_backend::KvTransfer> {
+        Some(self)
+    }
+
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, oktin_protocol::EngineError> {
         let mut last = Vec::new();
         for &tok in tokens {
@@ -938,6 +972,131 @@ impl oktin_backend::ComputeBackend for RocmTransformerModel {
             gpu_layers: self.layers.len(),
             cpu_layers: 0,
         }
+    }
+}
+
+#[cfg(feature = "rocm")]
+impl oktin_backend::KvTransfer for RocmTransformerModel {
+    fn kv_layout(&self) -> Result<String, String> {
+        let variants: String = self
+            .layers
+            .iter()
+            .map(|l| {
+                format!(
+                    "{}{}{}{}{}{}",
+                    u8::from(l.q_norm.is_some()),
+                    u8::from(l.k_norm.is_some()),
+                    u8::from(l.q_bias.is_some()),
+                    u8::from(l.k_bias.is_some()),
+                    u8::from(l.v_bias.is_some()),
+                    u8::from(l.o_bias.is_some())
+                )
+            })
+            .collect();
+        Ok(self.kv_geometry()?.layout(
+            "rocm",
+            &format!(
+                "rope={:08x}:eps={:08x}:norm_bias={variants}",
+                self.rope_theta.to_bits(),
+                self.rms_eps.to_bits()
+            ),
+        ))
+    }
+
+    fn kv_block_bytes(&self, block_size: usize) -> Result<usize, String> {
+        let geometry = self.kv_geometry()?;
+        geometry.prefix_tokens(block_size, &[0], Some(i32::MAX as usize))?;
+        geometry.block_bytes(block_size)
+    }
+
+    fn export_kv(&mut self, block_size: usize, blocks: &[usize]) -> Result<Vec<u8>, String> {
+        let geometry = self.kv_geometry()?;
+        let tokens = geometry.prefix_tokens(block_size, blocks, Some(i32::MAX as usize))?;
+        if tokens > self.seq_pos || tokens > self.kv_cap {
+            return Err("KV prefix exceeds populated ROCm cache".into());
+        }
+        let bytes_per_cache = geometry
+            .cache_elems(tokens)?
+            .checked_mul(4)
+            .ok_or("KV cache size overflow")?;
+        if tokens > 0
+            && (self.d_k_caches.len() != self.layers.len()
+                || self.d_v_caches.len() != self.layers.len()
+                || self
+                    .d_k_caches
+                    .iter()
+                    .chain(&self.d_v_caches)
+                    .any(|v| v.bytes() < bytes_per_cache))
+        {
+            return Err("ROCm KV cache is incomplete for requested prefix".into());
+        }
+        Self::synchronize_kv()?;
+        let (mut keys, mut values) = geometry.empty_host_caches(tokens)?;
+        if tokens > 0 {
+            for i in 0..self.layers.len() {
+                self.d_k_caches[i]
+                    .download_f32(&mut keys[i])
+                    .map_err(|e| e.to_string())?;
+                self.d_v_caches[i]
+                    .download_f32(&mut values[i])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        geometry.export_host(
+            block_size,
+            blocks,
+            self.seq_pos,
+            &keys,
+            &values,
+            Some(i32::MAX as usize),
+        )
+    }
+
+    fn import_kv(
+        &mut self,
+        block_size: usize,
+        blocks: &[usize],
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let geometry = self.kv_geometry()?;
+        let (keys, values, tokens) =
+            geometry.import_host(block_size, blocks, bytes, Some(i32::MAX as usize))?;
+        Self::synchronize_kv()?;
+        // A failed device upload must never leave a partially overwritten prefix usable.
+        self.seq_pos = 0;
+        if tokens == 0 {
+            return Ok(());
+        }
+        tokens
+            .max(2048)
+            .checked_next_power_of_two()
+            .ok_or("ROCm KV capacity overflow")?;
+        self.ensure_kv_capacity(tokens).map_err(|e| e.to_string())?;
+        let bytes_per_cache = geometry
+            .cache_elems(tokens)?
+            .checked_mul(4)
+            .ok_or("KV cache size overflow")?;
+        if self.d_k_caches.len() != self.layers.len()
+            || self.d_v_caches.len() != self.layers.len()
+            || self
+                .d_k_caches
+                .iter()
+                .chain(&self.d_v_caches)
+                .any(|v| v.bytes() < bytes_per_cache)
+        {
+            return Err("ROCm KV allocation is incomplete".into());
+        }
+        for i in 0..self.layers.len() {
+            self.d_k_caches[i]
+                .copy_from_f32(&keys[i])
+                .map_err(|e| e.to_string())?;
+            self.d_v_caches[i]
+                .copy_from_f32(&values[i])
+                .map_err(|e| e.to_string())?;
+        }
+        Self::synchronize_kv()?;
+        self.seq_pos = tokens;
+        Ok(())
     }
 }
 

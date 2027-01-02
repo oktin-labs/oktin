@@ -253,6 +253,8 @@ pub struct ResidentCudaEngine {
     use_cuda_graph: bool,
     graph_buckets: graph_buckets::BatchedGraphBucketRegistry,
     pub cached_tokens: Vec<u32>,
+    // Valid contiguous KV length after an import, independent of token-history availability.
+    snapshot_prefix_len: Option<usize>,
     host_logits_scratch: Vec<f32>,
     host_hidden_scratch: Vec<f32>,
     recent_unique_scratch: Vec<u32>,
@@ -555,6 +557,7 @@ impl ResidentCudaEngine {
             paged_scratch: None,
             pipeline_bridge: None,
             cached_tokens: Vec::new(),
+            snapshot_prefix_len: None,
             host_logits_scratch: Vec::new(),
             host_hidden_scratch: Vec::new(),
             recent_unique_scratch: Vec::with_capacity(128),

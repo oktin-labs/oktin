@@ -7,6 +7,20 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+fn ipc_pair() -> (oktin_ipc::IpcStream, oktin_ipc::IpcStream) {
+    #[cfg(unix)]
+    {
+        oktin_ipc::IpcStream::pair().unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+}
+
 fn temp_path(name: &str, ext: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -275,7 +289,7 @@ fn test_abrupt_client_disconnect_keeps_daemon_healthy() {
 #[cfg(unix)]
 #[test]
 fn loader_prefix_reuse_follows_the_ipc_connection() {
-    use oktin_ipc::{IpcStream, extract_json_f64};
+    use oktin_ipc::extract_json_f64;
     use oktin_protocol::{ZdrMode, ZdrPolicy};
     use std::io::{BufRead, BufReader, Write};
 
@@ -300,7 +314,7 @@ fn loader_prefix_reuse_follows_the_ipc_connection() {
     ));
     let state = Arc::new(state);
     for _ in 0..2 {
-        let (client, server) = IpcStream::pair().unwrap();
+        let (client, server) = ipc_pair();
         client
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -324,6 +338,236 @@ fn loader_prefix_reuse_follows_the_ipc_connection() {
         drop(reader);
         handler.join().unwrap();
     }
+    #[cfg(feature = "inference-metrics")]
+    {
+        let (client, server) = ipc_pair();
+        let shared = Arc::clone(&state);
+        let handler = thread::spawn(move || oktin_daemon::handle_connection(server, shared));
+        let mut reader = BufReader::new(client);
+        reader
+            .get_mut()
+            .write_all(
+                br#"{"id":"stats","method":"memory.stats"}
+"#,
+            )
+            .unwrap();
+        let mut stats = String::new();
+        assert_ne!(reader.read_line(&mut stats).unwrap(), 0);
+        assert_eq!(
+            extract_json_f64(&stats, "inference_completed_requests"),
+            Some(4.0)
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_prompt_tokens"),
+            Some(12.0)
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_cached_tokens"),
+            Some(4.0)
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_output_tokens"),
+            Some(4.0)
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_ttft_samples"),
+            Some(4.0)
+        );
+        assert!(!stats.contains("one two three"));
+        drop(reader);
+        handler.join().unwrap();
+    }
     drop(state);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn memory_stats_remains_responsive_while_the_inference_engine_is_locked() {
+    use oktin_ipc::extract_json_bool;
+    use std::io::{BufRead, BufReader, Write};
+
+    let state = Arc::new(DaemonState::new(
+        HardwareProfile::detect(),
+        None,
+        "test".into(),
+    ));
+    let guard = state.cpu_q4_engine.lock().unwrap();
+    let (client, server) = ipc_pair();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let shared = Arc::clone(&state);
+    let handler = thread::spawn(move || oktin_daemon::handle_connection(server, shared));
+    let mut reader = BufReader::new(client);
+    reader
+        .get_mut()
+        .write_all(
+            br#"{"id":"stats","method":"memory.stats"}
+"#,
+        )
+        .unwrap();
+    let mut line = String::new();
+    assert!(
+        reader.read_line(&mut line).is_ok(),
+        "stats blocked on the inference engine"
+    );
+    assert_eq!(
+        extract_json_bool(&line, "memory_snapshot_available"),
+        Some(false)
+    );
+    drop(guard);
+    drop(reader);
+    handler.join().unwrap();
+}
+
+#[cfg(feature = "inference-metrics")]
+#[test]
+fn cpu_speculation_updates_aggregate_acceptance_counters() {
+    use oktin_ipc::extract_json_f64;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::Ordering;
+
+    let path = write_tiny_safetensors("specmetrics");
+    let loader = open_model_auto(&path).unwrap();
+    let engine = oktin_core::CpuResidentEngine::load(loader.as_ref(), 64, true).unwrap();
+    let state = Arc::new(DaemonState::with_loader(
+        HardwareProfile::detect(),
+        Some(loader),
+        None,
+        "tiny".into(),
+    ));
+    *state.cpu_q4_engine.lock().unwrap() = Some(engine);
+    state.speculative_ngram.store(true, Ordering::SeqCst);
+    let (client, server) = ipc_pair();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let shared = Arc::clone(&state);
+    let handler = thread::spawn(move || oktin_daemon::handle_connection(server, shared));
+    let mut reader = BufReader::new(client);
+    reader.get_mut().write_all(br#"{"id":"cfg","method":"session.config","target_id":"q","prompt":"max_tokens=16;repeat_penalty=1;temperature=0"}
+{"id":"q","method":"infer.stream","prompt":"one two one two one two"}
+"#).unwrap();
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        match extract_json_string(&line, "event").as_deref() {
+            Some("pong" | "delta") => {}
+            Some("done") => break,
+            _ => panic!("unexpected response {line}"),
+        }
+    }
+    reader
+        .get_mut()
+        .write_all(
+            br#"{"id":"stats","method":"memory.stats"}
+"#,
+        )
+        .unwrap();
+    let mut stats = String::new();
+    assert_ne!(reader.read_line(&mut stats).unwrap(), 0);
+    let proposed = extract_json_f64(&stats, "inference_speculative_proposed").unwrap();
+    let accepted = extract_json_f64(&stats, "inference_speculative_accepted").unwrap();
+    assert!(proposed > 0.0, "{stats}");
+    assert!((0.0..=proposed).contains(&accepted), "{stats}");
+    assert!(extract_json_f64(&stats, "inference_speculative_acceptance_ratio").is_some());
+    drop(reader);
+    handler.join().unwrap();
+    drop(state);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn optional_loop_guard_stops_generic_backend_with_explicit_reason() {
+    use oktin_backend::{BackendStats, ComputeBackend};
+    use oktin_protocol::EngineError;
+    use std::io::{BufRead, BufReader, Write};
+
+    struct Repeater;
+    impl ComputeBackend for Repeater {
+        fn backend_name(&self) -> &'static str {
+            "repeater"
+        }
+        fn prefill(&mut self, _: &[u32]) -> Result<Vec<f32>, EngineError> {
+            Ok(vec![0., 1.])
+        }
+        fn decode_step(&mut self, _: u32, _: usize) -> Result<Vec<f32>, EngineError> {
+            Ok(vec![0., 1.])
+        }
+        fn kv_alloc(&mut self, _: usize) -> Result<usize, EngineError> {
+            Ok(0)
+        }
+        fn trim(&mut self) -> usize {
+            0
+        }
+        fn stats(&self) -> BackendStats {
+            BackendStats::default()
+        }
+    }
+
+    let path = write_tiny_safetensors("loop-guard");
+    let state = Arc::new(DaemonState::with_loader(
+        HardwareProfile::detect(),
+        Some(open_model_auto(&path).unwrap()),
+        None,
+        "tiny".into(),
+    ));
+    *state.backend_engine.lock().unwrap() = Some(Box::new(Repeater));
+    let (client, server) = ipc_pair();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let handler = thread::spawn(move || oktin_daemon::handle_connection(server, state));
+    let mut reader = BufReader::new(client);
+    for (enabled, expected_count) in [(true, 32), (false, 40)] {
+        let spec = if enabled {
+            "max_tokens=40;loop_guard=1"
+        } else {
+            "max_tokens=40"
+        };
+        let config = Request {
+            id: "cfg".into(),
+            method: Method::SessionConfig,
+            model: None,
+            prompt: Some(spec.into()),
+            system: None,
+            target_id: Some("run".into()),
+        };
+        let infer = Request {
+            id: "run".into(),
+            method: Method::InferStream,
+            model: None,
+            prompt: Some("hello".into()),
+            system: None,
+            target_id: None,
+        };
+        writeln!(reader.get_mut(), "{}", config.to_ndjson_line()).unwrap();
+        writeln!(reader.get_mut(), "{}", infer.to_ndjson_line()).unwrap();
+        let mut count = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            match extract_json_string(&line, "event").as_deref() {
+                Some("pong" | "progress") => {}
+                Some("delta") => count += 1,
+                Some("done") => {
+                    assert_eq!(
+                        extract_json_string(&line, "stop_reason").as_deref(),
+                        enabled.then_some("loop_guard")
+                    );
+                    assert!(
+                        line.contains(&format!("\"output_tokens\":{expected_count}")),
+                        "{line}"
+                    );
+                    break;
+                }
+                _ => panic!("unexpected response {line}"),
+            }
+        }
+        assert_eq!(count, expected_count);
+    }
+    drop(reader);
+    handler.join().unwrap();
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

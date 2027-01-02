@@ -723,6 +723,9 @@ fn handle_http_connection(
         let body_str = String::from_utf8_lossy(&body_bytes);
         let model = top_level_string(&body_str, "model");
         let is_stream = parse_top_level_bool(&body_str, "stream").unwrap_or(false);
+        if reject_tool_loop(&mut stream, &body_str)? {
+            return Ok(());
+        }
         let system = extract_json_string(&body_str, "system");
         let user_prompt = extract_prompt_from_messages(&body_str);
         if user_prompt.is_empty() {
@@ -888,8 +891,13 @@ fn handle_http_connection(
                         }
                         (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
                         terminated = true;
+                        let stop_reason = if loop_guard_stopped(&line) {
+                            "loop_guard"
+                        } else {
+                            "end_turn"
+                        };
                         let end_ev = format!(
-                            "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":{output_tok}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                            "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"}},\"usage\":{{\"output_tokens\":{output_tok}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                         );
                         let _ = stream.write_all(end_ev.as_bytes());
                         let _ = stream.flush();
@@ -922,6 +930,7 @@ fn handle_http_connection(
             let mut output_tok = 0u64;
             let mut ipc_err: Option<InferenceFailure> = None;
             let mut done = false;
+            let mut loop_stopped = false;
             loop {
                 let line = match next_inference_frame(&mut ipc, &mut first_frame) {
                     Ok(Some(line)) => line,
@@ -939,6 +948,7 @@ fn handle_http_connection(
                     }
                     Some("done") => {
                         (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        loop_stopped = loop_guard_stopped(&line);
                         done = true;
                         break;
                     }
@@ -970,8 +980,13 @@ fn handle_http_connection(
                     visible_text.push_str(&c);
                 }
             }
+            let stop_reason = if loop_stopped {
+                "loop_guard"
+            } else {
+                "end_turn"
+            };
             let resp_json = format!(
-                "{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok}}}}}",
+                "{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"stop_reason\":\"{stop_reason}\",\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok}}}}}",
                 oktin_ipc::escape_json(&visible_text)
             );
             write_http_response(
@@ -1347,6 +1362,9 @@ fn handle_http_connection(
         let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
+        if reject_tool_loop(&mut stream, &body_str)? {
+            return Ok(());
+        }
         let model = top_level_string(&body_str, "model").unwrap_or_else(|| "default".to_string());
         let prompt = extract_json_string(&body_str, "prompt")
             .or_else(|| extract_json_string(&body_str, "input"))
@@ -1415,6 +1433,7 @@ fn handle_http_connection(
         let (mut prompt_tok, mut cached_tok, mut output_tok) = (0u64, 0u64, 0u64);
         let mut daemon_err: Option<InferenceFailure> = None;
         let mut done = false;
+        let mut loop_stopped = false;
         loop {
             let line = match next_inference_frame(&mut ipc, &mut first_frame) {
                 Ok(Some(line)) => line,
@@ -1432,6 +1451,7 @@ fn handle_http_connection(
                 }
                 Some("done") => {
                     (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                    loop_stopped = loop_guard_stopped(&line);
                     done = true;
                     break;
                 }
@@ -1459,14 +1479,20 @@ fn handle_http_connection(
             .as_secs();
         let txt_esc = oktin_ipc::escape_json(&full_text);
         let m_esc = oktin_ipc::escape_json(&model);
+        let response_status = if loop_stopped {
+            r#","status":"incomplete","incomplete_details":{"reason":"loop_guard"}"#
+        } else {
+            ""
+        };
+        let stop_reason = if loop_stopped { "loop_guard" } else { "stop" };
         let resp = if path == "/v1/responses" {
             format!(
-                "{{\"id\":\"resp-{req_id}\",\"object\":\"response\",\"created_at\":{created},\"model\":\"{m_esc}\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{txt_esc}\"}}]}}],\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok},\"total_tokens\":{}}}}}",
+                "{{\"id\":\"resp-{req_id}\",\"object\":\"response\",\"created_at\":{created},\"model\":\"{m_esc}\"{response_status},\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{txt_esc}\"}}]}}],\"usage\":{{\"input_tokens\":{prompt_tok},\"output_tokens\":{output_tok},\"total_tokens\":{}}}}}",
                 prompt_tok + output_tok
             )
         } else {
             format!(
-                "{{\"id\":\"cmpl-{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{m_esc}\",\"choices\":[{{\"text\":\"{txt_esc}\",\"index\":0,\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tok},\"completion_tokens\":{output_tok},\"total_tokens\":{}}}}}",
+                "{{\"id\":\"cmpl-{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{m_esc}\",\"choices\":[{{\"text\":\"{txt_esc}\",\"index\":0,\"finish_reason\":\"{stop_reason}\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tok},\"completion_tokens\":{output_tok},\"total_tokens\":{}}}}}",
                 prompt_tok + output_tok
             )
         };
@@ -1513,6 +1539,9 @@ fn handle_http_connection(
         let is_stream = parse_top_level_bool(&body_str, "stream").unwrap_or(false);
         let return_progress = is_stream && wants_return_progress(&body_str);
         let include_stream_usage = is_stream && wants_stream_usage(&body_str);
+        if reject_tool_loop(&mut stream, &body_str)? {
+            return Ok(());
+        }
         let parse_reasoning = extract_json_string(&body_str, "reasoning_format")
             .map(|v| !v.eq_ignore_ascii_case("none"))
             .unwrap_or(true);
@@ -1738,7 +1767,9 @@ fn handle_http_connection(
                                 }
                             }
                         }
-                        let finish_reason = if tool_call_idx > 0 {
+                        let finish_reason = if loop_guard_stopped(&line) {
+                            "loop_guard"
+                        } else if tool_call_idx > 0 {
                             "tool_calls"
                         } else {
                             "stop"
@@ -1799,6 +1830,7 @@ fn handle_http_connection(
             let mut output_tok = 0u64;
             let mut ipc_err: Option<InferenceFailure> = None;
             let mut done = false;
+            let mut loop_stopped = false;
 
             loop {
                 let line = match next_inference_frame(&mut ipc, &mut first_frame) {
@@ -1817,6 +1849,7 @@ fn handle_http_connection(
                     }
                     Some("done") => {
                         (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        loop_stopped = loop_guard_stopped(&line);
                         done = true;
                         break;
                     }
@@ -1885,7 +1918,9 @@ fn handle_http_connection(
             } else {
                 format!(",\"tool_calls\":[{}]", tool_calls_json.join(","))
             };
-            let finish_reason = if tool_calls_json.is_empty() {
+            let finish_reason = if loop_stopped {
+                "loop_guard"
+            } else if tool_calls_json.is_empty() {
                 "stop"
             } else {
                 "tool_calls"

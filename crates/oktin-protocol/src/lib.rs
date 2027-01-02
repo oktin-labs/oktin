@@ -3,7 +3,7 @@
 
 pub mod modality;
 mod speculative;
-pub use speculative::SpeculativeMode;
+pub use speculative::{AdaptiveSpeculation, SpeculativeMode, SpeculativeOptions};
 pub mod structured;
 
 pub use modality::{

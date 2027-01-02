@@ -130,6 +130,26 @@ fn cmd_up(args: &[String]) {
             _ => {}
         }
     }
+    let ssd = if cfg!(feature = "kv-ssd") {
+        cli::ssd::Options::parse(args, zdr).unwrap_or_else(invalid_batch_config)
+    } else {
+        if args.iter().any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some(
+                    "--kv-cache-ram-mib"
+                        | "--kv-cache-ssd"
+                        | "--kv-cache-ssd-mib"
+                        | "--kv-cache-scope"
+                )
+            )
+        }) {
+            invalid_batch_config::<()>(
+                "SSD snapshots require a build with --features kv-ssd".into(),
+            );
+        }
+        None
+    };
     let batch_options = oktin_daemon::batching::BatchOptions::parse(
         args,
         std::env::var("OKTIN_MAX_CONCURRENT").ok().as_deref(),
@@ -161,6 +181,10 @@ fn cmd_up(args: &[String]) {
         "--zdr-mode",
         "--devices",
         "--gpu-split",
+        "--kv-cache-ssd",
+        "--kv-cache-ssd-mib",
+        "--kv-cache-ram-mib",
+        "--kv-cache-scope",
     ];
     let speculation = Speculation::from_args(args, &serve_value_flags);
     if speculation.mode == Some(SpeculativeMode::Draft) && device_mode == DeviceMode::Cpu {
@@ -336,7 +360,10 @@ fn cmd_up(args: &[String]) {
         );
     }
 
-    let use_paging = batch_options.enabled;
+    // CPU and CUDA attach snapshots to the paged executor, including for
+    // a single sequence. ROCm uses the contiguous ComputeBackend path.
+    let use_paging = batch_options.enabled
+        || (ssd.is_some() && (device_mode == DeviceMode::Cpu || cfg!(feature = "cuda")));
     let default_context = if cfg!(feature = "cuda")
         && device_mode != DeviceMode::Cpu
         && matches!(quant_policy, oktin_core::cpu_engine::CpuQuantPolicy::Bf16)
@@ -383,6 +410,9 @@ fn cmd_up(args: &[String]) {
     raw_state
         .speculative_ngram
         .store(speculation.ngram, std::sync::atomic::Ordering::SeqCst);
+    raw_state
+        .speculative_adaptive
+        .store(speculation.adaptive, std::sync::atomic::Ordering::SeqCst);
     raw_state
         .speculative_k
         .store(speculative_k, std::sync::atomic::Ordering::SeqCst);
@@ -472,6 +502,32 @@ fn cmd_up(args: &[String]) {
                 }
                 if !zdr.allow_kv_spill {
                     ce.set_zdr_strict(true);
+                }
+                if let Ok(raw) = env::var("OKTIN_MOE_PREWARM_MB") {
+                    match raw
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|mb| mb.checked_mul(1024 * 1024))
+                    {
+                        Some(bytes)
+                            if bytes > 0 && zdr.mode == oktin_protocol::ZdrMode::Standard =>
+                        {
+                            ce.configure_moe_prewarm(bytes, zdr.mode);
+                            if !ce.moe_cache.is_bypassed() {
+                                println!(
+                                    "MoE prewarm        : {} MiB per step",
+                                    bytes / (1024 * 1024)
+                                );
+                            }
+                        }
+                        Some(0) => (),
+                        Some(_) => {
+                            eprintln!("MoE prewarm is disabled in strict and ephemeral ZDR modes.")
+                        }
+                        None => eprintln!(
+                            "Ignoring invalid OKTIN_MOE_PREWARM_MB; expected a nonnegative MiB count."
+                        ),
+                    }
                 }
                 let mb = ce.memory_bytes() / (1024 * 1024);
                 println!(
@@ -787,9 +843,23 @@ fn cmd_up(args: &[String]) {
         }
     }
 
+    let snapshots = ssd
+        .map(|options| {
+            let model = state
+                .model
+                .as_deref()
+                .ok_or("SSD cache requires a loaded model")?;
+            let profile = format!("{}:{:?}", quant_policy.label(), explicit_kv_quant_str);
+            let shared = device_mode == DeviceMode::Cpu
+                || oktin_hw::backend::is_unified_memory_host()
+                || oktin_hw::profile::known_shared_adapter(&detect_active_gpu_banner().1);
+            options.config(model, &profile, shared, state.profile.budget.reserved_os_mb)
+        })
+        .transpose()
+        .unwrap_or_else(invalid_batch_config);
     if let Some(cfg) = batch {
         state
-            .start_batching(cfg)
+            .start_batching_with_snapshots(cfg, snapshots.as_ref())
             .unwrap_or_else(invalid_batch_config);
         loaded_max_seq = Some(cfg.max_model_len);
         let sc = cfg.scheduler;
@@ -804,6 +874,21 @@ fn cmd_up(args: &[String]) {
             sc.block_size,
             (sc.total_kv_blocks / cfg.max_model_len.div_ceil(sc.block_size)).min(sc.max_num_seqs)
         );
+    } else if cfg!(feature = "kv-ssd")
+        && let Some(config) = snapshots
+    {
+        let mut locked = state
+            .backend_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let transfer = locked
+            .as_mut()
+            .and_then(|b| b.kv_transfer())
+            .unwrap_or_else(|| invalid_batch_config("no snapshot-capable resident backend".into()));
+        let bound = config
+            .bind(zdr, transfer, 16)
+            .unwrap_or_else(invalid_batch_config);
+        let _ = state.snapshots.set(bound);
     }
     if let Some(limit) = loaded_max_seq {
         state
@@ -1518,7 +1603,7 @@ fn cmd_run(args: &[String]) {
                 unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
                 continue;
             }
-            "--speculative-ngram" => continue,
+            "--speculative-ngram" | "--speculative-adaptive" => continue,
             "--shed-noise" => {
                 // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
                 unsafe { std::env::set_var("OKTIN_SHED_NOISE", "1") };

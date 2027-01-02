@@ -81,6 +81,9 @@ pub(crate) fn dispatch_request(
                 .get()
                 .map(|b| *b.request_trim().wait())
                 .unwrap_or(0);
+            if let Some(cache) = state.snapshots.get() {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(cache.trim_ram());
+            }
             if let Ok(mut rp) = state.resident_prefix.lock() {
                 rp.clear_all();
             }
@@ -410,6 +413,15 @@ pub(crate) fn dispatch_request(
                 per_req_spec.as_deref().unwrap_or_default(),
                 base_cfg,
             );
+            let guard_enabled = per_req_spec
+                .as_deref()
+                .unwrap_or_default()
+                .split(';')
+                .filter_map(|pair| pair.split_once('='))
+                .filter(|(k, _)| k.trim() == "loop_guard")
+                .map(|(_, v)| matches!(v.trim(), "1" | "true"))
+                .next_back()
+                .unwrap_or(false);
             let role_end = state.arch_desc.chat_role_end;
             let eos_id = state
                 .tokenizer
@@ -446,7 +458,16 @@ pub(crate) fn dispatch_request(
                 let json = req_json_mode
                     .unwrap_or(false)
                     .then(oktin_core::grammar::JsonConstraint::object);
-                match service.submit(token_ids, effective_cfg, eos_id, cancel_flag) {
+                let scope = (state.zdr.mode == ZdrMode::Standard && state.zdr.allow_prefix_cache)
+                    .then_some(session_key);
+                match service.submit_scoped(
+                    token_ids,
+                    effective_cfg,
+                    eos_id,
+                    guard_enabled,
+                    cancel_flag,
+                    scope,
+                ) {
                     Ok(stream) => stream.emit(
                         state,
                         writer,
@@ -500,7 +521,8 @@ pub(crate) fn dispatch_request(
                 let use_json_mode = req_json_mode.unwrap_or(global_json_mode);
                 let json_constraint =
                     use_json_mode.then(oktin_core::grammar::JsonConstraint::object);
-                let mut emitter = StreamEmitter::new(json_constraint);
+                let mut emitter =
+                    StreamEmitter::new(json_constraint).with_loop_guard(guard_enabled);
                 #[cfg(feature = "cuda")]
                 {
                     let avail_ram_mb = oktin_hw::available_ram_mb();
@@ -538,6 +560,7 @@ pub(crate) fn dispatch_request(
                             state.live_yield_ms.load(Ordering::Relaxed),
                         );
                         let mut ttft_ms: u64 = 0;
+                        let mut ttft_us: u64 = 0;
                         let mut first = true;
                         let mut cancelled = false;
                         let max_new = ce.sampling.max_tokens.clamp(1, 2048);
@@ -556,19 +579,23 @@ pub(crate) fn dispatch_request(
                         let gpu_res =
                             if let Some(draft) = draft_guard.as_mut().and_then(|g| g.as_mut()) {
                                 let draft_k = state.cuda.speculative_k.load(Ordering::SeqCst);
-                                ce.generate_speculative_stream(
+                                ce.generate_speculative_stream_with_policy(
                                 draft,
                                 token_ids,
                                 max_new,
                                 eos_id,
-                                draft_k,
+                                oktin_protocol::SpeculativeOptions {
+                                    draft_k,
+                                    adaptive: state.speculative_adaptive.load(Ordering::Relaxed),
+                                },
                                 |tok_id| {
                                     if cancel_flag.load(Ordering::SeqCst) {
                                         cancelled = true;
                                         return false;
                                     }
                                     if first {
-                                        ttft_ms = started.elapsed().as_millis() as u64;
+                                        ttft_us = crate::telemetry::elapsed_us(started);
+                                        ttft_ms = ttft_us / 1_000;
                                         first = false;
                                     }
                                     emitter.emit_token(
@@ -580,6 +607,7 @@ pub(crate) fn dispatch_request(
                                 },
                             )
                             .map(|(c, p, o, stats)| {
+                                state.inference.speculative(&stats);
                                 if stats.proposed > 0 {
                                     oktin_log!(
                                         LogLevel::Info,
@@ -600,11 +628,14 @@ pub(crate) fn dispatch_request(
                                 && ce.cpu_layer_count() == 0
                             {
                                 let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                                ce.generate_ngram_speculative_stream(
+                                ce.generate_ngram_speculative_stream_with_policy(
                                 token_ids,
                                 max_new,
                                 eos_id,
-                                draft_k,
+                                oktin_protocol::SpeculativeOptions {
+                                    draft_k,
+                                    adaptive: state.speculative_adaptive.load(Ordering::Relaxed),
+                                },
                                 &mut || cancel_flag.load(Ordering::SeqCst),
                                 |tok_id| {
                                     if cancel_flag.load(Ordering::SeqCst) {
@@ -612,7 +643,8 @@ pub(crate) fn dispatch_request(
                                         return false;
                                     }
                                     if first {
-                                        ttft_ms = started.elapsed().as_millis() as u64;
+                                        ttft_us = crate::telemetry::elapsed_us(started);
+                                        ttft_ms = ttft_us / 1_000;
                                         first = false;
                                     }
                                     emitter.emit_token(
@@ -624,6 +656,7 @@ pub(crate) fn dispatch_request(
                                 },
                             )
                             .map(|(c, p, o, stats)| {
+                                state.inference.speculative(&stats);
                                 if stats.proposed > 0 {
                                     oktin_log!(
                                         LogLevel::Info,
@@ -651,7 +684,8 @@ pub(crate) fn dispatch_request(
                                             return false;
                                         }
                                         if first {
-                                            ttft_ms = started.elapsed().as_millis() as u64;
+                                            ttft_us = crate::telemetry::elapsed_us(started);
+                                            ttft_ms = ttft_us / 1_000;
                                             first = false;
                                         }
                                         emitter.emit_token(
@@ -682,6 +716,18 @@ pub(crate) fn dispatch_request(
                         }
                         match gpu_res {
                             Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                                let output_tokens = if emitter.loop_stopped() {
+                                    emitter.output_count()
+                                } else {
+                                    output_tokens
+                                };
+                                state.inference.completed(
+                                    token_ids.len(),
+                                    cached_tokens,
+                                    output_tokens,
+                                    ttft_us,
+                                    crate::telemetry::elapsed_us(started),
+                                );
                                 if ResidentPrefixBridge::is_enabled(&state.zdr) {
                                     if let Ok(mut rp) = state.resident_prefix.lock() {
                                         rp.commit(
@@ -745,13 +791,18 @@ pub(crate) fn dispatch_request(
                                         weights_mb,
                                         kv_cache_mb,
                                         scratch_mb,
-                                        stop_reason: "completed".to_string(),
+                                        stop_reason: if emitter.loop_stopped() {
+                                            "loop_guard"
+                                        } else {
+                                            "completed"
+                                        }
+                                        .to_string(),
                                     },
                                 );
                                 continuous_guard.mark_completed();
                                 let _ = write_ndjson_line(
                                     writer,
-                                    &format_done(
+                                    &format_guarded_done(
                                         &req.id,
                                         TokenUsage {
                                             prompt_tokens: token_ids.len() as u64,
@@ -759,6 +810,7 @@ pub(crate) fn dispatch_request(
                                             output_tokens: output_tokens as u64,
                                             ttft_ms,
                                         },
+                                        emitter.loop_stopped(),
                                     ),
                                 );
                             }
@@ -787,11 +839,20 @@ pub(crate) fn dispatch_request(
                 {
                     let mut output_tokens: usize = 0;
                     let mut cancelled = false;
-                    // Reset backend KV state per request for ZDR isolation and clean seq_pos.
-                    be.trim();
-                    match be.prefill(token_ids) {
-                        Ok(mut logits) => {
-                            let ttft_ms = started.elapsed().as_millis() as u64;
+                    let prefill = if cfg!(feature = "kv-ssd")
+                        && state.zdr.allow_kv_spill
+                        && ResidentPrefixBridge::is_enabled(&state.zdr)
+                        && let Some(cache) = state.snapshots.get()
+                    {
+                        cache.prefill(be.as_mut(), token_ids)
+                    } else {
+                        be.trim();
+                        be.prefill(token_ids).map(|logits| (logits, 0))
+                    };
+                    match prefill {
+                        Ok((mut logits, cached)) => {
+                            let mut ttft_ms = 0u64;
+                            let mut ttft_us = 0u64;
                             let max_new = effective_max_tokens;
                             let mut pos = token_ids.len();
                             for _ in 0..max_new {
@@ -803,6 +864,10 @@ pub(crate) fn dispatch_request(
                                 if eos_id == Some(next_id) {
                                     break;
                                 }
+                                if output_tokens == 0 {
+                                    ttft_us = crate::telemetry::elapsed_us(started);
+                                    ttft_ms = ttft_us / 1_000;
+                                }
                                 output_tokens += 1;
                                 if !emitter.emit_token(
                                     writer,
@@ -810,7 +875,7 @@ pub(crate) fn dispatch_request(
                                     state.tokenizer.as_ref(),
                                     next_id,
                                 ) {
-                                    cancelled = true;
+                                    cancelled = !emitter.loop_stopped();
                                     break;
                                 }
                                 match be.decode_step(next_id, pos) {
@@ -833,18 +898,26 @@ pub(crate) fn dispatch_request(
                                 let _ =
                                     write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                             } else {
+                                state.inference.completed(
+                                    token_ids.len(),
+                                    cached,
+                                    output_tokens,
+                                    ttft_us,
+                                    crate::telemetry::elapsed_us(started),
+                                );
                                 let _ = emitter.flush(writer, &req.id);
                                 continuous_guard.mark_completed();
                                 let _ = write_ndjson_line(
                                     writer,
-                                    &format_done(
+                                    &format_guarded_done(
                                         &req.id,
                                         TokenUsage {
                                             prompt_tokens: token_ids.len() as u64,
-                                            cached_tokens: 0,
+                                            cached_tokens: cached as u64,
                                             output_tokens: output_tokens as u64,
                                             ttft_ms,
                                         },
+                                        emitter.loop_stopped(),
                                     ),
                                 );
                             }
@@ -884,6 +957,7 @@ pub(crate) fn dispatch_request(
                         state.live_yield_ms.load(Ordering::Relaxed),
                     );
                     let mut ttft_ms: u64 = 0;
+                    let mut ttft_us: u64 = 0;
                     let mut first = true;
                     let mut cancelled = false;
                     let max_new = ce.sampling.max_tokens.clamp(1, 2048);
@@ -948,7 +1022,8 @@ pub(crate) fn dispatch_request(
                             return false;
                         }
                         if first {
-                            ttft_ms = started.elapsed().as_millis() as u64;
+                            ttft_us = crate::telemetry::elapsed_us(started);
+                            ttft_ms = ttft_us / 1_000;
                             first = false;
                         }
                         emitter.emit_token(writer, &req.id, state.tokenizer.as_ref(), tok_id)
@@ -975,13 +1050,20 @@ pub(crate) fn dispatch_request(
                             && ce.sampling.temperature <= 0.0
                         {
                             let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                            let (c, p, o, stats) = ce.generate_ngram_speculative_stream(
-                                token_ids,
-                                max_new,
-                                eos_id,
-                                draft_k,
-                                &mut on_cpu_tok,
-                            );
+                            let (c, p, o, stats) = ce
+                                .generate_ngram_speculative_stream_with_policy(
+                                    token_ids,
+                                    max_new,
+                                    eos_id,
+                                    oktin_protocol::SpeculativeOptions {
+                                        draft_k,
+                                        adaptive: state
+                                            .speculative_adaptive
+                                            .load(Ordering::Relaxed),
+                                    },
+                                    &mut on_cpu_tok,
+                                );
+                            state.inference.speculative(&stats);
                             if stats.proposed > 0 {
                                 oktin_log!(
                                     LogLevel::Info,
@@ -1004,13 +1086,20 @@ pub(crate) fn dispatch_request(
                             && ce.sampling.temperature <= 0.0
                         {
                             let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                            let (c, p, o, stats) = ce.generate_ngram_speculative_stream(
-                                token_ids,
-                                max_new,
-                                eos_id,
-                                draft_k,
-                                &mut on_cpu_tok,
-                            );
+                            let (c, p, o, stats) = ce
+                                .generate_ngram_speculative_stream_with_policy(
+                                    token_ids,
+                                    max_new,
+                                    eos_id,
+                                    oktin_protocol::SpeculativeOptions {
+                                        draft_k,
+                                        adaptive: state
+                                            .speculative_adaptive
+                                            .load(Ordering::Relaxed),
+                                    },
+                                    &mut on_cpu_tok,
+                                );
+                            state.inference.speculative(&stats);
                             if stats.proposed > 0 {
                                 oktin_log!(
                                     LogLevel::Info,
@@ -1029,6 +1118,11 @@ pub(crate) fn dispatch_request(
                             ce.generate_stream(token_ids, max_new, eos_id, &mut on_cpu_tok)
                         }
                     };
+                    let output_tokens = if emitter.loop_stopped() {
+                        emitter.output_count()
+                    } else {
+                        output_tokens
+                    };
                     state.unregister_request(&req.id);
                     if cancelled {
                         if let Ok(mut rp) = state.resident_prefix.lock() {
@@ -1037,6 +1131,13 @@ pub(crate) fn dispatch_request(
                         ce.clear_kv();
                         let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                     } else {
+                        state.inference.completed(
+                            token_ids.len(),
+                            cached_tokens,
+                            output_tokens,
+                            ttft_us,
+                            crate::telemetry::elapsed_us(started),
+                        );
                         if used_vision {
                             if let Ok(mut rp) = state.resident_prefix.lock() {
                                 rp.clear_active();
@@ -1085,7 +1186,12 @@ pub(crate) fn dispatch_request(
                                 weights_mb: ce.weights_bytes() as f64 / (1024.0 * 1024.0),
                                 kv_cache_mb: ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0),
                                 scratch_mb: ce.scratch_bytes() as f64 / (1024.0 * 1024.0),
-                                stop_reason: "completed".to_string(),
+                                stop_reason: if emitter.loop_stopped() {
+                                    "loop_guard"
+                                } else {
+                                    "completed"
+                                }
+                                .to_string(),
                             },
                         );
                         if !ResidentPrefixBridge::is_enabled(&state.zdr) {
@@ -1094,7 +1200,7 @@ pub(crate) fn dispatch_request(
                         continuous_guard.mark_completed();
                         let _ = write_ndjson_line(
                             writer,
-                            &format_done(
+                            &format_guarded_done(
                                 &req.id,
                                 TokenUsage {
                                     prompt_tokens: token_ids.len() as u64,
@@ -1102,6 +1208,7 @@ pub(crate) fn dispatch_request(
                                     output_tokens: output_tokens as u64,
                                     ttft_ms,
                                 },
+                                emitter.loop_stopped(),
                             ),
                         );
                     }
@@ -1117,6 +1224,7 @@ pub(crate) fn dispatch_request(
                     return;
                 };
                 let mut ttft_ms: u64 = 0;
+                let mut ttft_us: u64 = 0;
                 let mut first = true;
                 let mut cancelled = false;
                 let layer_streaming = matches!(
@@ -1144,7 +1252,8 @@ pub(crate) fn dispatch_request(
                             return false;
                         }
                         if first {
-                            ttft_ms = started.elapsed().as_millis() as u64;
+                            ttft_us = crate::telemetry::elapsed_us(started);
+                            ttft_ms = ttft_us / 1_000;
                             first = false;
                         }
                         emitter.emit_token(writer, &req.id, state.tokenizer.as_ref(), tok_id)
@@ -1160,11 +1269,23 @@ pub(crate) fn dispatch_request(
 
                 match stream_res {
                     Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                        let output_tokens = if emitter.loop_stopped() {
+                            emitter.output_count()
+                        } else {
+                            output_tokens
+                        };
+                        state.inference.completed(
+                            token_ids.len(),
+                            cached_tokens,
+                            output_tokens,
+                            ttft_us,
+                            crate::telemetry::elapsed_us(started),
+                        );
                         let _ = emitter.flush(writer, &req.id);
                         continuous_guard.mark_completed();
                         let _ = write_ndjson_line(
                             writer,
-                            &format_done(
+                            &format_guarded_done(
                                 &req.id,
                                 TokenUsage {
                                     prompt_tokens: token_ids.len() as u64,
@@ -1172,6 +1293,7 @@ pub(crate) fn dispatch_request(
                                     output_tokens: output_tokens as u64,
                                     ttft_ms,
                                 },
+                                emitter.loop_stopped(),
                             ),
                         );
                     }
@@ -1218,38 +1340,53 @@ pub(crate) fn dispatch_request(
             let mut kv_cache_mb = 0.0f64;
             let mut scratch_mb = 0.0f64;
             let mut vram_mb = 0u64;
-            #[cfg(feature = "cuda")]
-            if let Ok(cg) = state.cuda.engine.lock()
-                && let Some(ref ce) = *cg
-            {
-                weights_mb = ce.weights_bytes() as f64 / (1024.0 * 1024.0);
-                kv_cache_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
-                scratch_mb = ce.scratch_bytes() as f64 / (1024.0 * 1024.0);
-                vram_mb = (ce.total_vram_bytes() / (1024 * 1024)) as u64;
-            }
-            if weights_mb == 0.0
-                && let Ok(bg) = state.backend_engine.lock()
-                && let Some(ref be) = *bg
-            {
-                let st = be.stats();
-                weights_mb = st.weights_bytes as f64 / (1024.0 * 1024.0);
-                kv_cache_mb = st.active_kv_bytes as f64 / (1024.0 * 1024.0);
-                vram_mb = (st.weights_bytes.saturating_add(st.active_kv_bytes)) / (1024 * 1024);
-            }
-            if weights_mb == 0.0
-                && let Ok(cq) = state.cpu_q4_engine.lock()
-                && let Some(ref ce) = *cq
-            {
-                weights_mb = ce.weights_bytes() as f64 / (1024.0 * 1024.0);
-                kv_cache_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
-                scratch_mb = ce.scratch_bytes() as f64 / (1024.0 * 1024.0);
-            }
+            let mut memory_available = true;
             if let Some(service) = state.batching.get() {
                 let [weights, kv, scratch, vram] = service.memory();
                 weights_mb = weights as f64 / 1048576.;
                 kv_cache_mb = kv as f64 / 1048576.;
                 scratch_mb = scratch as f64 / 1048576.;
                 vram_mb = (vram / 1048576) as u64;
+            } else {
+                // Metrics must not wait behind a model lock held for a whole request.
+                #[cfg(feature = "cuda")]
+                match state.cuda.engine.try_lock() {
+                    Ok(cg) => {
+                        if let Some(ref ce) = *cg {
+                            weights_mb = ce.weights_bytes() as f64 / 1048576.;
+                            kv_cache_mb = ce.kv_cache_bytes() as f64 / 1048576.;
+                            scratch_mb = ce.scratch_bytes() as f64 / 1048576.;
+                            vram_mb = (ce.total_vram_bytes() / 1048576) as u64;
+                        }
+                    }
+                    Err(_) => memory_available = false,
+                }
+                if weights_mb == 0.0 {
+                    match state.backend_engine.try_lock() {
+                        Ok(bg) => {
+                            if let Some(ref be) = *bg {
+                                let stats = be.stats();
+                                weights_mb = stats.weights_bytes as f64 / 1048576.;
+                                kv_cache_mb = stats.active_kv_bytes as f64 / 1048576.;
+                                vram_mb = stats.weights_bytes.saturating_add(stats.active_kv_bytes)
+                                    / 1048576;
+                            }
+                        }
+                        Err(_) => memory_available = false,
+                    }
+                }
+                if weights_mb == 0.0 {
+                    match state.cpu_q4_engine.try_lock() {
+                        Ok(cq) => {
+                            if let Some(ref ce) = *cq {
+                                weights_mb = ce.weights_bytes() as f64 / 1048576.;
+                                kv_cache_mb = ce.kv_cache_bytes() as f64 / 1048576.;
+                                scratch_mb = ce.scratch_bytes() as f64 / 1048576.;
+                            }
+                        }
+                        Err(_) => memory_available = false,
+                    }
+                }
             }
             let mut line = oktin_ipc::format_memory_stats(
                 &req.id,
@@ -1260,12 +1397,19 @@ pub(crate) fn dispatch_request(
                 peak_rss_mb,
                 vram_mb,
             );
+            line.pop();
             if let Some(service) = state.batching.get() {
-                line.pop();
                 line.push(',');
                 line.push_str(&service.metrics());
-                line.push('}');
             }
+            line.push_str(&format!(
+                ",\"memory_snapshot_available\":{memory_available}"
+            ));
+            if cfg!(feature = "inference-metrics") {
+                line.push_str(",\"inference\":");
+                line.push_str(&crate::telemetry::snapshot(state));
+            }
+            line.push('}');
             let _ = write_ndjson_line(writer, &line);
         }
         Method::Embed => {

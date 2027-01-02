@@ -908,6 +908,22 @@ mod runtime {
     }
 
     impl VulkanTransformerModel {
+        fn kv_geometry(&self) -> Result<oktin_backend::host_kv::KvGeometry, String> {
+            oktin_backend::host_kv::KvGeometry::new(
+                self.layers.len(),
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+            )
+        }
+
+        fn synchronize_kv(&self) -> Result<(), String> {
+            // SAFETY: the model exclusively owns this live Vulkan device; all
+            // dispatches have returned before a mutable snapshot is requested.
+            unsafe { self.device.device.device_wait_idle() }
+                .map_err(|e| format!("Vulkan KV synchronization failed: {e}"))
+        }
+
         pub fn forward_token(
             &mut self,
             token_id: u32,
@@ -1006,6 +1022,10 @@ mod runtime {
             "vulkan"
         }
 
+        fn kv_transfer(&mut self) -> Option<&mut dyn oktin_backend::KvTransfer> {
+            Some(self)
+        }
+
         fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, oktin_protocol::EngineError> {
             let mut last = Vec::new();
             for &tok in tokens {
@@ -1071,6 +1091,65 @@ mod runtime {
                 gpu_layers: self.layers.len(),
                 cpu_layers: 0,
             }
+        }
+    }
+
+    impl oktin_backend::KvTransfer for VulkanTransformerModel {
+        fn kv_layout(&self) -> Result<String, String> {
+            let norms: String = self
+                .layers
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{}{}",
+                        u8::from(l.q_norm.is_some()),
+                        u8::from(l.k_norm.is_some())
+                    )
+                })
+                .collect();
+            Ok(self.kv_geometry()?.layout(
+                "vulkan",
+                &format!(
+                    "rope={:08x}:eps={:08x}:qk_norm={norms}",
+                    self.rope_theta.to_bits(),
+                    self.rms_eps.to_bits()
+                ),
+            ))
+        }
+
+        fn kv_block_bytes(&self, block_size: usize) -> Result<usize, String> {
+            if block_size > self.max_seq {
+                return Err("KV block exceeds model sequence limit".into());
+            }
+            self.kv_geometry()?.block_bytes(block_size)
+        }
+
+        fn export_kv(&mut self, block_size: usize, blocks: &[usize]) -> Result<Vec<u8>, String> {
+            self.synchronize_kv()?;
+            self.kv_geometry()?.export_host(
+                block_size,
+                blocks,
+                self.seq_pos,
+                &self.k_caches,
+                &self.v_caches,
+                Some(self.max_seq),
+            )
+        }
+
+        fn import_kv(
+            &mut self,
+            block_size: usize,
+            blocks: &[usize],
+            bytes: &[u8],
+        ) -> Result<(), String> {
+            let (keys, values, position) =
+                self.kv_geometry()?
+                    .import_host(block_size, blocks, bytes, Some(self.max_seq))?;
+            self.synchronize_kv()?;
+            self.k_caches = keys;
+            self.v_caches = values;
+            self.seq_pos = position;
+            Ok(())
         }
     }
 

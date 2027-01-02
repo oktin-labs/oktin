@@ -48,6 +48,13 @@ fn spawn_daemon(server: IpcServer, mode: &'static str) {
                                 let _ = writeln!(stream, "{}", format_delta(&req.id, "hello"));
                                 let _ = writeln!(stream, "{}", format_done(&req.id, usage));
                             }
+                            "loop" => {
+                                let _ = writeln!(stream, "{}", format_delta(&req.id, "partial"));
+                                let mut done = format_done(&req.id, usage);
+                                done.pop();
+                                done.push_str(",\"stop_reason\":\"loop_guard\"}");
+                                let _ = writeln!(stream, "{done}");
+                            }
                             "truncate" => {
                                 // One delta, then EOF: daemon died mid-generation.
                                 let _ = writeln!(stream, "{}", format_delta(&req.id, "partial"));
@@ -57,6 +64,24 @@ fn spawn_daemon(server: IpcServer, mode: &'static str) {
                             }
                             _ => {}
                         }
+                    } else if mode == "loop"
+                        && req.method == oktin_ipc::Method::SessionConfig
+                        && !req
+                            .prompt
+                            .as_deref()
+                            .unwrap_or_default()
+                            .split(';')
+                            .any(|p| p == "loop_guard=1")
+                    {
+                        let _ = writeln!(
+                            stream,
+                            "{}",
+                            oktin_ipc::format_error(
+                                &req.id,
+                                "missing_guard",
+                                "loop guard not forwarded"
+                            )
+                        );
                     } else {
                         let _ = writeln!(stream, "{}", oktin_ipc::format_pong(&req.id));
                     }
@@ -204,5 +229,59 @@ fn test_truncated_completions_returns_502() {
         resp.starts_with("HTTP/1.1 502"),
         "partial text returned as success: {resp}"
     );
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[test]
+fn loop_guard_reason_reaches_each_http_api() {
+    let sock = temp_sock("loop-reason");
+    let addr = spawn_edge(&sock, "loop");
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"hi"}],"loop_guard":true}"#,
+        ),
+        (
+            "/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"hi"}],"loop_guard":true,"stream":true}"#,
+        ),
+        (
+            "/v1/messages",
+            r#"{"messages":[{"role":"user","content":"hi"}],"loop_guard":true}"#,
+        ),
+        (
+            "/v1/messages",
+            r#"{"messages":[{"role":"user","content":"hi"}],"loop_guard":true,"stream":true}"#,
+        ),
+        ("/v1/completions", r#"{"prompt":"hi","loop_guard":true}"#),
+        ("/v1/responses", r#"{"input":"hi","loop_guard":true}"#),
+    ] {
+        let response = http_post(addr, path, body);
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "{path}: {response}"
+        );
+        assert!(response.contains("loop_guard"), "{path}: {response}");
+    }
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[test]
+fn tool_loop_rejected_only_with_explicit_opt_in() {
+    let sock = temp_sock("loop-tools");
+    let addr = spawn_edge(&sock, "normal");
+    let pair = |i| {
+        format!(
+            r#"{{"role":"assistant","tool_calls":[{{"id":"call{i}","type":"function","function":{{"name":"read","arguments":"{{}}"}}}}]}},{{"role":"tool","tool_call_id":"call{i}","content":"unchanged"}}"#
+        )
+    };
+    let messages = (0..3).map(pair).collect::<Vec<_>>().join(",");
+    let enabled = format!(r#"{{"loop_guard":true,"messages":[{messages}]}}"#);
+    let disabled = format!(r#"{{"messages":[{messages}]}}"#);
+    let rejected = http_post(addr, "/v1/chat/completions", &enabled);
+    assert!(rejected.starts_with("HTTP/1.1 409"), "{rejected}");
+    assert!(rejected.contains("loop_guard"));
+    let accepted = http_post(addr, "/v1/chat/completions", &disabled);
+    assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
     let _ = std::fs::remove_file(&sock);
 }

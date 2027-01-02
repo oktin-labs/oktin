@@ -167,11 +167,6 @@ impl CpuResidentEngine {
         let cfg = CpuModelConfig::from_loader(loader, max_seq)?;
         let entries = loader.tensor_entries();
         let n_layers = loader.metadata().layer_count as usize;
-        let is_moe = entries.iter().any(|e| {
-            e.name.contains("experts.")
-                || e.name.contains("block_sparse_moe")
-                || e.name.contains(".mlp.gate.")
-        });
         let is_native_ternary = loader
             .metadata()
             .architectures
@@ -369,6 +364,11 @@ impl CpuResidentEngine {
             "{}",
             timings.into_inner().format_summary(t_load_start.elapsed())
         );
+        let is_moe = layers.iter().any(|layer| layer.moe.is_some());
+        let mut moe_cache = crate::moe_cache::MoeExpertCache::new(is_moe, 8);
+        if zdr_strict {
+            moe_cache.configure_prewarm(0, false);
+        }
         Ok(Self {
             cfg,
             embed,
@@ -388,7 +388,7 @@ impl CpuResidentEngine {
             prefill_chunk: PREFILL_CHUNK,
             yield_ms: 0,
             rng_state: 42,
-            moe_cache: crate::moe_cache::MoeExpertCache::new(is_moe, 8),
+            moe_cache,
             trim_level: oktin_hw::governor::TrimLevel::L0Normal,
             use_turbo_kv: false,
             is_native_ternary,
@@ -418,9 +418,79 @@ impl CpuResidentEngine {
         if strict {
             self.cold_stream_plan = None;
         }
+        self.moe_cache.configure_prewarm(0, !strict);
         for layer in &mut self.layers {
             layer.set_zdr_strict(strict);
         }
+    }
+
+    /// Opts in to a maximum number of existing expert-weight bytes per step.
+    /// Routing history is held only in RAM and only in standard ZDR mode.
+    pub fn configure_moe_prewarm(&mut self, budget_bytes: usize, mode: oktin_protocol::ZdrMode) {
+        self.moe_cache
+            .configure_prewarm(budget_bytes, mode == oktin_protocol::ZdrMode::Standard);
+    }
+
+    /// Seeds optional `(layer, expert, activation_count)` frequencies in memory.
+    /// Invalid experts and profiles submitted while prewarming is disabled are ignored.
+    /// The caller is responsible for matching the profile to the loaded model.
+    pub fn seed_moe_prewarm_profile(&mut self, profile: &[(usize, usize, u64)]) -> usize {
+        let mut accepted = 0;
+        for &(layer, expert_id, count) in profile {
+            let valid = self
+                .layers
+                .get(layer)
+                .and_then(|layer| layer.moe.as_ref())
+                .is_some_and(|moe| expert_id < moe.experts.len());
+            if valid
+                && self
+                    .moe_cache
+                    .seed_frequency(crate::moe_cache::ExpertKey { layer, expert_id }, count)
+            {
+                accepted += 1;
+            }
+        }
+        accepted
+    }
+
+    fn maybe_prewarm_hot_experts(&mut self) {
+        #[cfg(test)]
+        {
+            self.moe_cache.last_prewarm_bytes = 0;
+        }
+        if self.moe_cache.prewarm_configured()
+            && self.trim_level == oktin_hw::governor::TrimLevel::L0Normal
+        {
+            self.prewarm_hot_experts(oktin_hw::available_ram_mb());
+        }
+    }
+
+    fn prewarm_hot_experts(&mut self, available_mb: u64) -> usize {
+        let mut remaining = self.moe_cache.prewarm_budget(self.trim_level, available_mb);
+        let budget = remaining;
+        if remaining > 0 {
+            for key in self.moe_cache.hot_experts() {
+                let Some(expert) = self
+                    .layers
+                    .get(key.layer)
+                    .and_then(|layer| layer.moe.as_ref())
+                    .and_then(|moe| moe.experts.get(key.expert_id))
+                else {
+                    continue;
+                };
+                let bytes = expert.memory_bytes();
+                if bytes > 0 && bytes <= remaining {
+                    expert.touch_pages();
+                    remaining -= bytes;
+                }
+            }
+        }
+        let touched = budget - remaining;
+        #[cfg(test)]
+        {
+            self.moe_cache.last_prewarm_bytes = touched;
+        }
+        touched
     }
 
     fn forward_all_layers_moe(
@@ -429,6 +499,7 @@ impl CpuResidentEngine {
         start_pos: usize,
         cfg: &CpuModelConfig,
     ) {
+        self.maybe_prewarm_hot_experts();
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
             layer.forward_with_scratch_moe(
                 hidden,
@@ -1003,6 +1074,27 @@ impl CpuResidentEngine {
         max_new_tokens: usize,
         eos_token_id: Option<u32>,
         draft_k: usize,
+        on_token: F,
+    ) -> (usize, usize, usize, oktin_protocol::SpeculativeStats)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_ngram_speculative_stream_with_policy(
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            oktin_protocol::SpeculativeOptions::fixed(draft_k),
+            on_token,
+        )
+    }
+
+    /// Use measured per-round throughput to select lookahead when `adaptive` is true.
+    pub fn generate_ngram_speculative_stream_with_policy<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        options: oktin_protocol::SpeculativeOptions,
         mut on_token: F,
     ) -> (usize, usize, usize, oktin_protocol::SpeculativeStats)
     where
@@ -1077,7 +1169,10 @@ impl CpuResidentEngine {
             return (common, new_prefill, emitted, stats);
         }
 
-        let k = draft_k.clamp(1, 8);
+        let k = options.draft_k.clamp(1, 8);
+        let mut policy = options
+            .adaptive
+            .then(|| oktin_protocol::AdaptiveSpeculation::new(k));
         let mut ema = oktin_protocol::NgramEma::default();
         let mut draft_tokens = Vec::with_capacity(k);
         let mut verify_input = Vec::with_capacity(k + 1);
@@ -1091,7 +1186,8 @@ impl CpuResidentEngine {
                 break;
             }
             let room = (max_new_tokens - emitted).min(max_seq - cur_len - 1);
-            let round_k = k.min(room);
+            let round_k = policy.as_mut().map_or(k, |p| p.next_k()).min(room);
+            let started = policy.as_ref().map(|_| std::time::Instant::now());
             draft_tokens.clear();
             if round_k > 0 && ema.should_draft() {
                 oktin_protocol::propose_ngram_draft(&hist, 5, 2, round_k, &mut draft_tokens);
@@ -1099,6 +1195,14 @@ impl CpuResidentEngine {
             if draft_tokens.is_empty() {
                 self.cached_tokens.push(prev_tok);
                 let next_tok = self.forward_tokens(&[prev_tok], cur_len, true);
+                if let (Some(policy), Some(started)) = (&mut policy, started) {
+                    policy.record(
+                        round_k,
+                        0,
+                        0,
+                        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                }
                 if eos_token_id == Some(next_tok) {
                     break;
                 }
@@ -1115,6 +1219,8 @@ impl CpuResidentEngine {
             verify_input.push(prev_tok);
             verify_input.extend_from_slice(&draft_tokens);
             let preds = self.verify_tokens_batch_cpu(&verify_input, cur_len);
+            let elapsed =
+                started.map(|start| start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             stats.rounds += 1;
             stats.proposed += draft_tokens.len();
 
@@ -1168,6 +1274,9 @@ impl CpuResidentEngine {
                 l.truncate(committed_end, kvd);
             }
             ema.record(accepted, draft_tokens.len());
+            if !stop && let (Some(policy), Some(elapsed)) = (&mut policy, elapsed) {
+                policy.record(round_k, draft_tokens.len(), accepted, elapsed);
+            }
             if stop {
                 break;
             }
@@ -1387,6 +1496,7 @@ impl CpuResidentEngine {
         batch: &oktin_backend::PagedBatch,
         hidden: &mut [f32],
     ) -> Result<(), String> {
+        self.maybe_prewarm_hot_experts();
         // validate_paged_batch established that the cache exists.
         let paged = self.paged.as_mut().expect("validated paged cache");
         for layer in &paged.layers {
@@ -1467,6 +1577,221 @@ impl CpuResidentEngine {
     }
 }
 
+impl CpuResidentEngine {
+    fn validate_snapshot_shape(&self, block_size: usize) -> Result<usize, String> {
+        self.validate_paged_architecture()?;
+        self.validate_paged_features()?;
+        self.validate_paged_dimensions()?;
+        if self.layers.is_empty() || block_size == 0 || block_size > self.cfg.max_seq {
+            return Err("invalid KV snapshot dimensions".into());
+        }
+        if let Some(paged) = &self.paged
+            && (paged.block_size != block_size || paged.layers.len() != self.layers.len())
+        {
+            return Err("paged KV block size or layer count mismatch".into());
+        }
+        block_size
+            .checked_mul(self.cfg.kv_dim)
+            .and_then(|v| v.checked_mul(self.layers.len()))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "KV snapshot size overflow".into())
+    }
+
+    fn validate_snapshot_blocks(
+        &self,
+        block_size: usize,
+        blocks: &[usize],
+    ) -> Result<usize, String> {
+        let block_bytes = self.validate_snapshot_shape(block_size)?;
+        let tokens = blocks
+            .len()
+            .checked_mul(block_size)
+            .ok_or("KV prefix size overflow")?;
+        if tokens > self.cfg.max_seq {
+            return Err("KV prefix exceeds context capacity".into());
+        }
+        if let Some(paged) = &self.paged {
+            let mut ids = std::collections::HashSet::new();
+            for &id in blocks {
+                if id >= paged.num_blocks || !ids.insert(id) {
+                    return Err("invalid or duplicate KV page".into());
+                }
+            }
+        } else if blocks.iter().copied().ne(0..blocks.len()) {
+            return Err("contiguous KV snapshots require consecutive block IDs".into());
+        }
+        block_bytes
+            .checked_mul(blocks.len())
+            .ok_or_else(|| "KV snapshot size overflow".into())
+    }
+
+    fn export_contiguous_blocks(
+        &self,
+        block_size: usize,
+        blocks: &[usize],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let hd = self.cfg.head_dim;
+        let head_values = blocks
+            .len()
+            .checked_mul(block_size)
+            .and_then(|v| v.checked_mul(hd))
+            .ok_or("KV prefix size overflow")?;
+        for layer in &self.layers {
+            if layer.kv.head_dim != hd
+                || layer.kv.k.len() != self.cfg.num_kv_heads
+                || layer.kv.v.len() != self.cfg.num_kv_heads
+                || layer
+                    .kv
+                    .k
+                    .iter()
+                    .chain(&layer.kv.v)
+                    .any(|head| head.len() < head_values)
+            {
+                return Err("contiguous KV prefix is not initialized".into());
+            }
+        }
+        for &block in blocks {
+            for layer in &self.layers {
+                for heads in [&layer.kv.k, &layer.kv.v] {
+                    for pos in block * block_size..(block + 1) * block_size {
+                        for head in heads {
+                            for value in &head[pos * hd..(pos + 1) * hd] {
+                                out.extend_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn import_contiguous_blocks(
+        &mut self,
+        block_size: usize,
+        blocks: &[usize],
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let hd = self.cfg.head_dim;
+        let head_values = blocks
+            .len()
+            .checked_mul(block_size)
+            .and_then(|v| v.checked_mul(hd))
+            .ok_or("KV prefix size overflow")?;
+        let make_heads = || -> Result<Vec<Vec<u16>>, String> {
+            let mut heads = Vec::new();
+            heads
+                .try_reserve_exact(self.cfg.num_kv_heads)
+                .map_err(|_| "KV allocation failed")?;
+            for _ in 0..self.cfg.num_kv_heads {
+                let mut head = Vec::new();
+                head.try_reserve_exact(head_values)
+                    .map_err(|_| "KV allocation failed")?;
+                head.resize(head_values, 0);
+                heads.push(head);
+            }
+            Ok(heads)
+        };
+        let mut caches = Vec::new();
+        caches
+            .try_reserve_exact(self.layers.len())
+            .map_err(|_| "KV allocation failed")?;
+        for _ in &self.layers {
+            caches.push(HeadMajorKv {
+                k: make_heads()?,
+                v: make_heads()?,
+                head_dim: hd,
+            });
+        }
+        let (chunks, remainder) = bytes.as_chunks::<2>();
+        let mut input = chunks.iter();
+        for &block in blocks {
+            for cache in &mut caches {
+                for heads in [&mut cache.k, &mut cache.v] {
+                    for pos in block * block_size..(block + 1) * block_size {
+                        for head in heads.iter_mut() {
+                            for value in &mut head[pos * hd..(pos + 1) * hd] {
+                                let raw = input.next().ok_or("invalid KV snapshot size")?;
+                                *value = u16::from_le_bytes([raw[0], raw[1]]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !remainder.is_empty() || input.next().is_some() {
+            return Err("invalid KV snapshot size".into());
+        }
+        oktin_protocol::zeroize_u32(&mut self.cached_tokens);
+        self.cached_tokens.clear();
+        for (layer, cache) in self.layers.iter_mut().zip(caches) {
+            layer.clear();
+            layer.kv = cache;
+        }
+        Ok(())
+    }
+}
+
+impl oktin_backend::KvTransfer for CpuResidentEngine {
+    fn kv_layout(&self) -> Result<String, String> {
+        // Architecture-specific recurrent/positional state is not represented by KV pages.
+        self.validate_snapshot_shape(self.paged.as_ref().map_or(1, |p| p.block_size))?;
+        let c = &self.cfg;
+        Ok(format!(
+            "cpu:{}:bf16:v1:layers={}:hidden={}:q={}:kv={}:heads={}:kv_heads={}:head_dim={}:rotary={}:rope={:08x}",
+            if self.paged.is_some() {
+                "paged"
+            } else {
+                "head-major"
+            },
+            self.layers.len(),
+            c.hidden,
+            c.q_dim,
+            c.kv_dim,
+            c.num_heads,
+            c.num_kv_heads,
+            c.head_dim,
+            c.rotary_dim,
+            c.rope_theta.to_bits()
+        ))
+    }
+
+    fn kv_block_bytes(&self, block_size: usize) -> Result<usize, String> {
+        self.validate_snapshot_shape(block_size)
+    }
+
+    fn export_kv(&mut self, block_size: usize, blocks: &[usize]) -> Result<Vec<u8>, String> {
+        let len = self.validate_snapshot_blocks(block_size, blocks)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| "KV snapshot allocation failed")?;
+        if let Some(paged) = &self.paged {
+            paged.export_blocks(blocks, &mut out)?;
+        } else if !blocks.is_empty() {
+            self.export_contiguous_blocks(block_size, blocks, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn import_kv(
+        &mut self,
+        block_size: usize,
+        blocks: &[usize],
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let len = self.validate_snapshot_blocks(block_size, blocks)?;
+        if bytes.len() != len {
+            return Err("invalid KV snapshot size".into());
+        }
+        if let Some(paged) = &mut self.paged {
+            paged.import_blocks(blocks, self.cfg.kv_dim, bytes)
+        } else {
+            self.import_contiguous_blocks(block_size, blocks, bytes)
+        }
+    }
+}
+
 impl oktin_backend::PagedBackend for CpuResidentEngine {
     fn prepare_paged(&mut self, block_size: usize, num_blocks: usize) -> Result<(), String> {
         self.validate_paged_capacity(block_size, num_blocks)?;
@@ -1523,6 +1848,41 @@ impl oktin_backend::PagedBackend for CpuResidentEngine {
 }
 
 impl oktin_backend::ComputeBackend for CpuResidentEngine {
+    fn kv_transfer(&mut self) -> Option<&mut dyn oktin_backend::KvTransfer> {
+        Some(self)
+    }
+
+    fn restore_prefix_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        if self.paged.is_some() || tokens.len() > self.cfg.max_seq {
+            return Err("invalid contiguous KV token history".into());
+        }
+        let count = tokens
+            .len()
+            .checked_mul(self.cfg.head_dim)
+            .ok_or("KV prefix size overflow")?;
+        if self.layers.iter().any(|layer| {
+            layer.kv.head_dim != self.cfg.head_dim
+                || layer.kv.k.len() != self.cfg.num_kv_heads
+                || layer.kv.v.len() != self.cfg.num_kv_heads
+                || layer
+                    .kv
+                    .k
+                    .iter()
+                    .chain(&layer.kv.v)
+                    .any(|head| head.len() != count)
+        }) {
+            return Err("token history does not match the contiguous KV prefix".into());
+        }
+        let mut history = Vec::new();
+        history
+            .try_reserve_exact(tokens.len())
+            .map_err(|_| "token history allocation failed")?;
+        history.extend_from_slice(tokens);
+        oktin_protocol::zeroize_u32(&mut self.cached_tokens);
+        self.cached_tokens = history;
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "cpu"
     }
@@ -1535,7 +1895,9 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
             ));
         }
         self.clear_kv();
-        Ok(self.forward_logits(tokens, 0))
+        let logits = self.forward_logits(tokens, 0);
+        self.cached_tokens.extend_from_slice(tokens);
+        Ok(logits)
     }
 
     fn decode_step(
@@ -1543,7 +1905,11 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
         token_id: u32,
         pos: usize,
     ) -> Result<Vec<f32>, oktin_protocol::EngineError> {
-        Ok(self.forward_logits(&[token_id], pos))
+        let logits = self.forward_logits(&[token_id], pos);
+        if self.cached_tokens.len() == pos {
+            self.cached_tokens.push(token_id);
+        }
+        Ok(logits)
     }
 
     fn kv_alloc(&mut self, seq_len: usize) -> Result<usize, oktin_protocol::EngineError> {
@@ -1806,6 +2172,156 @@ mod tests {
         make_test_engine_with_quant(false)
     }
 
+    fn attach_test_moe(engine: &mut CpuResidentEngine) {
+        let hidden = engine.cfg.hidden;
+        let inter = engine.cfg.inter_dim;
+        let weight = |rows, cols| HostWeight::Bf16 {
+            data: [0u8, 0x3f].repeat(rows * cols),
+            out_dim: rows,
+            in_dim: cols,
+        };
+        let expert = || CpuMoeExpert {
+            gate_w: weight(inter, hidden),
+            up_w: weight(inter, hidden),
+            down_w: weight(hidden, inter),
+        };
+        engine.layers[0].moe = Some(CpuMoeBlock {
+            router: vec![0.1; 2 * hidden],
+            num_experts: 2,
+            hidden,
+            top_k: 1,
+            norm_topk_prob: true,
+            experts: vec![expert(), expert()],
+        });
+        engine.moe_cache = crate::moe_cache::MoeExpertCache::new(true, 8);
+    }
+
+    #[test]
+    fn inference_prewarms_recorded_hot_experts_without_changing_results() {
+        let mut enabled = make_test_engine();
+        let mut reference = make_test_engine();
+        attach_test_moe(&mut enabled);
+        attach_test_moe(&mut reference);
+        enabled.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        assert_eq!(
+            enabled.forward_logits(&[1], 0),
+            reference.forward_logits(&[1], 0)
+        );
+        assert!(!enabled.moe_cache.hot_experts().is_empty());
+        assert_eq!(
+            enabled.forward_logits(&[2], 1),
+            reference.forward_logits(&[2], 1)
+        );
+        if enabled
+            .moe_cache
+            .prewarm_budget(enabled.trim_level, oktin_hw::available_ram_mb())
+            > 0
+        {
+            assert!(enabled.moe_cache.last_prewarm_bytes > 0);
+        } else {
+            assert!(enabled.prewarm_hot_experts(8192) > 0);
+        }
+        enabled.set_trim_level(oktin_hw::governor::TrimLevel::L2EvictColdKv);
+        enabled.forward_logits(&[3], 2);
+        assert_eq!(enabled.moe_cache.last_prewarm_bytes, 0);
+        assert!(enabled.moe_cache.hot_experts().is_empty());
+        enabled.set_zdr_strict(true);
+        enabled.forward_logits(&[4], 3);
+        assert!(enabled.moe_cache.hot_experts().is_empty());
+        assert_eq!(enabled.moe_cache.resident_count(), 0);
+    }
+
+    #[test]
+    fn prewarm_retains_history_when_a_one_byte_budget_is_increased() {
+        let mut engine = make_test_engine();
+        attach_test_moe(&mut engine);
+        engine.configure_moe_prewarm(1, oktin_protocol::ZdrMode::Standard);
+        engine.forward_logits(&[1], 0);
+
+        // A one-byte budget cannot fit this expert, but its activation still
+        // becomes useful as soon as the caller increases the budget.
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        assert!(engine.prewarm_hot_experts(8192) > 0);
+    }
+
+    #[test]
+    fn warm_start_profiles_are_memory_only_validated_and_disabled_by_strict_zdr() {
+        let mut engine = make_test_engine();
+        attach_test_moe(&mut engine);
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        assert_eq!(
+            engine.seed_moe_prewarm_profile(&[(0, 1, 50), (100, 0, 3), (0, 9, 2)]),
+            1
+        );
+        assert_eq!(
+            engine.moe_cache.hot_experts()[0],
+            crate::moe_cache::ExpertKey {
+                layer: 0,
+                expert_id: 1
+            }
+        );
+        assert!(engine.prewarm_hot_experts(8192) > 0);
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Strict);
+        assert!(engine.moe_cache.hot_experts().is_empty());
+        assert_eq!(engine.seed_moe_prewarm_profile(&[(0, 1, 50)]), 0);
+    }
+
+    #[test]
+    fn paged_inference_also_uses_the_bounded_prewarm_path() {
+        use oktin_backend::{PagedBackend, PagedBatch};
+        let mut engine = make_test_engine();
+        attach_test_moe(&mut engine);
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        engine.prepare_paged(2, 8).unwrap();
+        let batch = |token, position| PagedBatch {
+            block_size: 2,
+            tokens: vec![token],
+            positions: vec![position],
+            seq_indices: vec![0],
+            block_tables: vec![vec![3]],
+            logits_rows: vec![0],
+        };
+        engine.forward_batch(&batch(1, 0)).unwrap();
+        assert!(!engine.moe_cache.hot_experts().is_empty());
+        engine.forward_batch(&batch(2, 1)).unwrap();
+        if engine
+            .moe_cache
+            .prewarm_budget(engine.trim_level, oktin_hw::available_ram_mb())
+            > 0
+        {
+            assert!(engine.moe_cache.last_prewarm_bytes > 0);
+            assert!(engine.moe_cache.last_prewarm_bytes <= 100_000);
+        }
+        engine.configure_moe_prewarm(1, oktin_protocol::ZdrMode::Standard);
+        assert_eq!(engine.prewarm_hot_experts(8192), 0);
+    }
+
+    #[test]
+    fn dense_models_bypass_prewarming_even_when_requested() {
+        let mut engine = make_test_engine();
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        assert!(!engine.moe_cache.prewarm_configured());
+        assert_eq!(engine.seed_moe_prewarm_profile(&[(0, 0, 42)]), 0);
+        engine.forward_logits(&[1], 0);
+        assert_eq!(engine.moe_cache.last_prewarm_bytes, 0);
+    }
+
+    #[test]
+    fn prewarm_touches_all_weight_formats_without_changing_values() {
+        let raw = [0u8, 0x3f].repeat(64);
+        let weights = [
+            HostWeight::from_bf16(&raw, 1, 64, false),
+            HostWeight::from_bf16(&raw, 1, 64, true),
+            HostWeight::from_bf16_with_tier(&raw, 1, 64, Some(QuantTier::Q3I64)).unwrap(),
+            HostWeight::from_bf16(&raw, 1, 64, false).to_ternary_158(),
+        ];
+        for weight in &weights {
+            let before = weight.row_f32(0);
+            weight.touch_pages();
+            assert_eq!(weight.row_f32(0), before);
+        }
+    }
+
     fn make_test_engine_with_quant(use_q4: bool) -> CpuResidentEngine {
         let hidden = if use_q4 { 64 } else { 16 };
         let (q_dim, kv_dim, inter_dim, vocab) =
@@ -1909,6 +2425,104 @@ mod tests {
                 paged: None,
             }
         }
+    }
+
+    #[test]
+    fn snapshot_restores_a_prefix_on_different_pages() {
+        use oktin_backend::{KvTransfer, PagedBackend, PagedBatch};
+        let mut engine = make_test_engine();
+        engine.prepare_paged(2, 8).unwrap();
+        let batch = |tokens: Vec<u32>, positions: Vec<usize>, pages: Vec<usize>| PagedBatch {
+            block_size: 2,
+            seq_indices: vec![0; tokens.len()],
+            tokens,
+            positions,
+            block_tables: vec![pages],
+            logits_rows: vec![],
+        };
+        engine
+            .forward_batch(&batch(vec![1, 2, 3, 4], vec![0, 1, 2, 3], vec![4, 1]))
+            .unwrap();
+        engine
+            .forward_batch(&batch(vec![8, 9], vec![0, 1], vec![6]))
+            .unwrap();
+        let unrelated = engine.export_kv(2, &[6]).unwrap();
+        let snapshot = engine.export_kv(2, &[4, 1]).unwrap();
+        assert_eq!(snapshot.len(), 2 * engine.kv_block_bytes(2).unwrap());
+        engine.import_kv(2, &[5, 2], &snapshot).unwrap();
+        assert_eq!(engine.export_kv(2, &[5, 2]).unwrap(), snapshot);
+        assert_eq!(engine.export_kv(2, &[6]).unwrap(), unrelated);
+        let continuation = PagedBatch {
+            logits_rows: vec![0],
+            ..batch(vec![5], vec![4], vec![5, 2, 7])
+        };
+        let got = engine.forward_batch(&continuation).unwrap();
+        let expected = make_test_engine().forward_logits(&[1, 2, 3, 4, 5], 0);
+        assert_logits_close(&got, &[expected]);
+    }
+
+    #[test]
+    fn snapshot_rejects_bad_pages_and_bytes_without_modifying_live_pages() {
+        use oktin_backend::{KvTransfer, PagedBackend, PagedBatch};
+        let mut engine = make_test_engine();
+        engine.prepare_paged(2, 8).unwrap();
+        engine
+            .forward_batch(&PagedBatch {
+                block_size: 2,
+                tokens: vec![1, 2, 3],
+                positions: vec![0, 1, 2],
+                seq_indices: vec![0, 0, 0],
+                block_tables: vec![vec![4, 1]],
+                logits_rows: vec![],
+            })
+            .unwrap();
+        let good = engine.export_kv(2, &[4]).unwrap();
+        assert!(engine.export_kv(2, &[1]).is_err());
+        assert!(engine.export_kv(2, &[8]).is_err());
+        assert!(engine.export_kv(1, &[4]).is_err());
+        assert!(engine.import_kv(2, &[4], &good[..good.len() - 1]).is_err());
+        assert!(
+            engine
+                .import_kv(2, &[4, 4], &[good.clone(), good.clone()].concat())
+                .is_err()
+        );
+        assert!(engine.import_kv(2, &[8], &good).is_err());
+        assert_eq!(engine.export_kv(2, &[4]).unwrap(), good);
+    }
+
+    #[test]
+    fn snapshot_restores_contiguous_cpu_cache_and_reset() {
+        use oktin_backend::KvTransfer;
+        let mut source = make_test_engine();
+        source.forward_logits(&[1, 2, 3, 4], 0);
+        let snapshot = source.export_kv(2, &[0, 1]).unwrap();
+        let mut restored = make_test_engine();
+        restored.import_kv(2, &[0, 1], &snapshot).unwrap();
+        let got = restored.forward_logits(&[5], 4);
+        let expected = make_test_engine().forward_logits(&[1, 2, 3, 4, 5], 0);
+        assert_logits_close(&[got], &[expected]);
+        assert!(source.export_kv(2, &[1, 0]).is_err());
+        assert!(
+            source
+                .import_kv(2, &[1], &snapshot[..snapshot.len() / 2])
+                .is_err()
+        );
+        restored.import_kv(2, &[], &[]).unwrap();
+        assert!(restored.export_kv(2, &[0]).is_err());
+    }
+
+    #[test]
+    fn snapshot_restores_cpu_token_history_for_continued_decoding() {
+        use oktin_backend::{ComputeBackend, KvTransfer};
+        let mut source = make_test_engine();
+        source.prefill(&[1, 2, 3, 4]).unwrap();
+        let snapshot = source.export_kv(2, &[0, 1]).unwrap();
+        let mut restored = make_test_engine();
+        restored.import_kv(2, &[0, 1], &snapshot).unwrap();
+        assert!(restored.restore_prefix_tokens(&[1, 2]).is_err());
+        restored.restore_prefix_tokens(&[1, 2, 3, 4]).unwrap();
+        restored.decode_step(5, 4).unwrap();
+        assert_eq!(restored.cached_tokens, vec![1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -2128,6 +2742,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adaptive_ngram_keeps_exact_cpu_greedy_output_and_stop_behavior() {
+        let prompt = [1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+        for (limit, eos) in [(24, None), (6, None), (24, Some(3))] {
+            let mut reference = make_test_engine();
+            let mut expected = Vec::new();
+            reference.generate_stream(&prompt, 24, eos, |token| {
+                expected.push(token);
+                expected.len() < limit
+            });
+            let mut adaptive = make_test_engine();
+            let mut actual = Vec::new();
+            adaptive.generate_ngram_speculative_stream_with_policy(
+                &prompt,
+                24,
+                eos,
+                oktin_protocol::SpeculativeOptions {
+                    draft_k: 8,
+                    adaptive: true,
+                },
+                |token| {
+                    actual.push(token);
+                    actual.len() < limit
+                },
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn adaptive_ngram_retains_the_existing_sampling_fallback() {
+        let prompt = [1u32, 2, 1, 2, 1, 2];
+        let mut reference = make_test_engine();
+        let mut adaptive = make_test_engine();
+        reference.sampling.temperature = 0.6;
+        adaptive.sampling.temperature = 0.6;
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        reference.generate_stream(&prompt, 12, None, |token| {
+            expected.push(token);
+            true
+        });
+        let (_, _, _, stats) = adaptive.generate_ngram_speculative_stream_with_policy(
+            &prompt,
+            12,
+            None,
+            oktin_protocol::SpeculativeOptions {
+                draft_k: 4,
+                adaptive: true,
+            },
+            |token| {
+                actual.push(token);
+                true
+            },
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(stats.rounds, 0);
     }
 
     #[test]

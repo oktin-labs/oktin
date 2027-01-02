@@ -4,10 +4,12 @@ pub mod batching;
 pub mod calibrate;
 pub mod cold_load;
 pub mod cuda_loader;
+mod loop_guard;
 pub mod noise_shed;
 pub mod profiles;
 pub mod progress;
 pub mod rocm_loader;
+pub mod telemetry;
 
 use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;
@@ -407,6 +409,8 @@ pub struct DaemonState {
     pub cuda: CudaRuntimeState,
     pub json_mode: AtomicBool,
     pub speculative_ngram: AtomicBool,
+    pub speculative_adaptive: AtomicBool,
+    pub(crate) inference: telemetry::InferenceTelemetry,
     pub speculative_k: AtomicUsize,
     pending_session_configs: Mutex<HashMap<(u64, String), String>>,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
@@ -418,6 +422,7 @@ pub struct DaemonState {
     pub continuous_scheduler: Mutex<oktin_scheduler::continuous::ContinuousScheduler>,
     pub next_seq_id: AtomicU64,
     pub model_context: AtomicUsize,
+    pub snapshots: std::sync::OnceLock<oktin_backend::PrefixSnapshots>,
     pub batching: std::sync::OnceLock<batching::BatchService>,
     pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
@@ -480,6 +485,8 @@ impl DaemonState {
             cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
             speculative_ngram: AtomicBool::new(false),
+            speculative_adaptive: AtomicBool::new(false),
+            inference: telemetry::InferenceTelemetry::default(),
             speculative_k: AtomicUsize::new(4),
             pending_session_configs: Mutex::new(HashMap::new()),
             governor_mode: Mutex::new(initial_mode),
@@ -500,6 +507,7 @@ impl DaemonState {
                 ),
             ),
             next_seq_id: AtomicU64::new(1),
+            snapshots: std::sync::OnceLock::new(),
             batching: std::sync::OnceLock::new(),
             model_context: AtomicUsize::new(0),
             profiles: Mutex::new(profile_registry),
@@ -543,6 +551,12 @@ impl DaemonState {
     }
 
     pub fn set_zdr_policy(&mut self, zdr: ZdrPolicy) {
+        if !ResidentPrefixBridge::is_enabled(&zdr) || !zdr.allow_kv_spill {
+            self.snapshots.take();
+            if let Some(service) = self.batching.get() {
+                service.revoke_snapshots();
+            }
+        }
         if let Ok(mut eng) = self.engine.lock() {
             eng.set_allow_prefix_cache(zdr.allow_prefix_cache);
         }
@@ -554,6 +568,9 @@ impl DaemonState {
                 && let Some(ce) = cpu_guard.as_mut()
             {
                 ce.clear_kv();
+                if zdr.mode != oktin_protocol::ZdrMode::Standard {
+                    ce.configure_moe_prewarm(0, zdr.mode);
+                }
             }
             #[cfg(feature = "cuda")]
             {
@@ -795,6 +812,15 @@ impl DaemonState {
         if let Ok(map) = self.active_requests.lock()
             && let Some((_, flag)) = map.get(target_id)
         {
+            // Session clearing and disconnected sockets do not solicit a save.
+            if cfg!(feature = "kv-ssd")
+                && self.zdr.allow_kv_spill
+                && ResidentPrefixBridge::is_enabled(&self.zdr)
+                && let Some(svc) = self.batching.get()
+                && !flag.load(Ordering::Acquire)
+            {
+                svc.request_checkpoint(flag);
+            }
             flag.store(true, Ordering::SeqCst);
             return true;
         }
@@ -1298,6 +1324,7 @@ pub(crate) struct StreamEmitter {
     text_buf: String,
     delta_buf: Vec<u8>,
     json_constraint: Option<oktin_core::grammar::JsonConstraint>,
+    loop_guard: loop_guard::TokenLoopGuard,
 }
 
 impl StreamEmitter {
@@ -1307,7 +1334,21 @@ impl StreamEmitter {
             text_buf: String::with_capacity(64),
             delta_buf: Vec::with_capacity(128),
             json_constraint,
+            loop_guard: loop_guard::TokenLoopGuard::new(false),
         }
+    }
+
+    pub(crate) fn with_loop_guard(mut self, enabled: bool) -> Self {
+        self.loop_guard = loop_guard::TokenLoopGuard::new(enabled);
+        self
+    }
+
+    pub(crate) fn loop_stopped(&self) -> bool {
+        self.loop_guard.tripped()
+    }
+
+    pub(crate) fn output_count(&self) -> usize {
+        self.loop_guard.observed()
     }
 
     fn emit_str(&mut self, writer: &Arc<Mutex<IpcStream>>, req_id: &str, piece: &str) -> bool {
@@ -1331,6 +1372,19 @@ impl StreamEmitter {
     }
 
     pub(crate) fn emit_token(
+        &mut self,
+        writer: &Arc<Mutex<IpcStream>>,
+        req_id: &str,
+        tokenizer: Option<&BpeTokenizer>,
+        tok_id: u32,
+    ) -> bool {
+        if !self.emit_raw_token(writer, req_id, tokenizer, tok_id) {
+            return false;
+        }
+        !self.loop_guard.observe(tok_id)
+    }
+
+    fn emit_raw_token(
         &mut self,
         writer: &Arc<Mutex<IpcStream>>,
         req_id: &str,
@@ -1379,6 +1433,15 @@ impl StreamEmitter {
         self.text_buf = text;
         ok
     }
+}
+
+pub(crate) fn format_guarded_done(id: &str, usage: TokenUsage, loop_stopped: bool) -> String {
+    let mut line = format_done(id, usage);
+    if loop_stopped {
+        line.pop();
+        line.push_str(",\"stop_reason\":\"loop_guard\"}");
+    }
+    line
 }
 
 mod dispatch;

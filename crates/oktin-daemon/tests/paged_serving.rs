@@ -152,6 +152,10 @@ fn fixture(dir: &Path) -> PathBuf {
 
 impl TestDaemon {
     fn start() -> (Self, IpcClient) {
+        Self::start_with(&[])
+    }
+
+    fn start_with(extra: &[&str]) -> (Self, IpcClient) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -194,10 +198,10 @@ impl TestDaemon {
             .env("XDG_STATE_HOME", dir.join("state"))
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
-        if std::env::var("OKTIN_PAGED_TEST_STRICT").as_deref() == Ok("1") {
+        if extra.is_empty() && std::env::var("OKTIN_PAGED_TEST_STRICT").as_deref() == Ok("1") {
             command.args(["--zdr-mode", "strict"]);
         }
-        let child = command.spawn().expect("start daemon process");
+        let child = command.args(extra).spawn().expect("start daemon process");
         let mut daemon = Self { child, dir, socket };
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -435,4 +439,143 @@ fn real_daemon_mixed_streams_cancel_and_context_limits() {
         Some(2.0),
         "{stats}"
     );
+    #[cfg(not(feature = "inference-metrics"))]
+    assert!(!stats.contains("\"inference\":"));
+    #[cfg(feature = "inference-metrics")]
+    {
+        assert_eq!(
+            extract_json_f64(&stats, "inference_completed_requests"),
+            Some(3.0),
+            "{stats}"
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_cached_tokens"),
+            Some(0.0),
+            "{stats}"
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_output_tokens"),
+            Some(10.0),
+            "{stats}"
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_ttft_samples"),
+            Some(3.0),
+            "{stats}"
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_active_requests"),
+            Some(0.0),
+            "{stats}"
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_queued_requests"),
+            Some(0.0),
+            "{stats}"
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_kv_blocks_occupied"),
+            Some(0.0),
+            "{stats}"
+        );
+        assert!(!stats.contains("a b c d"));
+
+        for format in ["json", "prometheus"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_oktin"))
+                .args(["metrics", "--format", format, "--socket"])
+                .arg(&daemon.socket)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            if format == "json" {
+                assert_eq!(
+                    extract_json_f64(&text, "oktin_inference_available"),
+                    Some(1.0),
+                    "{text}"
+                );
+                assert_eq!(
+                    extract_json_f64(&text, "oktin_inference_completed_requests"),
+                    Some(3.0),
+                    "{text}"
+                );
+            } else {
+                assert!(text.contains("oktin_inference_available 1\n"), "{text}");
+                assert!(
+                    text.contains("oktin_inference_completed_requests 3\n"),
+                    "{text}"
+                );
+            }
+            assert!(!text.contains("a b c d"));
+        }
+    }
+}
+
+#[cfg(feature = "kv-ssd")]
+fn cached_turn(client: &mut IpcClient, id: &str, ch: &str) -> (usize, Vec<String>) {
+    configure(client, id, 4);
+    let prompt = std::iter::repeat_n(ch, 50).collect::<Vec<_>>().join(" ");
+    send(
+        client,
+        request(id, Method::InferStream, Some(&prompt), None),
+    );
+    let mut deltas = Vec::new();
+    loop {
+        let line = read(client);
+        match extract_json_string(&line, "event").as_deref() {
+            Some("progress") => (),
+            Some("delta") => deltas.push(extract_json_string(&line, "text").unwrap()),
+            Some("done") => {
+                return (
+                    extract_json_f64(&line, "cached_tokens").unwrap() as usize,
+                    deltas,
+                );
+            }
+            _ => panic!("unexpected frame {line}"),
+        }
+    }
+}
+
+#[cfg(feature = "kv-ssd")]
+#[test]
+fn ssd_restore_survives_process_restart_and_respects_scope() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    // Use a distinct name even when two clock reads return the same timestamp.
+    let dir = std::env::temp_dir().join(format!("oktin-ssd-{}-{nonce}", std::process::id()));
+    let run = |scope: &str, ch: &str| {
+        let (_server, mut client) = TestDaemon::start_with(&[
+            "--zdr-mode",
+            "standard",
+            "--allow-kv-spill",
+            "--allow-prefix-cache",
+            "--kv-cache-ssd",
+            dir.to_str().unwrap(),
+            "--kv-cache-scope",
+            scope,
+        ]);
+        let result = cached_turn(&mut client, "test", ch);
+        send(
+            &mut client,
+            request("metrics", Method::MemoryStats, None, None),
+        );
+        let metrics = read(&mut client);
+        assert_eq!(
+            extract_json_f64(&metrics, "inference_cached_tokens"),
+            Some(result.0 as f64),
+            "{metrics}"
+        );
+        result
+    };
+    let cold = run("a", "a");
+    assert_eq!(cold.0, 0);
+    assert_eq!(cold.1.len(), 4);
+    assert_eq!(run("b", "a").0, 0);
+    assert_eq!(run("a", "b").0, 0);
+    let warm = run("a", "a");
+    assert!(warm.0 >= 48);
+    assert_eq!(cold.1, warm.1);
+    fs::remove_dir_all(dir).unwrap();
 }

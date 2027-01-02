@@ -2482,6 +2482,22 @@ impl HostWeight {
         }
     }
 
+    /// Faults the existing resident weight pages in without changing their contents.
+    fn touch_pages(&self) {
+        match self {
+            Self::Bf16 { data, .. } => touch_slice_pages(data),
+            Self::Q4(matrix) => {
+                touch_slice_pages(&matrix.packed);
+                touch_slice_pages(&matrix.scales);
+            }
+            Self::Ladder(matrix) => touch_slice_pages(&matrix.blocks),
+            Self::Ternary158 { packed, scales, .. } => {
+                touch_slice_pages(packed);
+                touch_slice_pages(scales);
+            }
+        }
+    }
+
     #[inline]
     fn dot_row(&self, r: usize, x: PreparedInputRef<'_>) -> f32 {
         match self {
@@ -3060,6 +3076,25 @@ impl HostWeight {
     }
 }
 
+/// A volatile read per 4 KiB visits all pages on the supported hosts, including
+/// larger OS pages. These are existing allocations; no request data is saved.
+fn touch_slice_pages<T: Copy>(values: &[T]) {
+    let element_size = std::mem::size_of::<T>();
+    if element_size == 0 || values.is_empty() {
+        return;
+    }
+    let stride = (4096 / element_size).max(1);
+    for index in (0..values.len()).step_by(stride) {
+        // SAFETY: index is within the initialized slice and T is Copy.
+        let value = unsafe { std::ptr::read_volatile(values.as_ptr().add(index)) };
+        std::hint::black_box(value);
+    }
+    // Include a trailing partial page when the allocation is not page aligned.
+    // SAFETY: the slice was checked nonempty and the final element is initialized.
+    let value = unsafe { std::ptr::read_volatile(values.as_ptr().add(values.len() - 1)) };
+    std::hint::black_box(value);
+}
+
 #[inline]
 pub(crate) fn gelu_tanh(g: f32) -> f32 {
     const SQRT_2_OVER_PI: f32 = 0.797_884_6;
@@ -3518,6 +3553,21 @@ pub struct CpuMoeExpert {
     pub gate_w: HostWeight,
     pub up_w: HostWeight,
     pub down_w: HostWeight,
+}
+
+impl CpuMoeExpert {
+    fn memory_bytes(&self) -> usize {
+        self.gate_w
+            .memory_bytes()
+            .saturating_add(self.up_w.memory_bytes())
+            .saturating_add(self.down_w.memory_bytes())
+    }
+
+    fn touch_pages(&self) {
+        self.gate_w.touch_pages();
+        self.up_w.touch_pages();
+        self.down_w.touch_pages();
+    }
 }
 
 /// Sparse MoE router + experts block (Mixtral / Qwen2-MoE / Qwen3-MoE).

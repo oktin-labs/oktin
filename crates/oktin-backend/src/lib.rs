@@ -3,7 +3,10 @@
 //! All execution backends (`cpu`, `cuda`, `vulkan`, `metal`, `rocm`) implement
 //! [`ComputeBackend`] so the scheduler and engine remain 100% backend-agnostic.
 
+pub mod host_kv;
 pub mod math;
+mod snapshot;
+pub use snapshot::{KvTransfer, PrefixSnapshots, SnapshotConfig};
 mod paged;
 pub mod parity;
 pub use paged::{PagedBackend, PagedBatch};
@@ -110,6 +113,17 @@ pub struct BackendStats {
 
 /// Common contract implemented by all Oktin execution backends.
 pub trait ComputeBackend: Send + Sync {
+    /// Optional access to complete prefix state. Unsupported layouts must decline.
+    fn kv_transfer(&mut self) -> Option<&mut dyn KvTransfer> {
+        None
+    }
+
+    /// Restore any history needed for penalties after importing contiguous KV.
+    /// Stateless logit producers do not need a token history.
+    fn restore_prefix_tokens(&mut self, _tokens: &[u32]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Human-readable backend identifier (e.g. `"cpu"`, `"cuda"`, `"vulkan"`, `"metal"`, `"rocm"`).
     fn backend_name(&self) -> &'static str;
 

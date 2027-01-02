@@ -798,6 +798,264 @@ impl ResidentCudaEngine {
     }
 }
 
+impl ResidentCudaEngine {
+    /// Per-token bytes in K, V, K-scale and V-scale buffers respectively.
+    fn snapshot_strides(&self) -> Result<[usize; 4], String> {
+        let c = &self.cfg;
+        let scales = c.num_kv_heads.checked_mul(4).ok_or("KV stride overflow")?;
+        match self.paged_mode() {
+            0 => {
+                let size = c.kv_dim.checked_mul(2).ok_or("KV stride overflow")?;
+                Ok([size, size, 0, 0])
+            }
+            1 => Ok([c.kv_dim, c.kv_dim, scales, scales]),
+            _ if c.kv_dim % 2 == 0 => Ok([c.kv_dim, c.kv_dim / 2, scales, scales]),
+            _ => Err("invalid packed KV dimensions".into()),
+        }
+    }
+
+    fn validate_snapshot_shape(&self, block_size: usize) -> Result<usize, String> {
+        let c = &self.cfg;
+        if block_size == 0
+            || block_size > c.max_seq
+            || self.layers.is_empty()
+            || self.cpu_layer_count() != 0
+            || self.pipeline_bridge.is_some()
+            || c.num_heads == 0
+            || c.num_kv_heads == 0
+            || !c.num_heads.is_multiple_of(c.num_kv_heads)
+            || c.head_dim == 0
+            || c.head_dim > 256
+            || c.head_dim % 2 != 0
+            || c.num_heads.checked_mul(c.head_dim) != Some(c.q_dim)
+            || c.num_kv_heads.checked_mul(c.head_dim) != Some(c.kv_dim)
+            || (c.rotary_dim != 0 && (c.rotary_dim > c.head_dim || c.rotary_dim % 2 != 0))
+        {
+            return Err("unsupported CUDA KV snapshot configuration".into());
+        }
+        if let Some((expected, count)) = self.paged_config {
+            if expected != block_size {
+                return Err("paged CUDA block size mismatch".into());
+            }
+            self.check_paged_shape(expected, count)?;
+        }
+        let strides = self.snapshot_strides()?;
+        strides
+            .iter()
+            .try_fold(0usize, |total, stride| total.checked_add(*stride))
+            .and_then(|v| v.checked_mul(block_size))
+            .and_then(|v| v.checked_mul(self.layers.len()))
+            .ok_or_else(|| "KV snapshot size overflow".into())
+    }
+
+    // Geometry outlives memory pressure trims. Live buffers are required
+    // only when a transfer actually begins, after kv_alloc.
+    fn validate_snapshot_storage(&self) -> Result<(), String> {
+        let c = &self.cfg;
+        let strides = self.snapshot_strides()?;
+        for (buffers, stride) in [
+            (&self.k_caches, strides[0]),
+            (&self.v_caches, strides[1]),
+            (&self.k_scales, strides[2]),
+            (&self.v_scales, strides[3]),
+        ] {
+            let expected = c
+                .max_seq
+                .checked_mul(stride)
+                .ok_or("KV allocation size overflow")?;
+            if (stride == 0 && !buffers.is_empty())
+                || (stride != 0
+                    && (buffers.len() != self.layers.len()
+                        || buffers.iter().any(|b| b.bytes() != expected)))
+            {
+                return Err("CUDA KV buffers do not match the current configuration".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_snapshot_blocks(
+        &self,
+        block_size: usize,
+        blocks: &[usize],
+    ) -> Result<usize, String> {
+        let block_bytes = self.validate_snapshot_shape(block_size)?;
+        self.validate_snapshot_storage()?;
+        let tokens = blocks
+            .len()
+            .checked_mul(block_size)
+            .ok_or("KV prefix size overflow")?;
+        if tokens > self.cfg.max_seq {
+            return Err("KV prefix exceeds context capacity".into());
+        }
+        if let Some((_, count)) = self.paged_config {
+            let mut ids = HashSet::new();
+            for &id in blocks {
+                if id >= count || !ids.insert(id) {
+                    return Err("invalid or duplicate KV page".into());
+                }
+            }
+        } else if blocks.iter().copied().ne(0..blocks.len()) {
+            return Err("contiguous KV snapshots require consecutive block IDs".into());
+        }
+        block_bytes
+            .checked_mul(blocks.len())
+            .ok_or_else(|| "KV snapshot size overflow".into())
+    }
+
+    /// Build and bound-check the entire copy plan before performing any DMA.
+    fn snapshot_slices(
+        &self,
+        block_size: usize,
+        blocks: &[usize],
+    ) -> Result<Vec<(*mut c_void, usize)>, String> {
+        let strides = self.snapshot_strides()?;
+        let mut slices = Vec::new();
+        let count = blocks
+            .len()
+            .checked_mul(self.layers.len())
+            .and_then(|v| v.checked_mul(4))
+            .ok_or("KV copy plan overflow")?;
+        slices
+            .try_reserve_exact(count)
+            .map_err(|_| "KV copy plan allocation failed")?;
+        for &block in blocks {
+            let start = block.checked_mul(block_size).ok_or("KV offset overflow")?;
+            for layer in 0..self.layers.len() {
+                for (buffers, stride) in [
+                    (&self.k_caches, strides[0]),
+                    (&self.v_caches, strides[1]),
+                    (&self.k_scales, strides[2]),
+                    (&self.v_scales, strides[3]),
+                ] {
+                    if stride == 0 {
+                        continue;
+                    }
+                    let buf = &buffers[layer];
+                    let offset = start.checked_mul(stride).ok_or("KV offset overflow")?;
+                    let len = block_size
+                        .checked_mul(stride)
+                        .ok_or("KV page size overflow")?;
+                    if offset.checked_add(len).is_none_or(|end| end > buf.bytes()) {
+                        return Err("KV page exceeds CUDA allocation".into());
+                    }
+                    // SAFETY: the offset and length are inside this live device allocation.
+                    slices.push((unsafe { buf.as_ptr().byte_add(offset) }, len));
+                }
+            }
+        }
+        Ok(slices)
+    }
+}
+
+impl oktin_backend::KvTransfer for ResidentCudaEngine {
+    fn kv_layout(&self) -> Result<String, String> {
+        self.validate_snapshot_shape(self.paged_config.map_or(1, |(block, _)| block))?;
+        let c = &self.cfg;
+        Ok(format!(
+            "cuda:{}:{}:v1:layers={}:hidden={}:q={}:kv={}:heads={}:kv_heads={}:head_dim={}:rotary={}:rope={:08x}",
+            if self.paged_config.is_some() {
+                "paged"
+            } else {
+                "contiguous"
+            },
+            self.kv_quant.as_str(),
+            self.layers.len(),
+            c.hidden,
+            c.q_dim,
+            c.kv_dim,
+            c.num_heads,
+            c.num_kv_heads,
+            c.head_dim,
+            c.rotary_dim,
+            c.rope_theta.to_bits()
+        ))
+    }
+
+    fn kv_block_bytes(&self, block_size: usize) -> Result<usize, String> {
+        self.validate_snapshot_shape(block_size)
+    }
+
+    fn export_kv(&mut self, block_size: usize, blocks: &[usize]) -> Result<Vec<u8>, String> {
+        let len = self.validate_snapshot_blocks(block_size, blocks)?;
+        if self.paged_config.is_none()
+            && self
+                .cached_tokens
+                .len()
+                .max(self.snapshot_prefix_len.unwrap_or(0))
+                < blocks.len() * block_size
+        {
+            return Err("contiguous CUDA KV prefix is not initialized".into());
+        }
+        let slices = self.snapshot_slices(block_size, blocks)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| "KV snapshot allocation failed")?;
+        out.resize(len, 0);
+        if slices.is_empty() {
+            return Ok(out);
+        }
+        check(unsafe { oktin_cuda_synchronize() })?;
+        self.paged_stream()?;
+        let _guard = StreamGuard(self.decode_stream);
+        let mut offset = 0;
+        for (ptr, size) in slices {
+            // SAFETY: the plan checked device ranges; the output stays alive until synchronization.
+            check(unsafe {
+                oktin_cuda_memcpy_d2h_async(
+                    out.as_mut_ptr().add(offset).cast(),
+                    ptr,
+                    size,
+                    self.decode_stream,
+                )
+            })?;
+            offset += size;
+        }
+        check(unsafe { oktin_cuda_stream_sync(self.decode_stream) })?;
+        Ok(out)
+    }
+
+    fn import_kv(
+        &mut self,
+        block_size: usize,
+        blocks: &[usize],
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let len = self.validate_snapshot_blocks(block_size, blocks)?;
+        if bytes.len() != len {
+            return Err("invalid KV snapshot size".into());
+        }
+        let slices = self.snapshot_slices(block_size, blocks)?;
+        if self.paged_config.is_none() {
+            // A failed DMA must not leave the old prefix marked valid.
+            self.clear_kv();
+        }
+        if !slices.is_empty() {
+            check(unsafe { oktin_cuda_synchronize() })?;
+            self.paged_stream()?;
+            let _guard = StreamGuard(self.decode_stream);
+            let mut offset = 0;
+            for (ptr, size) in slices {
+                // SAFETY: the plan checked device ranges; the input stays alive until synchronization.
+                check(unsafe {
+                    oktin_cuda_memcpy_h2d_async(
+                        ptr,
+                        bytes.as_ptr().add(offset).cast(),
+                        size,
+                        self.decode_stream,
+                    )
+                })?;
+                offset += size;
+            }
+            check(unsafe { oktin_cuda_stream_sync(self.decode_stream) })?;
+        }
+        if self.paged_config.is_none() {
+            self.snapshot_prefix_len = Some(blocks.len() * block_size);
+        }
+        Ok(())
+    }
+}
+
 impl PagedBackend for ResidentCudaEngine {
     fn prepare_paged(&mut self, block_size: usize, num_blocks: usize) -> Result<(), String> {
         self.check_paged_shape(block_size, num_blocks)?;
@@ -864,6 +1122,9 @@ mod tests {
         DeviceWeight::upload_bf16(&bf16(&values)).unwrap()
     }
     fn engine() -> ResidentCudaEngine {
+        engine_with_mode(oktin_protocol::KvMode::Bf16)
+    }
+    fn engine_with_mode(mode: oktin_protocol::KvMode) -> ResidentCudaEngine {
         let cfg = ResidentConfig {
             hidden: 64,
             q_dim: 64,
@@ -899,8 +1160,15 @@ mod tests {
                 }
             })
             .collect();
-        let mut engine =
-            ResidentCudaEngine::new(cfg, weight(16, 64, 0.7), norm(64), None, layers).unwrap();
+        let mut engine = ResidentCudaEngine::new_with_kv_quant(
+            cfg,
+            weight(16, 64, 0.7),
+            norm(64),
+            None,
+            layers,
+            mode,
+        )
+        .unwrap();
         engine.use_cuda_graph = false;
         engine
     }
@@ -918,6 +1186,60 @@ mod tests {
                 "logit {i}: paged={a} sequential={b}"
             );
         }
+    }
+
+    #[test]
+    fn adaptive_speculation_preserves_cuda_greedy_tokens() {
+        let prompt = [1u32, 2, 1, 2, 1, 2];
+        let mut reference = engine();
+        let mut expected = Vec::new();
+        reference
+            .generate_stream(&prompt, 8, None, |token| {
+                expected.push(token);
+                true
+            })
+            .unwrap();
+
+        let mut ngram = engine();
+        let mut got_ngram = Vec::new();
+        ngram
+            .generate_ngram_speculative_stream_with_policy(
+                &prompt,
+                8,
+                None,
+                oktin_protocol::SpeculativeOptions {
+                    draft_k: 4,
+                    adaptive: true,
+                },
+                &mut || false,
+                |token| {
+                    got_ngram.push(token);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(got_ngram, expected);
+
+        let mut target = engine();
+        let mut draft = engine();
+        let mut got_draft = Vec::new();
+        target
+            .generate_speculative_stream_with_policy(
+                &mut draft,
+                &prompt,
+                8,
+                None,
+                oktin_protocol::SpeculativeOptions {
+                    draft_k: 4,
+                    adaptive: true,
+                },
+                |token| {
+                    got_draft.push(token);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(got_draft, expected);
     }
 
     fn staging_addresses(engine: &ResidentCudaEngine) -> Vec<usize> {
@@ -980,6 +1302,138 @@ mod tests {
             assert!(raw.iter().all(|&b| b == 0), "staging buffer was not wiped");
         }
         assert!(staged.host_logits.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn snapshot_restores_contiguous_cuda_cache_and_reset() {
+        use oktin_backend::{ComputeBackend, KvTransfer};
+        let mut source = engine();
+        let mut restored = engine();
+        source.prefill(&[1, 2, 3, 4]).unwrap();
+        let snapshot = source.export_kv(2, &[0, 1]).unwrap();
+        let layout = restored.kv_layout().unwrap();
+        restored.trim();
+        assert_eq!(restored.kv_layout().unwrap(), layout);
+        assert!(restored.import_kv(2, &[0, 1], &snapshot).is_err());
+        restored.kv_alloc(6).unwrap();
+        restored.import_kv(2, &[0, 1], &snapshot).unwrap();
+        assert!(restored.decode_step(5, 4).is_err()); // token history is required for the penalty
+        restored.restore_prefix_tokens(&[1, 2, 3, 4]).unwrap();
+        let got = restored.decode_step(5, 4).unwrap();
+        let expected = source.decode_step(5, 4).unwrap();
+        close(&got, &expected);
+        close(
+            &restored.decode_step(6, 5).unwrap(),
+            &source.decode_step(6, 5).unwrap(),
+        );
+        assert_eq!(
+            restored.export_kv(2, &[0, 1, 2]).unwrap(),
+            source.export_kv(2, &[0, 1, 2]).unwrap()
+        );
+        assert!(source.export_kv(2, &[1, 0]).is_err());
+        assert!(
+            source
+                .import_kv(2, &[1], &snapshot[..snapshot.len() / 2])
+                .is_err()
+        );
+        restored.import_kv(2, &[], &[]).unwrap();
+        assert!(restored.export_kv(2, &[0]).is_err());
+    }
+
+    #[test]
+    fn snapshot_reexports_contiguous_cuda_prefix_without_token_history_when_penalty_is_disabled() {
+        use oktin_backend::{ComputeBackend, KvTransfer};
+        let mut source = engine();
+        let mut restored = engine();
+        source.repetition_penalty = 1.0;
+        restored.repetition_penalty = 1.0;
+        source.prefill(&[1, 2, 3, 4]).unwrap();
+        let snapshot = source.export_kv(2, &[0, 1]).unwrap();
+        let layout = restored.kv_layout().unwrap();
+        restored.trim();
+        assert_eq!(restored.kv_layout().unwrap(), layout);
+        assert!(restored.import_kv(2, &[0, 1], &snapshot).is_err());
+        restored.kv_alloc(6).unwrap();
+        restored.import_kv(2, &[0, 1], &snapshot).unwrap();
+        restored.decode_step(5, 4).unwrap();
+        restored.decode_step(6, 5).unwrap();
+        assert_eq!(restored.export_kv(2, &[0, 1]).unwrap(), snapshot);
+        assert_eq!(
+            restored.export_kv(2, &[0, 1, 2]).unwrap().len(),
+            snapshot.len() * 3 / 2
+        );
+    }
+
+    #[test]
+    fn snapshot_restores_fragmented_pages_for_every_kv_mode() {
+        use oktin_backend::KvTransfer;
+        use oktin_protocol::KvMode;
+        for mode in [
+            KvMode::Bf16,
+            KvMode::Q8,
+            KvMode::K8V4,
+            KvMode::Turbo,
+            KvMode::Affine8,
+            KvMode::Affine4,
+        ] {
+            let mut source = engine_with_mode(mode);
+            let mut cold = engine_with_mode(mode);
+            source.prepare_paged(2, 8).unwrap();
+            cold.prepare_paged(2, 8).unwrap();
+            let batch = |tokens: Vec<u32>,
+                         positions: Vec<usize>,
+                         pages: Vec<usize>,
+                         logits_rows: Vec<usize>| PagedBatch {
+                block_size: 2,
+                seq_indices: vec![0; tokens.len()],
+                tokens,
+                positions,
+                block_tables: vec![pages],
+                logits_rows,
+            };
+            source
+                .forward_batch(&batch(
+                    vec![1, 2, 3, 4],
+                    vec![0, 1, 2, 3],
+                    vec![4, 1],
+                    vec![],
+                ))
+                .unwrap();
+            source
+                .forward_batch(&batch(vec![8, 9], vec![0, 1], vec![6], vec![]))
+                .unwrap();
+            let unrelated = source.export_kv(2, &[6]).unwrap();
+            let snapshot = source.export_kv(2, &[4, 1]).unwrap();
+            assert_eq!(snapshot.len(), 2 * source.kv_block_bytes(2).unwrap());
+            source.import_kv(2, &[5, 2], &snapshot).unwrap();
+            assert_eq!(source.export_kv(2, &[5, 2]).unwrap(), snapshot);
+            assert_eq!(source.export_kv(2, &[6]).unwrap(), unrelated);
+            let restored = source
+                .forward_batch(&batch(vec![5], vec![4], vec![5, 2, 7], vec![0]))
+                .unwrap();
+            let expected = cold
+                .forward_batch(&batch(
+                    vec![1, 2, 3, 4, 5],
+                    vec![0, 1, 2, 3, 4],
+                    vec![0, 3, 7],
+                    vec![4],
+                ))
+                .unwrap();
+            close(&restored[0], &expected[0]);
+            assert!(
+                source
+                    .import_kv(2, &[4], &snapshot[..snapshot.len() / 2 - 1])
+                    .is_err()
+            );
+            assert!(source.import_kv(2, &[4, 4], &snapshot).is_err());
+            assert!(
+                source
+                    .import_kv(2, &[8], &snapshot[..snapshot.len() / 2])
+                    .is_err()
+            );
+            assert!(source.export_kv(3, &[4]).is_err());
+            assert_eq!(source.export_kv(2, &[6]).unwrap(), unrelated);
+        }
     }
 
     #[test]

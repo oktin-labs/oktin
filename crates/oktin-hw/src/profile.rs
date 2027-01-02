@@ -658,3 +658,66 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn prefix_budget_reserves_headroom_and_skips_shared_memory() {
+    assert_eq!(prefix_budget_mb(8192, 2048, false, None), 1536);
+    assert_eq!(prefix_budget_mb(8192, 2048, false, Some(0)), 0);
+    assert_eq!(prefix_budget_mb(8192, 2048, true, Some(64)), 0);
+    assert_eq!(prefix_budget_mb(1024, 2048, false, Some(5000)), 0);
+    assert_eq!(prefix_budget_mb(u64::MAX, 2048, false, None), 0);
+    assert_eq!(prefix_budget_mb(4096, 2048, false, Some(5000)), 1024);
+    assert_eq!(prefix_budget_mb(102400, 2048, false, None), 4096);
+}
+
+/// Host copies are useful only when the device has separate memory. Budget
+/// after model upload, leave room for I/O staging, and disable on unknown RAM.
+pub fn prefix_budget_mb(available: u64, reserve: u64, shared: bool, requested: Option<u64>) -> u64 {
+    if shared || available == u64::MAX {
+        return 0;
+    }
+    let safe = available.saturating_sub(reserve);
+    requested.unwrap_or((safe / 4).min(4096)).min(safe / 2)
+}
+
+pub fn available_prefix_ram_mb() -> u64 {
+    let available = crate::available_ram_mb();
+    if available == u64::MAX {
+        return 0;
+    }
+    let Some(limit) = detect_cgroup_memory_limit_bytes() else {
+        return available;
+    };
+    let used = [
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    ]
+    .iter()
+    .find_map(|p| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok());
+    used.map_or(0, |n| available.min(limit.saturating_sub(n) >> 20))
+}
+
+/// Supplemental hints for integrated GPUs that can appear in a standard
+/// desktop PCI inventory. Unknown devices can disable staging with a zero cap.
+pub fn known_shared_adapter(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "gb10",
+        "dgx spark",
+        "thor",
+        "strix halo",
+        "radeon 8060s",
+        "radeon 8050s",
+        "gfx1151",
+    ]
+    .iter()
+    .any(|tag| name.contains(tag))
+}
+
+#[test]
+fn shared_adapter_hints() {
+    for name in ["NVIDIA GB10", "AMD Radeon 8060S", "NVIDIA Thor"] {
+        assert!(known_shared_adapter(name));
+    }
+    assert!(!known_shared_adapter("NVIDIA RTX 3090"));
+}

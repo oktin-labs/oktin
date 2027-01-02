@@ -24,7 +24,7 @@ gh attestation verify SHA256SUMS.txt --repo oktin-labs/oktin
 | Rust toolchain | `1.101` | `.github/workflows/release-assets.yml` |
 | Rust edition | `2024` | `Cargo.toml` |
 | Lockfile enforcement | `--locked` | All CI, matrix, and release build/check/clippy/test commands |
-| Release profile | `opt-level = "z"` default (`opt-level = 3` on `oktin-core`, `oktin-quant`, `oktin-backend`, `oktin-cuda`), `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | `[profile.release]` in `Cargo.toml` |
+| Release profile | `opt-level = "z"` default (`opt-level = "s"` on `oktin-core` and `oktin-quant`), `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | `[profile.release]` in `Cargo.toml` |
 | Deterministic timestamp | `SOURCE_DATE_EPOCH=1700000000` | `.github/workflows/ci.yml`, `.github/workflows/release-assets.yml` |
 | Source path remapping | `RUSTFLAGS="--remap-path-prefix=<workspace>=/oktin"` | `.github/workflows/ci.yml`, `.github/workflows/release-assets.yml` (POSIX) |
 

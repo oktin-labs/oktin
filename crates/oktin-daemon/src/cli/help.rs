@@ -59,6 +59,10 @@ pub fn print_command_help(cmd: &str) -> bool {
                --max-num-seqs <n>     Continuous batching, limit live sequences (default: 1)\n\
                --max-model-len <n>    Paged context per request, prompt + output (alias: --ctx)\n\
                --max-num-batched-tokens <n>  Mixed step budget, at least max-num-seqs (default: 256 or more)\n\
+               --kv-cache-ssd <dir>   Save KV prefixes (build with --features kv-ssd)\n\
+               --kv-cache-ssd-mib <n> Total disk limit in MiB (default 8192)\n\
+               --kv-cache-ram-mib <n> Host prefix budget (auto on discrete GPUs, 0 to disable)\n\
+               --kv-cache-scope <id>  Private single-tenant deployment ID, required for SSD\n\
                --kv-cache-tokens <n>  Shared pool in tokens (default: one rounded context per sequence)\n\
                --block-size <n>       Tokens per physical KV block (default: 16)\n\
                --max-queue-depth <n>  Waiting requests (default: 32)\n\
@@ -66,6 +70,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --speculative <mode>   off | ngram | draft (overrides OKTIN_SPECULATIVE)\n\
                --draft-model <path>   Required for explicit draft mode (CUDA only)\n\
                --speculative-k <n>    Draft lookahead token count (1-8, default: 4)\n\
+               --speculative-adaptive  Tune lookahead from per-request measured throughput\n\
                --speculative-ngram    Opt-in suffix n-gram self-speculation (greedy only)\n\
                --shed-noise           Opt-in pre-tokenize noise shedding\n\
                --socket <path>        Override Unix domain socket / IPC endpoint\n\
@@ -97,6 +102,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --speculative <mode>                off | ngram | draft for a new daemon (overrides OKTIN_SPECULATIVE)\n\
                --draft-model <path>                Required for explicit draft mode (CUDA only)\n\
                --speculative-k <n>                 Draft lookahead (1-8, default: 4)\n\
+               --speculative-adaptive              Tune lookahead from per-request measured throughput\n\
                --speculative-ngram                 Opt-in suffix n-gram self-speculation (greedy only)\n\
                --shed-noise                        Opt-in pre-tokenize noise shedding\n\
                --zdr-mode <mode>                   ZDR policy: strict | ephemeral | standard\n\
@@ -256,9 +262,10 @@ pub fn print_command_help(cmd: &str) -> bool {
         }
         "metrics" => {
             "Export stateless runtime metrics in Prometheus or JSON format.\n\n\
-             Usage:\n  oktin metrics [--format <prometheus|json>]\n\n\
+             Usage:\n  oktin metrics [--format <prometheus|json>] [--socket <path>]\n\n\
              Flags:\n\
                --format <fmt>   Output format (prometheus | json, default: prometheus)\n\
+               --socket <path>  Daemon socket (default: standard socket)\n\
                -h, --help       Show this help"
         }
         "cache" => {
@@ -284,6 +291,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --speculative <mode> off | ngram | draft for a new daemon (overrides OKTIN_SPECULATIVE)\n\
                --draft-model <path> Required for explicit draft mode (CUDA only)\n\
                --speculative-k <n> Draft lookahead (1-8, default: 4)\n\
+               --speculative-adaptive Tune lookahead from per-request measured throughput\n\
                --max-tokens <n>    Max generated tokens per run (1..=2048)\n\
                --ctx <n>           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --runs <n>          Number of measured iterations (default: 1)\n\

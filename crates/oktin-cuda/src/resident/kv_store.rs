@@ -108,6 +108,7 @@ impl ResidentCudaEngine {
     }
 
     pub fn clear_kv(&mut self) {
+        self.snapshot_prefix_len = None;
         oktin_protocol::zeroize_u32(&mut self.cached_tokens);
         self.cached_tokens.clear();
         if let Some(overflow) = &mut self.cpu_overflow {
@@ -364,6 +365,9 @@ impl ResidentCudaEngine {
             self.clear_kv();
             return;
         }
+        if let Some(len) = &mut self.snapshot_prefix_len {
+            *len = (*len).min(new_len);
+        }
         if new_len < self.cached_tokens.len() {
             oktin_protocol::zeroize_u32(&mut self.cached_tokens[new_len..]);
             self.cached_tokens.truncate(new_len);
@@ -386,6 +390,24 @@ impl ResidentCudaEngine {
 
 #[cfg(feature = "cuda")]
 impl oktin_backend::ComputeBackend for ResidentCudaEngine {
+    fn kv_transfer(&mut self) -> Option<&mut dyn oktin_backend::KvTransfer> {
+        Some(self)
+    }
+
+    fn restore_prefix_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        if self.paged_config.is_some() || self.snapshot_prefix_len != Some(tokens.len()) {
+            return Err("token history does not match the contiguous CUDA KV prefix".into());
+        }
+        let mut history = Vec::new();
+        history
+            .try_reserve_exact(tokens.len())
+            .map_err(|_| "token history allocation failed")?;
+        history.extend_from_slice(tokens);
+        oktin_protocol::zeroize_u32(&mut self.cached_tokens);
+        self.cached_tokens = history;
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "cuda"
     }
@@ -476,8 +498,25 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
     ) -> Result<Vec<f32>, oktin_protocol::EngineError> {
         self.ensure_kv_allocated()
             .map_err(|e| oktin_protocol::EngineError::new("cuda_kv", e.to_string()))?;
+        if let Some(len) = self.snapshot_prefix_len {
+            if pos != len || pos >= self.cfg.max_seq {
+                return Err(oktin_protocol::EngineError::new(
+                    "cuda_kv",
+                    "decode position does not follow the restored prefix",
+                ));
+            }
+            if self.repetition_penalty > 1.0 && self.cached_tokens.len() != pos {
+                return Err(oktin_protocol::EngineError::new(
+                    "cuda_kv",
+                    "restored token history is required for repetition penalty",
+                ));
+            }
+        }
         self.forward_token(token_id, pos)
             .map_err(|e| oktin_protocol::EngineError::new("cuda_decode", e.to_string()))?;
+        if self.snapshot_prefix_len.is_some() {
+            self.snapshot_prefix_len = Some(pos + 1);
+        }
         if self.cached_tokens.len() == pos {
             self.cached_tokens.push(token_id);
         }

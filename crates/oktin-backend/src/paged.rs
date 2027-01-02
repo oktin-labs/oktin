@@ -8,7 +8,7 @@ pub struct PagedBatch {
     pub positions: Vec<usize>,
     /// Indices into block_tables, one contiguous group per sequence.
     pub seq_indices: Vec<usize>,
-    /// Physical page IDs in causal order, private to each sequence.
+    /// Physical page IDs in causal order, only full read-only prefix pages may alias.
     pub block_tables: Vec<Vec<usize>>,
     /// Rows whose logits are needed, in output order. Intermediate prompt
     /// chunks produce no logits. The last prompt row predicts the first token.
@@ -38,15 +38,29 @@ impl PagedBatch {
         {
             return Err("invalid token or logits row".into());
         }
-        self.validate_pages(capacity_tokens / self.block_size)?;
-        self.validate_positions()
+        self.validate_positions()?;
+        self.validate_pages(capacity_tokens / self.block_size)
     }
 
     fn validate_pages(&self, capacity: usize) -> Result<(), String> {
-        let mut used = std::collections::HashSet::new();
-        for &id in self.block_tables.iter().flatten() {
-            if id >= capacity || !used.insert(id) {
-                return Err("KV page out of range or aliased".into());
+        // Every token row writes its destination. A shared physical page
+        // must be part of the same immutable prefix in each table.
+        let writes: std::collections::HashSet<_> = (0..self.tokens.len())
+            .map(|r| self.block_tables[self.seq_indices[r]][self.positions[r] / self.block_size])
+            .collect();
+        let mut placement = std::collections::HashMap::new();
+        for table in &self.block_tables {
+            let mut parent = None;
+            for (depth, &id) in table.iter().enumerate() {
+                if id >= capacity {
+                    return Err("KV page out of range".into());
+                }
+                if let Some(old) = placement.insert(id, (depth, parent))
+                    && (old != (depth, parent) || writes.contains(&id))
+                {
+                    return Err("writable or inconsistent shared KV page".into());
+                }
+                parent = Some(id);
             }
         }
         Ok(())

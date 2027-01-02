@@ -7,6 +7,7 @@ pub struct Speculation {
     pub ngram: bool,
     pub draft: Option<String>,
     pub lookahead: Option<usize>,
+    pub adaptive: bool,
 }
 
 impl Speculation {
@@ -20,11 +21,13 @@ impl Speculation {
         let mut path = None;
         let mut lookahead = None;
         let mut ngram = legacy_ngram;
+        let mut adaptive = false;
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             match arg {
                 "--" => break,
                 "--speculative-ngram" => ngram = true,
+                "--speculative-adaptive" => adaptive = true,
                 "--draft-model" => {
                     path = args
                         .next()
@@ -57,6 +60,7 @@ impl Speculation {
             ngram,
             draft,
             lookahead,
+            adaptive,
         })
     }
 
@@ -87,10 +91,13 @@ impl Speculation {
         if let Some(k) = self.lookahead {
             cmd.arg("--speculative-k").arg(k.to_string());
         }
+        if self.adaptive {
+            cmd.arg("--speculative-adaptive");
+        }
     }
 
     pub fn reused(&self) {
-        if self.mode.is_some() {
+        if self.mode.is_some() || self.adaptive {
             eprintln!(
                 "Using an existing daemon with its original speculative decoding settings. Restart it to apply a new mode."
             );
@@ -101,6 +108,50 @@ impl Speculation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_flag_is_opt_in_and_forwarded_to_new_daemons() {
+        let plain = Speculation::parse(&[], None, false, &[]).unwrap();
+        assert!(!plain.adaptive);
+        let args = [
+            "--speculative",
+            "ngram",
+            "--speculative-adaptive",
+            "--speculative-k",
+            "6",
+        ]
+        .map(String::from);
+        let config = Speculation::parse(&args, None, false, &[]).unwrap();
+        assert!(config.ngram && config.adaptive);
+        let mut cmd = Command::new("oktin");
+        config.configure(&mut cmd);
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "--speculative",
+                "ngram",
+                "--speculative-k",
+                "6",
+                "--speculative-adaptive"
+            ]
+        );
+        let literal = ["--system", "--speculative-adaptive"].map(String::from);
+        assert!(
+            !Speculation::parse(&literal, None, false, &["--system"])
+                .unwrap()
+                .adaptive
+        );
+        let off = [
+            "--speculative",
+            "off",
+            "--speculative-adaptive",
+            "--draft-model",
+            "unused",
+        ]
+        .map(String::from);
+        let config = Speculation::parse(&off, None, false, &[]).unwrap();
+        assert!(config.adaptive && !config.ngram && config.draft.is_none());
+    }
 
     #[test]
     fn off_and_ngram_never_forward_draft_weights() {

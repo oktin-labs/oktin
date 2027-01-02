@@ -15,6 +15,7 @@ By itself, local inference already keeps your prompts off external servers. ZDR 
 | Save memory cache to disk (`.kv`) | Blocked | Blocked | Only with `--allow-kv-spill` |
 | Save timing receipts (`runs.jsonl`) | Off | Off | Only with `--allow-runs-log` (`0600`, no `/tmp` fallback) |
 | Reuse prompt cache across requests | Off | Off | Only with `--allow-prefix-cache` |
+| In-memory MoE routing frequencies | Off | Off | Only with `OKTIN_MOE_PREWARM_MB` |
 | Log prompts or AI replies | Never | Never | Never |
 | Wipe temporary memory (`zeroize_*`) | On | On + `mlock` hint | Best-effort |
 | Block all downloads (`OKTIN_OFFLINE=1`) | Blocked | Blocked | Blocked |

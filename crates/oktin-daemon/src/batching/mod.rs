@@ -8,7 +8,7 @@ mod tests;
 
 pub use config::{BatchConfig, BatchOptions};
 use oktin_backend::{
-    PagedBackend, PagedBatch,
+    KvTransfer, PagedBackend, PagedBatch, PrefixSnapshots, SnapshotConfig,
     math::{SamplingConfig, sample_logits},
 };
 use oktin_kv::paged::{PagedBlockTable, PagedKvAllocator};
@@ -23,11 +23,14 @@ use std::sync::{
 struct Queue {
     pending: VecDeque<Job>,
     stopped: bool,
+    revoke_snapshots: bool,
     trim: Vec<Trim>,
 }
 
 #[derive(Default)]
 struct Inbox {
+    // Weak request identities cannot be mistaken for a later reuse of an ID.
+    checkpoints: Mutex<Vec<std::sync::Weak<AtomicBool>>>,
     queue: Mutex<Queue>,
     wake: Condvar,
     running: AtomicUsize,
@@ -44,6 +47,7 @@ pub struct BatchService {
 #[derive(Debug, PartialEq)]
 pub(crate) enum End {
     Done,
+    LoopGuard,
     Cancelled,
     Failed(String),
 }
@@ -52,6 +56,7 @@ pub(crate) enum End {
 /// is independent of buffer space, even with 128 unread tokens.
 #[derive(Default)]
 struct Delivery {
+    cached: AtomicUsize,
     state: Mutex<Pending>,
     ready: Condvar,
 }
@@ -139,6 +144,9 @@ impl Drop for Stream {
 struct Job {
     tokens: Vec<u32>,
     prompt_len: usize,
+    checkpoint: usize,
+    scope: Option<u64>,
+    follow: Option<(Arc<AtomicBool>, usize)>,
     cfg: SamplingConfig,
     rng: u64,
     eos: Option<u32>,
@@ -146,6 +154,7 @@ struct Job {
     output: Arc<Delivery>,
     table: PagedBlockTable,
     finished: Option<End>,
+    loop_guard: crate::loop_guard::TokenLoopGuard,
 }
 
 impl Job {
@@ -176,7 +185,9 @@ impl Job {
         }
         if self.output.push(next) {
             self.tokens.push(next);
-            if self.tokens.len() - self.prompt_len == self.cfg.max_tokens {
+            if self.loop_guard.observe(next) {
+                self.finished = Some(End::LoopGuard);
+            } else if self.tokens.len() - self.prompt_len == self.cfg.max_tokens {
                 self.finished = Some(End::Done);
             }
         } else {
@@ -206,6 +217,7 @@ impl BatchService {
         let inbox = Arc::new(Inbox::default());
         inbox.free.store(cfg.total_kv_blocks, Ordering::Relaxed);
         let runner = Runner {
+            snapshots: None,
             config: cfg,
             inbox: Arc::clone(&inbox),
             backend,
@@ -216,12 +228,21 @@ impl BatchService {
         Ok((Self { inbox, config }, runner))
     }
 
-    pub(crate) fn start<B: PagedBackend + 'static>(
+    pub(crate) fn start<B: PagedBackend + KvTransfer + 'static>(
         config: BatchConfig,
         backend: B,
         measure: fn(&B) -> [usize; 4],
+        cache: Option<(&SnapshotConfig, oktin_protocol::ZdrPolicy)>,
     ) -> Result<Self, String> {
         let (service, mut runner) = Self::pair(config, backend)?;
+        if !cfg!(feature = "kv-ssd") && cache.is_some() {
+            return Err("rebuild with --features kv-ssd".into());
+        }
+        runner.snapshots = cache
+            .map(|(options, policy)| {
+                options.bind(policy, &runner.backend, config.scheduler.block_size)
+            })
+            .transpose()?;
         runner.measure = measure;
         runner.update_memory();
         std::thread::Builder::new()
@@ -231,12 +252,26 @@ impl BatchService {
         Ok(service)
     }
 
-    pub(crate) fn submit(
+    #[cfg(test)]
+    fn submit(
         &self,
         prompt: &[u32],
         cfg: SamplingConfig,
         eos: Option<u32>,
+        guard_enabled: bool,
         cancel: Arc<AtomicBool>,
+    ) -> Result<Stream, (&'static str, String)> {
+        self.submit_scoped(prompt, cfg, eos, guard_enabled, cancel, None)
+    }
+
+    pub(crate) fn submit_scoped(
+        &self,
+        prompt: &[u32],
+        cfg: SamplingConfig,
+        eos: Option<u32>,
+        guard_enabled: bool,
+        cancel: Arc<AtomicBool>,
+        scope: Option<u64>,
     ) -> Result<Stream, (&'static str, String)> {
         let limit = self.config.max_model_len;
         if prompt.is_empty()
@@ -262,6 +297,9 @@ impl BatchService {
         queue.pending.push_back(Job {
             tokens: history,
             prompt_len: prompt.len(),
+            checkpoint: 0,
+            scope,
+            follow: None,
             cfg,
             rng: cfg.seed,
             eos,
@@ -272,9 +310,34 @@ impl BatchService {
                 total_tokens: 0,
             },
             finished: None,
+            loop_guard: crate::loop_guard::TokenLoopGuard::new(guard_enabled),
         });
         self.inbox.wake.notify_one();
         Ok(Stream { output, cancel })
+    }
+
+    /// The owner acknowledges only after its last I/O and after dropping
+    /// the cache. An owner that shuts down releases the trim waiter on drop.
+    pub(crate) fn revoke_snapshots(&self) {
+        self.inbox
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_snapshots = true;
+        self.request_trim().wait();
+    }
+
+    pub(crate) fn request_checkpoint(&self, flag: &Arc<AtomicBool>) {
+        let mut pending = self
+            .inbox
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.retain(|p| p.strong_count() > 0);
+        let id = Arc::downgrade(flag);
+        if !pending.iter().any(|p| p.ptr_eq(&id)) {
+            pending.push(id);
+        }
     }
 
     pub(crate) fn request_trim(&self) -> Arc<OnceLock<usize>> {
@@ -293,15 +356,28 @@ impl BatchService {
         *self.inbox.memory.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn metrics(&self) -> String {
+    pub(crate) fn telemetry_gauges(&self) -> (usize, usize, usize, usize) {
         let queue = self.inbox.queue.lock().unwrap_or_else(|e| e.into_inner());
-        format!(
-            r#""running":{},"waiting":{},"peak_batch_sequences":{},"free_kv_blocks":{},"total_kv_blocks":{},"max_num_seqs":{},"max_model_len":{}"#,
+        let total = self.config.scheduler.total_kv_blocks;
+        let free = self.inbox.free.load(Ordering::Relaxed).min(total);
+        (
             self.inbox.running.load(Ordering::Relaxed),
             queue.pending.len(),
+            total - free,
+            total,
+        )
+    }
+
+    pub(crate) fn metrics(&self) -> String {
+        let (running, waiting, occupied, total) = self.telemetry_gauges();
+        format!(
+            r#""running":{},"waiting":{},"peak_batch_sequences":{},"free_kv_blocks":{},"occupied_kv_blocks":{},"total_kv_blocks":{},"max_num_seqs":{},"max_model_len":{}"#,
+            running,
+            waiting,
             self.inbox.peak.load(Ordering::Relaxed),
-            self.inbox.free.load(Ordering::Relaxed),
-            self.config.scheduler.total_kv_blocks,
+            total - occupied,
+            occupied,
+            total,
             self.config.scheduler.max_num_seqs,
             self.config.max_model_len
         )
@@ -323,25 +399,41 @@ impl crate::DaemonState {
     /// Move the resident engine into a dedicated model thread. Legacy trim,
     /// prefix reuse, and per-connection sampling must not modify its cache.
     pub fn start_batching(&self, config: BatchConfig) -> Result<(), String> {
+        self.start_batching_with_snapshots(config, None)
+    }
+
+    pub fn start_batching_with_snapshots(
+        &self,
+        config: BatchConfig,
+        snapshots: Option<&SnapshotConfig>,
+    ) -> Result<(), String> {
         if self.batching.get().is_some() {
             return Err("batching already initialized".into());
         }
-        let service = self.take_batch_engine(config)?;
+        let service = self.take_batch_engine(config, snapshots)?;
         self.batching
             .set(service)
             .map_err(|_| "batching already initialized".into())
     }
 
-    fn take_batch_engine(&self, config: BatchConfig) -> Result<BatchService, String> {
+    fn take_batch_engine(
+        &self,
+        config: BatchConfig,
+        snapshots: Option<&SnapshotConfig>,
+    ) -> Result<BatchService, String> {
+        let cache = snapshots.map(|s| (s, self.zdr));
         let cpu = self
             .cpu_q4_engine
             .lock()
             .map_err(|_| "CPU engine lock failed")?
             .take();
         if let Some(engine) = cpu {
-            return BatchService::start(config, engine, |e| {
-                [e.weights_bytes(), e.kv_cache_bytes(), e.scratch_bytes(), 0]
-            });
+            return BatchService::start(
+                config,
+                engine,
+                |e| [e.weights_bytes(), e.kv_cache_bytes(), e.scratch_bytes(), 0],
+                cache,
+            );
         }
         #[cfg(feature = "cuda")]
         {
@@ -352,14 +444,19 @@ impl crate::DaemonState {
                 .map_err(|_| "CUDA engine lock failed")?
                 .take()
                 .ok_or("paged batching needs a loaded CPU or full CUDA resident model")?;
-            BatchService::start(config, engine, |e| {
-                [
-                    e.weights_bytes(),
-                    e.kv_cache_bytes(),
-                    e.scratch_bytes(),
-                    e.total_vram_bytes(),
-                ]
-            })
+            BatchService::start(
+                config,
+                engine,
+                |e| {
+                    [
+                        e.weights_bytes(),
+                        e.kv_cache_bytes(),
+                        e.scratch_bytes(),
+                        e.total_vram_bytes(),
+                    ]
+                },
+                cache,
+            )
         }
         #[cfg(not(feature = "cuda"))]
         Err("paged batching needs a loaded CPU resident model".into())
