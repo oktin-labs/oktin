@@ -21,6 +21,10 @@ fn git_output(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(oktin_blackwell)");
+    if std::env::var_os("DEP_OKTIN_KERNELS_BLACKWELL").is_some() {
+        println!("cargo::rustc-cfg=oktin_blackwell");
+    }
     println!("cargo:rerun-if-env-changed=OKTIN_VERSION");
     for rel in ["../../.git/HEAD", "../../.git/packed-refs"] {
         if Path::new(rel).exists() {

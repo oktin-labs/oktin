@@ -1,3 +1,4 @@
+pub mod qwen4;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;

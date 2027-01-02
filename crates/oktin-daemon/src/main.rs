@@ -20,6 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod cli;
+#[cfg(oktin_blackwell)]
+mod qwen4;
 use cli::bench::cmd_bench;
 use cli::cache::cmd_cache;
 use cli::help::{print_command_help, print_usage};
@@ -72,6 +74,17 @@ fn cmd_up(args: &[String]) {
         unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
     }
     let model_path = parse_flag_value(args, "--model").map(PathBuf::from);
+    #[cfg(oktin_blackwell)]
+    if let Some(path) = model_path
+        .as_deref()
+        .filter(|p| oktin_loader::qwen4::matches(p))
+    {
+        if let Err(e) = qwen4::serve(args, path, &socket_path, zdr) {
+            eprintln!("Qwen4: {e}");
+            process::exit(1);
+        }
+        return;
+    }
     #[cfg_attr(
         not(any(feature = "cuda", feature = "rocm")),
         allow(unused_assignments)

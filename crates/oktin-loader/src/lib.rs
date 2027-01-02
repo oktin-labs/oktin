@@ -1,6 +1,7 @@
 pub mod arch;
 pub mod json_min;
 pub mod q4_cache;
+pub mod qwen4;
 mod weight_map;
 
 use json_min::{JsonValue, parse_json};

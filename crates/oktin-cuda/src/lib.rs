@@ -2,7 +2,10 @@ use std::fmt;
 use std::process::Command;
 
 pub mod mini_blas;
+pub mod nvfp4;
 pub mod nvrtc;
+#[cfg(oktin_blackwell)]
+pub mod qwen4;
 pub mod resident;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

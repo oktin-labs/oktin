@@ -1,4 +1,5 @@
 [package]
+links = "oktin_kernels"
 name = "oktin-cuda"
 version.workspace = true
 edition.workspace = true

@@ -125,7 +125,9 @@ Use `oktin-edge --bind 127.0.0.1:8081 --no-auth-loopback --socket /tmp/oktin-poi
 
 The gateway handles HTTP, loopback and API-key policy, admission and metering. POST `/v1/point` accepts JSON containing a base64 PNG and target. A compatible point worker returns a proposal requiring review. One proposal may be in flight per gateway. The body limit is 16 MiB for point and chat, 2 MiB for text workers. GET `/health` checks the worker. Use `oktin-edge --bind 127.0.0.1:8081 --check` for a local probe.
 
-Dedicated workers receive a standard IPC request with the original JSON in `prompt` and the gateway tenant in `system`. They reply through `oktin_ipc::worker` with bounded delta frames and a final status and usage event. This mode handles non-streaming requests on supported routes only. Regular daemon and streaming routes keep their default behavior when worker mode is off.
+Dedicated workers receive a standard IPC request with the original JSON in `prompt` and the gateway tenant in `system`. They can return bounded JSON deltas or, for a streaming chat request, complete `worker.sse` events. A final `worker.done` carries status and usage. GET `/v1/models/{id}` sends the full decoded ID to the worker. Regular daemon routes keep their default behavior when worker mode is off.
+
+[Qwen4 35B and Flash Next NVFP4](docs/QWEN4.md) run in `oktin serve` on a single Blackwell GPU. Both support streaming text and opt-in in-memory prefix reuse. Qwen4 35B supports four concurrent 128K contexts.
 
 ## Measured Benchmarks (`v0.1.4.5`, Q4)
 

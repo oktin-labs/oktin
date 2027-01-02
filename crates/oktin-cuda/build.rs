@@ -190,9 +190,16 @@ fn find_cuda_lib_dir(nvcc: &Path) -> Option<PathBuf> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=kernels/oktin_kernels.cu");
-    println!("cargo:rerun-if-changed=kernels/mini_blas_gemm.cu");
+    println!("cargo::rustc-check-cfg=cfg(oktin_blackwell)");
+    let mut kernels = vec!["oktin_kernels", "mini_blas_gemm", "nvfp4_moe"];
     println!("cargo:rerun-if-changed=kernels/fused_ffn.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_tcgen05.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_activation.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_prefill.cuh");
+    println!("cargo:rerun-if-changed=kernels/qwen4_gdn_prefill.cuh");
+    println!("cargo:rerun-if-changed=kernels/qwen4_fp8.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_lt.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_flash.cuh");
     println!("cargo:rerun-if-changed=kernels/config_arch.cuh");
     println!("cargo:rerun-if-changed=kernels/config_sm75.cuh");
     println!("cargo:rerun-if-changed=kernels/config_sm80.cuh");
@@ -212,10 +219,23 @@ fn main() {
     );
 
     let supported = supported_nvcc_archs(&nvcc);
+    let family = env::var("OKTIN_CUDA_ARCH").is_ok_and(|s| s.eq_ignore_ascii_case("blackwell"));
     let raw_archs: Vec<String> = match env::var("OKTIN_CUDA_ARCH")
         .ok()
         .filter(|s| !s.trim().is_empty())
     {
+        Some(_) if family => {
+            let targets: Vec<_> = supported
+                .iter()
+                .filter(|arch| arch_compute_cap(arch).is_some_and(|sm| (100..130).contains(&sm)))
+                .cloned()
+                .collect();
+            assert!(
+                !targets.is_empty(),
+                "installed toolkit has no Blackwell target"
+            );
+            targets
+        }
         Some(val) if val.trim().eq_ignore_ascii_case("all") => [
             "sm_50", "sm_61", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90",
         ]
@@ -241,9 +261,12 @@ fn main() {
         }
     };
 
+    // nvcc --list-gpu-arch lists the generic target only. Thor instructions
+    // require a separate, explicit architecture-specific compilation.
+    let thor = raw_archs.len() == 1 && raw_archs[0] == "sm_110a";
     let mut arch_list: Vec<String> = Vec::new();
     for arch in raw_archs {
-        if supported.is_empty() || supported.iter().any(|s| s == &arch) {
+        if thor || supported.is_empty() || supported.iter().any(|s| s == &arch) {
             if !arch_list.contains(&arch) {
                 arch_list.push(arch);
             }
@@ -271,8 +294,6 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let obj_path = out_dir.join("oktin_kernels.o");
-    let mini_blas_obj_path = out_dir.join("mini_blas_gemm.o");
     let lib_path = if cfg!(target_os = "windows") {
         out_dir.join("oktin_kernels.lib")
     } else {
@@ -286,21 +307,44 @@ fn main() {
         .and_then(|a| arch_compute_cap(a))
         .is_some_and(|cc| cc >= 61);
 
-    let supports_compress_mode = nvcc_supports_compress_mode(&nvcc);
-    let sources = [
-        ("kernels/oktin_kernels.cu", &obj_path),
-        ("kernels/mini_blas_gemm.cu", &mini_blas_obj_path),
-    ];
-    for (src, dst) in sources {
-        let mut cmd = Command::new(&nvcc);
-        cmd.args([
-            "-O3",
-            "-std=c++17",
-            "--use_fast_math",
-            "-Xfatbin=-compress-all",
+    let blackwell = arch_list
+        .iter()
+        .all(|arch| arch_compute_cap(arch).is_some_and(|sm| sm >= 100));
+    // Legacy release targets (including Pascal) only install nvcc and cudart.
+    if blackwell {
+        println!("cargo::rustc-cfg=oktin_blackwell");
+        println!("cargo::metadata=blackwell=1");
+        kernels.extend([
+            "qwen4_runtime",
+            "qwen38_runtime",
+            "qwen4_gdn",
+            "qwen4_gemv",
+            "qwen4_qsa",
+            "qwen4_index",
         ]);
+    }
+    let objects: Vec<_> = kernels
+        .iter()
+        .map(|name| out_dir.join(format!("{name}.o")))
+        .collect();
+    let supports_compress_mode = nvcc_supports_compress_mode(&nvcc);
+    for (name, dst) in kernels.into_iter().zip(&objects) {
+        let src = format!("kernels/{name}.cu");
+        let mut cmd = Command::new(&nvcc);
+        cmd.args(["-O3", "-std=c++17", "-Xfatbin=-compress-all"]);
+        println!("cargo:rerun-if-changed={src}");
+        cmd.arg("--use_fast_math");
         if supports_compress_mode {
             cmd.args(["--compress-mode", "size"]);
+        }
+        if blackwell && name == "qwen4_gdn" {
+            cmd.arg("-DOKTIN_THOR_GDN");
+        }
+        if blackwell && name == "nvfp4_moe" {
+            cmd.arg("-DOKTIN_NVFP4_PREFILL_MMA");
+            if thor {
+                cmd.arg("-DOKTIN_TCGEN05");
+            }
         }
         if has_sm61_code {
             cmd.arg("-DOKTIN_HAS_SM61_CODE");
@@ -336,6 +380,9 @@ fn main() {
                 cmd.arg(arch_to_ptx_gencode(highest));
             }
         }
+        if family {
+            cmd.arg(arch_to_ptx_gencode(&arch_list[0]));
+        }
         if !cfg!(target_os = "windows") {
             cmd.args([
                 "-Xcompiler",
@@ -343,7 +390,7 @@ fn main() {
             ]);
         }
         let status = cmd
-            .args(["-c", src, "-o"])
+            .args(["-c", &src, "-o"])
             .arg(dst)
             .status()
             .expect("failed to invoke nvcc");
@@ -353,8 +400,7 @@ fn main() {
     let archive_ok = if cfg!(target_os = "windows") {
         Command::new(&nvcc)
             .arg("-lib")
-            .arg(&obj_path)
-            .arg(&mini_blas_obj_path)
+            .args(&objects)
             .arg("-o")
             .arg(&lib_path)
             .status()
@@ -364,8 +410,7 @@ fn main() {
         Command::new("ar")
             .args(["crs"])
             .arg(&lib_path)
-            .arg(&obj_path)
-            .arg(&mini_blas_obj_path)
+            .args(&objects)
             .status()
             .expect("failed to invoke ar")
             .success()
@@ -379,6 +424,10 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
     }
     println!("cargo:rustc-link-lib=dylib=cudart");
+    if blackwell {
+        println!("cargo:rustc-link-lib=dylib=cublas");
+        println!("cargo:rustc-link-lib=dylib=cublasLt");
+    }
     if !cfg!(target_os = "windows") {
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }
