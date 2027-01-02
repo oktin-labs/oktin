@@ -25,7 +25,7 @@ __device__ __forceinline__ float warp_sum(float x) {
 // Each warp reuses one normalized Q/K pair across four value rows and keeps
 // its slice of the recurrent state in registers for the entire sequence.
 template <int DK, bool Replay>
-__global__ void recurrent(Gdn p, float *records, const int *control) {
+__device__ __forceinline__ void recurrent_impl(Gdn p, float *records, const int *control) {
     constexpr int n = DK / 32;
     const int lane = threadIdx.x, head = blockIdx.y;
     const int key_head = head / (p.heads_v / p.heads_k);
@@ -145,6 +145,27 @@ __global__ void recurrent(Gdn p, float *records, const int *control) {
     }
 }
 
+template <int DK, bool Replay>
+__global__ void recurrent(Gdn p, float *records, const int *control) {
+    recurrent_impl<DK, Replay>(p, records, control);
+}
+
+struct GdnBatch {
+    float *states[4];
+};
+
+// Every z slice is one independent sequence and uses the same recurrence
+// as a single-token call. The state pointers are captured by value.
+template <int DK> __global__ void recurrent_batch(Gdn p, GdnBatch batch) {
+    const size_t slot = blockIdx.z;
+    p.qkv += slot * (2 * p.heads_k * DK + p.heads_v * p.dim_v);
+    p.decay += slot * p.heads_v;
+    p.beta += slot * p.heads_v;
+    p.state = batch.states[slot];
+    p.out += slot * p.heads_v * p.dim_v;
+    recurrent_impl<DK, false>(p, nullptr, nullptr);
+}
+
 #ifdef OKTIN_THOR_GDN
 #include "qwen4_gdn_prefill.cuh"
 #endif
@@ -200,6 +221,33 @@ extern "C" int oktin_qwen4_gdn(const void *qkv, const float *decay, const float 
                                int heads_v, int dim_k, int dim_v, void *stream) {
     return launch<false>(qkv, decay, beta, state, out, tokens, heads_k, heads_v,
                          dim_k, dim_v, nullptr, nullptr, stream);
+}
+
+// `states` is a host array. Copy its device pointers into the launch
+// arguments so graph replay does not depend on the caller's stack.
+extern "C" int oktin_qwen4_gdn_batch(const void *qkv, const float *decay, const float *beta,
+                                     float *const *states, void *out, int count, int heads_k,
+                                     int heads_v, int dim_k, int dim_v, void *stream) {
+    if (!qkv || !decay || !beta || !states || !out || count < 2 || count > 4 ||
+        heads_k < 1 || heads_v < 1 || heads_v > 65535 || heads_v % heads_k ||
+        dim_v < 1 || dim_v % (warps * rows))
+        return int(cudaErrorInvalidValue);
+    GdnBatch batch{};
+    for (int i = 0; i < count; ++i) {
+        if (!states[i]) return int(cudaErrorInvalidValue);
+        batch.states[i] = states[i];
+    }
+    Gdn p{static_cast<const __nv_bfloat16 *>(qkv), decay, beta, nullptr,
+          static_cast<__nv_bfloat16 *>(out), 1, heads_k, heads_v, dim_v};
+    const dim3 grid(dim_v / (warps * rows), heads_v, count), block(32, warps);
+    auto s = static_cast<cudaStream_t>(stream);
+    switch (dim_k) {
+    case 64:  recurrent_batch<64><<<grid, block, 0, s>>>(p, batch); break;
+    case 128: recurrent_batch<128><<<grid, block, 0, s>>>(p, batch); break;
+    case 256: recurrent_batch<256><<<grid, block, 0, s>>>(p, batch); break;
+    default: return int(cudaErrorInvalidValue);
+    }
+    return int(cudaGetLastError());
 }
 
 // One [2, 7, HV + HK*DK + HV*DV] FP32 workspace per layer. Share the

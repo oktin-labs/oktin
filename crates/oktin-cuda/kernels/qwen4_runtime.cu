@@ -11,6 +11,8 @@ extern "C" int oktin_qwen4_gemm(const void *, const void *, void *, int, int, in
 extern "C" int oktin_qwen4_logits(const void *, const void *, float *, int, int, int, void *);
 extern "C" int oktin_qwen4_gdn(const void *, const void *, const void *, float *, void *, int, int,
                                int, int, int, void *);
+extern "C" int oktin_qwen4_gdn_batch(const void *, const float *, const float *, float *const *,
+                                     void *, int, int, int, int, int, void *);
 extern "C" int oktin_qwen4_index_topk(const void *, const void *, const int64_t *, void *,
                                       int64_t *, int, int, cudaStream_t, unsigned *);
 extern "C" int oktin_qwen4_qsa_fused_mode(const void *, const void *, const void *, const int64_t *,
@@ -181,6 +183,26 @@ template <int D> __global__ void commit(const B *x, B *hist, int n) {
         hist[i * S + c] = t < 0 ? hist[(t + 3 * D) * S + c] : x[t * S + c];
     }
 }
+struct GdnHistories {
+    B *values[4];
+};
+// For one token, each thread reads and shifts one column of one slot.
+// No other thread accesses that column, so the update can follow the
+// convolution without the separate history-commit launch.
+__global__ void conv_step(const B *x, GdnHistories histories, const B *weight, B *out) {
+    int slot = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
+    const B *input = x + slot * S;
+    B *hist = histories.values[slot];
+    float v = 0;
+    for (int i = 0; i < 4; i++) {
+        float z = i < 3 ? f(hist[i * S + c]) : f(input[c]);
+        v = fmaf(z, f(weight[c * 4 + i]), v);
+    }
+    out[slot * S + c] = bf(__fdiv_rn(v, 1.f + expf(-v)));
+    hist[c] = hist[S + c];
+    hist[S + c] = hist[2 * S + c];
+    hist[2 * S + c] = input[c];
+}
 __global__ void gdn_gates(Work *a, const B *rate, const B *bias, int n) {
     int i = blockIdx.x * value_heads + threadIdx.x;
     float v = f(a->tmp[n * S + i]) + f(bias[i % value_heads]);
@@ -286,15 +308,29 @@ extern "C" int oq_delta(Work *a, cublasHandle_t h, const void *const *w, const B
     TRY(mm(h, a->mix, W(2), a->tmp + n * S, n, H, value_heads));
     TRY(mm(h, a->mix, W(3), a->tmp + n * (S + value_heads), n, H, value_heads));
     gdn_gates<<<n, value_heads, 0, g_stream>>>(a, W(4), W(5), n);
-    for (int i = 0; i < b->count; i++) {
-        auto &st = b->states[i]->delta[layer];
-        B *x = a->tmp + i * t * S;
-        B *qkv = a->norm + i * t * S;
-        conv<1><<<dim3(S / 256, t), 256, 0, g_stream>>>(x, st.history, W(6), qkv, t <= 8);
-        commit<1><<<S / 256, 256, 0, g_stream>>>(x, st.history, t);
-        TRY(oktin_qwen4_gdn(qkv, a->decay + i * t * value_heads, a->beta + i * t * value_heads,
-                            st.state, a->aux + i * t * q_width, t, 16, value_heads, 128, 128,
-                            g_stream));
+    if (t == 1 && b->count > 1) {
+        GdnHistories histories{};
+        float *states[4]{};
+        for (int i = 0; i < b->count; i++) {
+            auto &st = b->states[i]->delta[layer];
+            histories.values[i] = st.history;
+            states[i] = st.state;
+        }
+        conv_step<<<dim3(S / 256, b->count), 256, 0, g_stream>>>(a->tmp, histories, W(6), a->norm);
+        TRY(int(cudaGetLastError()));
+        TRY(oktin_qwen4_gdn_batch(a->norm, a->decay, a->beta, states, a->aux, b->count, 16,
+                                  value_heads, 128, 128, g_stream));
+    } else {
+        for (int i = 0; i < b->count; i++) {
+            auto &st = b->states[i]->delta[layer];
+            B *x = a->tmp + i * t * S;
+            B *qkv = a->norm + i * t * S;
+            conv<1><<<dim3(S / 256, t), 256, 0, g_stream>>>(x, st.history, W(6), qkv, t <= 8);
+            commit<1><<<S / 256, 256, 0, g_stream>>>(x, st.history, t);
+            TRY(oktin_qwen4_gdn(qkv, a->decay + i * t * value_heads, a->beta + i * t * value_heads,
+                                st.state, a->aux + i * t * q_width, t, 16, value_heads, 128, 128,
+                                g_stream));
+        }
     }
     gdn_gate<<<n * value_heads, 128, 0, g_stream>>>(a, W(7));
     TRY(mm(h, a->tmp, W(8), a->y, n, q_width, H));
