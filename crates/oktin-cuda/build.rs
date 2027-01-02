@@ -197,6 +197,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/nvfp4_activation.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_prefill.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen4_gdn_prefill.cuh");
+    println!("cargo:rerun-if-changed=kernels/qwen4_fp8.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_lt.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_flash.cuh");
     println!("cargo:rerun-if-changed=kernels/config_arch.cuh");

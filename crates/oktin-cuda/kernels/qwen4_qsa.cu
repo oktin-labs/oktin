@@ -35,7 +35,8 @@ __device__ __forceinline__ int slot(int row, int chunk) {
 }
 
 __device__ __forceinline__ void key_product(const uint4 *qbuf, const uint4 *kbuf,
-                                            float *scores, unsigned mask, int base, bool verify = false) {
+                                            float *scores, unsigned mask, int base, bool verify = false,
+                                            float scale = 0.0625f) {
     const int lane = threadIdx.x % 32;
     // K[16,256] @ Q[8,256]^T. Eight heads fill all eight MMA columns.
     float4 c = {};
@@ -63,13 +64,13 @@ __device__ __forceinline__ void key_product(const uint4 *qbuf, const uint4 *kbuf
     scores += head * width;
     if (index < width) {
         const bool ok = mask & (1u << (lane / 4));
-        scores[index] = ok ? c.x * 0.0625f : -CUDART_INF_F;
-        scores[width + index] = ok ? c.y * 0.0625f : -CUDART_INF_F;
+        scores[index] = ok ? c.x * scale : -CUDART_INF_F;
+        scores[width + index] = ok ? c.y * scale : -CUDART_INF_F;
     }
     if (index + 8 < width) {
         const bool ok = mask & (1u << (lane / 4 + 8));
-        scores[index + 8] = ok ? c.z * 0.0625f : -CUDART_INF_F;
-        scores[width + index + 8] = ok ? c.w * 0.0625f : -CUDART_INF_F;
+        scores[index + 8] = ok ? c.z * scale : -CUDART_INF_F;
+        scores[width + index + 8] = ok ? c.w * scale : -CUDART_INF_F;
     }
 }
 #endif
@@ -279,6 +280,9 @@ constexpr int k_vectors = fused_warps * 16 * chunks;
 constexpr int qk_vectors = 2052;
 static_assert(qk_vectors >= k_vectors + heads * chunks);
 constexpr int fused_bytes = qk_vectors * sizeof(uint4) + heads * width * sizeof(float);
+constexpr int compact_qk_vectors = k_vectors + heads * chunks;
+constexpr int compact_bytes = compact_qk_vectors * sizeof(uint4) + heads * width * sizeof(float);
+static_assert(compact_qk_vectors >= 2 * 16 * chunks);
 static_assert(softmax_warps == heads && softmax_warps == pv_warps);
 static_assert(qk_vectors * sizeof(uint4) >= heads * width * sizeof(__nv_bfloat16));
 static_assert(heads * width * sizeof(float) >= 4 * 16 * chunks * sizeof(uint4));
@@ -347,6 +351,131 @@ __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ key
     auto *vbuf = reinterpret_cast<uint4 (*)[16 * chunks]>(arena + qk_vectors);
     value_product<2>(reinterpret_cast<const uint16_t *>(prob), values, rows, valid,
                      output + offset * 256, kv, context, vbuf, prefix, live);
+#endif
+}
+
+// Match the compact Python prefill path: process 32 selected positions per
+// step, round the unnormalized weights to BF16 for PV, and rescale the FP32
+// accumulator whenever the running maximum changes. The QK scores remain in
+// shared memory while K/Q staging storage is reused for two V tiles.
+__global__ void compact(const uint4 *__restrict__ q, const uint4 *__restrict__ keys,
+                        const uint4 *__restrict__ values, const int64_t *__restrict__ rows,
+                        const uint8_t *__restrict__ valid, __nv_bfloat16 *__restrict__ output,
+                        int context, int ratio) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ uint4 arena[];
+    __shared__ __nv_bfloat16 probability[heads][32];
+    __shared__ float alpha[heads], inverse[heads];
+    const int groups = (ratio + heads - 1) / heads;
+    const int batch = blockIdx.x / groups, kv = batch % 2;
+    const int first = blockIdx.x % groups * heads;
+    const int live = min(heads, ratio - first);
+    const int offset = batch * ratio + first;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    rows += (batch / 2) * width;
+    valid += (batch / 2) * width;
+    uint4 *kbuf = arena + (warp % fused_warps) * 16 * chunks;
+    uint4 *qbuf = arena + k_vectors;
+    float *scores = reinterpret_cast<float *>(arena + compact_qk_vectors);
+    stage(qbuf + slot<chunks>(warp, lane), q + (offset + warp % live) * chunks + lane);
+    asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    for (int tile = warp; warp < fused_warps && tile < tiles; tile += fused_warps) {
+        const int base = tile * 16, i = base + lane;
+        const bool present = lane < 16 && i < width && valid[i];
+        const uint64_t selected = present ? uint64_t(rows[i]) : uint64_t(context);
+        const bool active = selected < uint64_t(context);
+        const unsigned mask = __ballot_sync(0xffffffff, active);
+        if (!mask)
+            continue;
+        const int row = active ? int(selected) : 0;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int token = __shfl_sync(0xffffffff, row, r);
+            stage(kbuf + slot<chunks>(r, lane), keys + (2 * token + kv) * chunks + lane);
+        }
+        asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
+        __syncwarp();
+        key_product(qbuf, kbuf, scores, mask, base, false, 1.4426950408889634f / 16.f);
+        __syncwarp();
+    }
+    __syncthreads();
+
+    auto *vbuf = reinterpret_cast<uint4 (*)[16 * chunks]>(arena);
+    const int group = lane / 4, p = lane % 4;
+    const int row = (lane / 16) * 8 + lane % 8, col = 2 * warp + (lane / 8) % 2;
+    float maximum = -1.e20f, denominator = 0.f;
+    float4 accum[2] = {};
+    for (int tile = 0; tile < (width + 31) / 32; ++tile) {
+        const int i = tile * 32 + lane;
+        const bool active = i < width && valid[i] && uint64_t(rows[i]) < uint64_t(context);
+        // All warps inspect the same row, so this decision is block-uniform.
+        // An empty tile has zero mass and leaves the online state unchanged.
+        if (!__ballot_sync(0xffffffff, active))
+            continue;
+        const float score = active ? scores[warp * width + i] : -1.e20f;
+        float peak = score;
+#pragma unroll
+        for (int shift = 16; shift; shift /= 2)
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, shift));
+        const float next = fmaxf(maximum, peak);
+        const float rescale = exp2f(maximum - next);
+        const float weight = active ? exp2f(score - next) : 0.f;
+        float mass = weight;
+#pragma unroll
+        for (int shift = 16; shift; shift /= 2)
+            mass += __shfl_xor_sync(0xffffffff, mass, shift);
+        maximum = next;
+        denominator = fmaf(denominator, rescale, mass);
+        probability[warp][lane] = __float2bfloat16_rn(weight);
+        if (!lane)
+            alpha[warp] = rescale;
+
+        value_tile<2>(vbuf[0], values, rows, valid, kv, context, tile * 2);
+        if (tile * 2 + 1 < tiles)
+            value_tile<2>(vbuf[1], values, rows, valid, kv, context, tile * 2 + 1);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+
+        for (int part = 0; part < 2; ++part) {
+            accum[part].x *= alpha[2 * p];
+            accum[part].y *= alpha[2 * p + 1];
+            accum[part].z *= alpha[2 * p];
+            accum[part].w *= alpha[2 * p + 1];
+        }
+        const auto *prob = reinterpret_cast<const uint16_t *>(probability[group]);
+        for (int half = 0; half < 2 && tile * 2 + half < tiles; ++half) {
+            const int i = half * 16 + 2 * p;
+            const uint2 b = make_uint2(unsigned(prob[i]) | (unsigned(prob[i + 1]) << 16),
+                                       unsigned(prob[i + 8]) | (unsigned(prob[i + 9]) << 16));
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int index = slot<2 * pv_stride>(row, col + part * pv_stride);
+                const unsigned va = __cvta_generic_to_shared(vbuf[half] + index);
+                uint4 a;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+                             : "r"(va) : "memory");
+                accumulate(accum[part], a, b);
+            }
+        }
+        __syncthreads();
+    }
+    if (!lane)
+        inverse[warp] = 1.f / fmaxf(denominator, 1.e-20f);
+    __syncthreads();
+    if (2 * p < live) {
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int dim = part * pv_cols + warp * 16 + group;
+            auto *dst = output + offset * 256 + 2 * p * 256 + dim;
+            dst[0] = __float2bfloat16_rn(accum[part].x * inverse[2 * p]);
+            dst[256] = __float2bfloat16_rn(accum[part].y * inverse[2 * p + 1]);
+            dst[8] = __float2bfloat16_rn(accum[part].z * inverse[2 * p]);
+            dst[264] = __float2bfloat16_rn(accum[part].w * inverse[2 * p + 1]);
+        }
+    }
 #endif
 }
 }  // namespace oktin_qsa
@@ -431,4 +560,34 @@ extern "C" int oktin_qwen4_qsa_fused_mode(const void *q, const void *keys, const
                                           const int64_t *rows, const uint8_t *valid, void *out,
                                           int n, int context, int verify, int ratio, cudaStream_t stream) {
     return fused_launch(q, keys, values, rows, valid, out, n, context, stream, verify, ratio);
+}
+
+extern "C" int oktin_qwen4_qsa_compact(const void *q, const void *keys, const void *values,
+                                       const int64_t *rows, const uint8_t *valid, void *out,
+                                       int n, int context, int ratio, cudaStream_t stream) {
+    if ((ratio != 8 && ratio != 12) || !q || !keys || !values || !rows || !valid || !out ||
+        n < 1 || n > 4096 || context < 1 || context > 1048576 ||
+        ((uintptr_t(q) | uintptr_t(keys) | uintptr_t(values)) & 15) ||
+        (uintptr_t(rows) & 7) || (uintptr_t(out) & 1))
+        return cudaErrorInvalidValue;
+
+    using namespace oktin_qsa;
+    cudaFuncAttributes attr{};
+    cudaError_t rc = cudaFuncGetAttributes(&attr, compact);
+    if (rc != cudaSuccess) return rc;
+    if (attr.ptxVersion < 80) return cudaErrorNotSupported;
+    if (attr.maxDynamicSharedSizeBytes < compact_bytes) {
+        int device, limit;
+        if ((rc = cudaGetDevice(&device)) != cudaSuccess) return rc;
+        rc = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+        if (rc != cudaSuccess) return rc;
+        if (limit < compact_bytes + int(attr.sharedSizeBytes)) return cudaErrorNotSupported;
+        rc = cudaFuncSetAttribute(compact, cudaFuncAttributeMaxDynamicSharedMemorySize, compact_bytes);
+        if (rc != cudaSuccess) return rc;
+    }
+    compact<<<2 * n * ((ratio + heads - 1) / heads), softmax_threads, compact_bytes, stream>>>(
+        static_cast<const uint4 *>(q), static_cast<const uint4 *>(keys),
+        static_cast<const uint4 *>(values), rows, valid, static_cast<__nv_bfloat16 *>(out),
+        context, ratio);
+    return cudaGetLastError();
 }

@@ -1,6 +1,7 @@
 // Qwen4 35B-A3B and Flash Next BF16/NVFP4 primitives. The Rust owner validates shapes,
 // schedules the layers and retains weights, per-slot KV and recurrent state.
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cublas_v2.h>
@@ -8,6 +9,7 @@
 #include <stddef.h>
 
 extern "C" int oktin_qwen4_gemm(const void *, const void *, void *, int, int, int, void *);
+extern "C" int oktin_qwen4_gemm_packed(const void *, const void *, void *, int, int, int, void *);
 extern "C" int oktin_qwen4_logits(const void *, const void *, float *, int, int, int, void *);
 extern "C" int oktin_qwen4_gdn(const void *, const void *, const void *, float *, void *, int, int,
                                int, int, int, void *);
@@ -98,6 +100,15 @@ __device__ inline float sum(float v) {
     __syncthreads();
     return v;
 }
+#ifndef OKTIN_FLASH_NEXT
+// Same [row/16, K/32, 16, 32] traversal as gemm<4,true>.
+__global__ void tile_weights(uint4 *dst, const uint4 *src) {
+    const int row = blockIdx.x * 16 + threadIdx.y;
+    const int chunk = blockIdx.y * 32 + threadIdx.x;
+    const int tile = blockIdx.x * 64 + chunk / 4;
+    dst[tile * 64 + threadIdx.y * 4 + chunk % 4] = src[row * 256 + chunk];
+}
+#endif
 int mm(cublasHandle_t h, const B *x, const B *w, B *y, int n, int k, int r) {
     if (!flash && n <= 8 &&
         ((k == S && r == 256) || ((k == H || k == 4096) && r >= 2048 && r % 16 == 0))) {
@@ -137,12 +148,21 @@ template <bool Hc> __global__ void normalize(const B *x, const B *gain, B *dst, 
         dst[row * S + col] = bf(Hc ? fmaf(unit, f(gain[col]), unit) : unit * (1.f + f(gain[col])));
     }
 }
-__global__ void hc_act(Work *a, bool inject) {
+#include "qwen4_fp8.cuh"
+int block_project(Work *a, const B *x, const void *weight, B *y, int n, int rows, int inner) {
+    auto *w = static_cast<const uint8_t *>(weight);
+    auto *q = reinterpret_cast<uint8_t *>(a->scratch.experts);
+    return oq_fp8_project(x, w, reinterpret_cast<const float *>(w + rows * inner),
+                          q, reinterpret_cast<float *>(q + n * inner), y, n, rows, inner, g_stream);
+}
+
+__global__ void hc_act(Work *a, bool inject, int stride) {
     int row = blockIdx.x, i = threadIdx.x;
-    float x = f(a->tmp[row * rank_hc + i]) * 0.25f;
+    const B *raw = stride ? a->aux + row * stride : a->tmp + row * rank_hc;
+    float x = f(raw[i]) * 0.25f;
     a->tmp[row * rank_hc + i] = bf(x * sig(x));
     if (inject && i < 4)
-        a->scale[row * 4 + i] = 2.f * sig(f(a->aux[row * 4 + i]) * 0.25f);
+        a->scale[row * 4 + i] = 2.f * sig(f(stride ? raw[rank_hc+i] : a->aux[row * 4 + i]) * 0.25f);
 }
 __global__ void hc_mix(Work *a) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -217,27 +237,28 @@ __global__ void gdn_gate(Work *a, const B *gain) {
 }
 __global__ void route(Work *a) {
     int row = blockIdx.x, lane = threadIdx.x;
-    __shared__ float values[experts];
-    __shared__ int ids[experts];
-    float v = f(a->tmp[row * experts + lane]);
+    // Sort ordered BF16 bits first and inverse expert ID second.
+    // Equal signed zeros are one key. Only one score per warp visits shared memory.
+    __shared__ unsigned winners[experts / 32];
+    const B *scores = a->tmp + row * experts;
+    unsigned bits = __bfloat16_as_ushort(scores[lane]);
+    if (bits == 0x8000u)
+        bits = 0;
+    unsigned key = ((bits ^ ((bits & 0x8000u) ? 0xffffu : 0x8000u)) << 16) | (65535u - lane);
     for (int k = 0; k < picks; k++) {
-        values[lane] = v;
-        ids[lane] = lane;
+        const unsigned local = __reduce_max_sync(0xffffffff, key);
+        if (!(lane % 32))
+            winners[lane / 32] = local;
         __syncthreads();
-        for (int p = experts / 2; p; p /= 2) {
-            if (lane < p && (values[lane + p] > values[lane] ||
-                             (values[lane + p] == values[lane] && ids[lane + p] < ids[lane]))) {
-                values[lane] = values[lane + p];
-                ids[lane] = ids[lane + p];
-            }
-            __syncthreads();
-        }
+        const unsigned candidate = lane % 32 < experts / 32 ? winners[lane % 32] : 0;
+        const unsigned best = __reduce_max_sync(0xffffffff, candidate);
         if (!lane) {
-            a->routes[row * picks + k] = ids[0];
-            a->probs[row * picks + k] = values[0];
+            const int id = 65535 - (best & 65535);
+            a->routes[row * picks + k] = id;
+            a->probs[row * picks + k] = f(scores[id]);
         }
-        if (lane == ids[0])
-            v = -CUDART_INF_F;
+        if (key == best)
+            key = 0;
         __syncthreads();
     }
     if (!lane) {
@@ -275,6 +296,24 @@ __global__ void shared_add(Work *a) {
 }
 } // namespace
 
+#ifndef OKTIN_FLASH_NEXT
+extern "C" int oq_pack_fp8(const B *src, uint8_t *dst, int rows, int inner) {
+    TRY(oq_fp8_pack(src, dst, reinterpret_cast<float *>(dst+rows*inner), rows, inner, nullptr));
+    return cudaStreamSynchronize(nullptr);
+}
+extern "C" int oq_mx_round(B *src, int count) {
+    mx_round<<<(count+255)/256,256>>>(src,count);
+    TRY(cudaGetLastError());
+    return cudaStreamSynchronize(nullptr);
+}
+extern "C" int oq_tile_bf16(uint4 *dst, const uint4 *src, int rows) {
+    if (!dst || !src || (rows != 8192 && rows != 4096))
+        return cudaErrorInvalidValue;
+    tile_weights<<<dim3(rows / 16, 8), dim3(32, 16)>>>(dst, src);
+    TRY(cudaGetLastError());
+    return cudaStreamSynchronize(nullptr);
+}
+#endif
 extern "C" size_t oq_work_size() { return sizeof(Work); }
 extern "C" size_t oq_state_size() { return sizeof(State); }
 extern "C" void oq_set_stream(void *stream) { g_stream = static_cast<cudaStream_t>(stream); }
@@ -292,10 +331,17 @@ extern "C" int oq_mix(Work *a, cublasHandle_t h, const void *const *w, int n, in
         x = a->aux;
     }
     normalize<true><<<n * 4, 256, 0, g_stream>>>(x, W(0), a->norm, S);
-    TRY(mm(h, a->norm, W(1), a->tmp, n, S, rank_hc));
-    if (!width)
-        TRY(mm(h, a->norm, W(3), a->aux, n, S, 4));
-    hc_act<<<n, rank_hc, 0, g_stream>>>(a, !width);
+    if (w[4]) {
+        const int stride = ((rank_hc + (width ? 0 : 4) + 127) / 128) * 128;
+        TRY(block_project(a, a->norm, w[4], a->aux, n, stride, S));
+        hc_act<<<n, rank_hc, 0, g_stream>>>(a, !width, stride);
+        mx_round<<<(n * rank_hc + 255) / 256, 256, 0, g_stream>>>(a->tmp, n * rank_hc);
+    } else {
+        TRY(mm(h, a->norm, W(1), a->tmp, n, S, rank_hc));
+        if (!width)
+            TRY(mm(h, a->norm, W(3), a->aux, n, S, 4));
+        hc_act<<<n, rank_hc, 0, g_stream>>>(a, !width, 0);
+    }
     TRY(mm(h, a->tmp, W(2), a->gate, n, rank_hc, S));
     hc_mix<<<n * H / 256, 256, 0, g_stream>>>(a);
     return cudaGetLastError();
@@ -303,8 +349,13 @@ extern "C" int oq_mix(Work *a, cublasHandle_t h, const void *const *w, int n, in
 extern "C" int oq_delta(Work *a, cublasHandle_t h, const void *const *w, const Batch *b,
                         int layer) {
     int t = b->width, n = t * b->count;
-    TRY(mm(h, a->mix, W(0), a->tmp, n, H, S));
-    TRY(mm(h, a->mix, W(1), a->gate, n, H, q_width));
+    if (w[9] && n <= 8) {
+        TRY(oktin_qwen4_gemm_packed(a->mix, W(9), a->tmp, n, S, H, g_stream));
+        TRY(oktin_qwen4_gemm_packed(a->mix, W(9) + S * H, a->gate, n, q_width, H, g_stream));
+    } else {
+        TRY(mm(h, a->mix, W(0), a->tmp, n, H, S));
+        TRY(mm(h, a->mix, W(1), a->gate, n, H, q_width));
+    }
     TRY(mm(h, a->mix, W(2), a->tmp + n * S, n, H, value_heads));
     TRY(mm(h, a->mix, W(3), a->tmp + n * (S + value_heads), n, H, value_heads));
     gdn_gates<<<n, value_heads, 0, g_stream>>>(a, W(4), W(5), n);
@@ -333,7 +384,10 @@ extern "C" int oq_delta(Work *a, cublasHandle_t h, const void *const *w, const B
         }
     }
     gdn_gate<<<n * value_heads, 128, 0, g_stream>>>(a, W(7));
-    TRY(mm(h, a->tmp, W(8), a->y, n, q_width, H));
+    if (w[10])
+        TRY(block_project(a, a->tmp, w[10], a->y, n, H, q_width));
+    else
+        TRY(mm(h, a->tmp, W(8), a->y, n, q_width, H));
     add<<<n * S / 256, 256, 0, g_stream>>>(a);
     return cudaGetLastError();
 }
@@ -557,10 +611,11 @@ __global__ void expand_index(Work *a, int start, int pos, bool sparse, const int
         a->valid[r * 2051 + i] = ok;
     }
 }
-__global__ void apply_gate(Work *a) {
+__global__ void apply_gate(Work *a, int width, unsigned compact) {
     int i = blockIdx.x * 256 + threadIdx.x;
     float g = sig(f(a->tmp[blockIdx.x * 512 + 256 + threadIdx.x]));
-    a->gate[i] = bf(f(a->gate[i]) * f(bf(g)));
+    bool fp32 = compact & (1u << (blockIdx.x / (q_heads * width)));
+    a->gate[i] = bf(f(a->gate[i]) * (fp32 ? g : f(bf(g))));
 }
 } // namespace
 
@@ -595,10 +650,19 @@ extern "C" int oq_lexical(Work *a, cublasHandle_t h, const void *const *w, const
     lexical_add<<<n * S / 256, 256, 0, g_stream>>>(a);
     return cudaGetLastError();
 }
+extern "C" int oktin_qwen4_qsa_compact(const void *, const void *, const void *, const int64_t *,
+                                       const uint8_t *, void *, int, int, int, cudaStream_t);
 extern "C" int oq_attention(Work *a, cublasHandle_t h, const void *const *w, const Batch *b,
                             int layer, int kv_only) {
     int t = b->width, n = t * b->count, c = b->context;
-    if (!kv_only)
+    static const bool compact = [] {
+        const char *mode = getenv("OKTIN_Q4_COMPACT_QSA");
+        return mode && mode[0] == '1' && mode[1] == 0;
+    }();
+    unsigned compact_slots = 0;
+    if (!kv_only && w[9] && n <= 8)
+        TRY(oktin_qwen4_gemm_packed(a->mix, W(9), a->tmp, n, q_proj, H, g_stream));
+    else if (!kv_only)
         TRY(mm(h, a->mix, W(0), a->tmp, n, H, q_proj));
     TRY(mm(h, a->mix, W(1), a->tmp + n * q_proj, n, H, 512));
     TRY(mm(h, a->mix, W(2), a->tmp + n * (q_proj + 512), n, H, 512));
@@ -616,19 +680,36 @@ extern "C" int oq_attention(Work *a, cublasHandle_t h, const void *const *w, con
         if (kv_only)
             continue;
         bool sparse = pos + t > 2048;
-        if (sparse)
+        if (sparse) {
+            int groups = (pos + t) / 4;
+            if (b->positions)
+                // Graph keys use the same per-slot bound. KV allocations are
+                // initialized on load, and the final pool has c / 4 rows.
+                groups = min((groups + 255) / 256 * 256, c / 4);
             TRY(oktin_qwen4_index_topk(a->aux + r * 512, pool, a->complete + r,
-                                       a->scratch.candidates, a->chosen + r * 512, t, (pos + t) / 4,
+                                       a->scratch.candidates, a->chosen + r * 512, t, groups,
                                        g_stream, a->spill));
+        }
         expand_index<<<t, 256, 0, g_stream>>>(a, r, pos, sparse,
                                               b->positions ? b->positions + i : nullptr);
-        TRY(oktin_qwen4_qsa_fused_mode(a->norm + r * q_width, k, v, a->rows + r * 2051,
-                                       a->valid + r * 2051, a->gate + r * q_width, t, c,
-                                       sparse ? int(t <= 8) : -1, q_heads / 2, g_stream));
+        int rc = cudaErrorNotSupported;
+        if (compact && sparse && t >= 512) {
+            rc = oktin_qwen4_qsa_compact(a->norm + r * q_width, k, v, a->rows + r * 2051,
+                                         a->valid + r * 2051, a->gate + r * q_width,
+                                         t, c, q_heads / 2, g_stream);
+            if (!rc)
+                compact_slots |= 1u << i;
+        }
+        if (rc == cudaErrorNotSupported)
+            rc = oktin_qwen4_qsa_fused_mode(a->norm + r * q_width, k, v, a->rows + r * 2051,
+                                            a->valid + r * 2051, a->gate + r * q_width, t, c,
+                                            sparse ? int(t <= 8) : -1, q_heads / 2, g_stream);
+        if (rc)
+            return rc;
     }
     if (kv_only)
         return cudaGetLastError();
-    apply_gate<<<n * q_heads, 256, 0, g_stream>>>(a);
+    apply_gate<<<n * q_heads, 256, 0, g_stream>>>(a, t, compact_slots);
     TRY(mm(h, a->gate, W(8), a->y, n, q_width, H));
     add<<<n * S / 256, 256, 0, g_stream>>>(a);
     return cudaGetLastError();

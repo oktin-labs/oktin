@@ -22,7 +22,7 @@ __device__ __forceinline__ float reduce8(float2 a, float2 b) {
 // One warp stages one time step. The transposed low lane bits give the
 // eight consumers a contiguous float4 and preserve each logical lane's
 // original four elements, separated by 32 columns.
-template <int hv>
+template <int hv, bool RoundQK = false>
 __device__ __forceinline__ void stage_step(Gdn p, Step &step, int t, int head, int base) {
     const int lane = threadIdx.x;
     const auto *x = p.qkv + size_t(t) * (2 * hk * dk + hv * dv);
@@ -41,17 +41,25 @@ __device__ __forceinline__ void stage_step(Gdn p, Step &step, int t, int head, i
         qq = fmaf(q[i], q[i], qq);
         kk = fmaf(k[i], k[i], kk);
     }
-    const float q_scale = rsqrtf(warp_sum(qq) + 1e-6f) * rsqrtf(float(dk));
+    const float q_inv = rsqrtf(warp_sum(qq) + 1e-6f);
+    const float q_scale = q_inv * rsqrtf(float(dk));
     const float k_scale = rsqrtf(warp_sum(kk) + 1e-6f);
     const int slot = (lane % 8) * 4 + lane / 8;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        step.q[i][slot] = q[i] * q_scale;
-        step.k[i][slot] = k[i] * k_scale;
+        if constexpr (RoundQK) {
+            // The fused post-convolution prefill writes normalized BF16 Q/K.
+            // Apply the head scale after that boundary and keep state in FP32.
+            step.q[i][slot] = __bfloat162float(__float2bfloat16_rn(q[i] * q_inv)) * rsqrtf(float(dk));
+            step.k[i][slot] = __bfloat162float(__float2bfloat16_rn(k[i] * k_scale));
+        } else {
+            step.q[i][slot] = q[i] * q_scale;
+            step.k[i][slot] = k[i] * k_scale;
+        }
     }
 }
 
-template <int hv>
+template <int hv, bool RoundQK = false>
 __global__ void prefill_recurrent(Gdn p) {
 #if defined(__CUDA_ARCH__)
     __shared__ Step batch[pw];
@@ -67,7 +75,7 @@ __global__ void prefill_recurrent(Gdn p) {
     }
     for (int start = 0; start < p.tokens; start += pw) {
         if (start + warp < p.tokens)
-            stage_step<hv>(p, batch[warp], start + warp, head, base);
+            stage_step<hv, RoundQK>(p, batch[warp], start + warp, head, base);
         __syncthreads();
 #pragma unroll 1
         for (int t = 0; t < min(pw, p.tokens - start); ++t) {

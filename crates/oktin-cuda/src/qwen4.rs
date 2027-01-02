@@ -67,6 +67,9 @@ unsafe extern "C" {
     fn cublasSetStream_v2(handle: Ptr, stream: Ptr) -> i32;
     fn cudaMemcpyAsync(dst: Ptr, src: Ptr, n: usize, kind: i32, stream: Ptr) -> i32;
     fn cudaMemsetAsync(dst: Ptr, value: i32, n: usize, stream: Ptr) -> i32;
+    fn oq_pack_fp8(src: Ptr, dst: Ptr, rows: i32, inner: i32) -> i32;
+    fn oq_mx_round(src: Ptr, count: i32) -> i32;
+    fn oq_tile_bf16(dst: Ptr, src: Ptr, rows: i32) -> i32;
     fn oq_work_size() -> usize;
     fn oq_state_size() -> usize;
     fn oq_set_stream(stream: Ptr);
@@ -250,20 +253,54 @@ impl Upload<'_> {
     fn bf(&mut self, p: &str, key: &str, dims: &[usize]) -> Result<Ptr> {
         self.weight(&format!("{p}{key}.weight"), "BF16", dims)
     }
-    fn mixer(&mut self, p: &str, inject: bool) -> Result<[Ptr; 4]> {
+    fn packed_fp8(&mut self, src: Ptr, rows: usize, inner: usize) -> Result<Ptr> {
+        let buf = alloc(rows * inner + 4 * (rows / 128) * (inner / 128))?;
+        // SAFETY: the source is a complete BF16 matrix. The result holds one
+        // E4M3 byte per element and one FP32 scale for each 128x128 block.
+        check("pack block FP8", unsafe {
+            oq_pack_fp8(src, buf.as_ptr(), rows as i32, inner as i32)
+        })?;
+        Ok(self.keep(buf))
+    }
+    fn mixer(&mut self, p: &str, inject: bool) -> Result<[Ptr; 5]> {
         let s = self.variant.streams();
         let rank = self.variant.rank();
-        let weights = [
-            self.bf(p, "hc_norm", &[s])?,
+        let gain = self.bf(p, "hc_norm", &[s])?;
+        let up = self.bf(p, "input_mix_weight_up", &[s, rank])?;
+        if std::env::var("OKTIN_Q4_FP8_HC").is_ok_and(|v| v == "1") {
+            let rows = (rank + if inject { 4 } else { 0 }).next_multiple_of(128);
+            let mut raw = self
+                .data(
+                    &format!("{p}input_mix_weight_down.weight"),
+                    "BF16",
+                    &[rank, s],
+                )?
+                .to_vec();
+            if inject {
+                raw.extend_from_slice(self.data(
+                    &format!("{p}block_inject_weight.weight"),
+                    "BF16",
+                    &[4, s],
+                )?);
+            }
+            raw.resize(2 * rows * s, 0);
+            let tmp = DeviceBuf::upload_bytes(&raw).map_err(|e| e.to_string())?;
+            let packed = self.packed_fp8(tmp.as_ptr(), rows, s)?;
+            // SAFETY: both ranks are divisible by 32 and up is freshly uploaded.
+            check("round HC up", unsafe { oq_mx_round(up, (rank * s) as i32) })?;
+            return Ok([gain, null_mut(), up, null_mut(), packed]);
+        }
+        Ok([
+            gain,
             self.bf(p, "input_mix_weight_down", &[rank, s])?,
-            self.bf(p, "input_mix_weight_up", &[s, rank])?,
+            up,
             if inject {
                 self.bf(p, "block_inject_weight", &[4, s])?
             } else {
                 null_mut()
             },
-        ];
-        Ok(weights)
+            null_mut(),
+        ])
     }
     fn experts(&mut self, p: &str) -> Result<Ptr> {
         let h = self.variant.hidden();
@@ -354,7 +391,7 @@ impl Upload<'_> {
             })?;
             mlp[6] = self.keep(sf);
         }
-        let attn = if i % 4 == 3 {
+        let mut attn = if i % 4 == 3 {
             let p = &format!("{base}self_attn.");
             [
                 self.bf(p, "q_proj", &[2 * attention, h])?,
@@ -366,6 +403,8 @@ impl Upload<'_> {
                 self.bf(p, "indexer.q_layernorm", &[128])?,
                 self.bf(p, "indexer.k_layernorm", &[128])?,
                 self.bf(p, "o_proj", &[h, attention])?,
+                null_mut(),
+                null_mut(),
             ]
         } else {
             let p = &format!("{base}linear_attn.");
@@ -379,8 +418,37 @@ impl Upload<'_> {
                 self.bf(p, "conv1d", &[streams, 1, 4])?,
                 self.bf(p, "norm", &[128])?,
                 self.bf(p, "out_proj", &[h, values * 128])?,
+                null_mut(),
+                null_mut(),
             ]
         };
+        if self.variant == Variant::Moe && std::env::var("OKTIN_Q4_TILED").is_ok_and(|v| v == "1") {
+            let z = if i % 4 == 3 { 0 } else { values * 128 };
+            let tiled = alloc(2 * (S + z) * H)?;
+            let ptr = tiled.as_ptr();
+            // SAFETY: the 35B main input projection has S rows, followed
+            // by the GDN Z projection where present. Both are BF16, K=2048.
+            unsafe {
+                check(
+                    "tile input projection",
+                    oq_tile_bf16(ptr, attn[0], S as i32),
+                )?;
+                if z != 0 {
+                    let tail = ptr.byte_add(2 * S * H);
+                    check(
+                        "tile gate projection",
+                        oq_tile_bf16(tail, attn[1], z as i32),
+                    )?;
+                }
+            }
+            attn[9] = self.keep(tiled);
+        }
+        if i % 4 != 3
+            && self.variant == Variant::Moe
+            && std::env::var("OKTIN_Q4_FP8_GDN_OUT").is_ok_and(|v| v == "1")
+        {
+            attn[10] = self.packed_fp8(attn[8], h, values * 128)?;
+        }
         Ok(Layer { a, b, attn, mlp })
     }
     fn lexical(&mut self) -> Result<[Ptr; 11]> {
@@ -532,9 +600,9 @@ impl CpuPle {
 }
 
 struct Layer {
-    a: [Ptr; 4],
-    b: [Ptr; 4],
-    attn: [Ptr; 9],
+    a: [Ptr; 5],
+    b: [Ptr; 5],
+    attn: [Ptr; 11],
     mlp: [Ptr; 7],
 }
 struct Session {
@@ -546,9 +614,51 @@ struct Session {
     prev: [u32; 2],
     saved_prev: [Option<[u32; 2]>; 3],
 }
-struct DecodeGraph {
-    slots: Vec<usize>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DecodeGraphKey {
+    slots: [usize; MAX_SLOTS],
+    bounds: [usize; MAX_SLOTS],
+    count: usize,
     logits: bool,
+}
+
+// Match the group bound used by oq_attention when positions live on device.
+// Zero identifies dense attention; sparse bounds are clipped to the pool.
+fn decode_graph_key(
+    slots: &[usize],
+    positions: &[i32],
+    width: usize,
+    context: usize,
+    logits: bool,
+    sparse_enabled: bool,
+) -> Option<DecodeGraphKey> {
+    if slots.is_empty() || slots.len() > MAX_SLOTS || slots.len() != positions.len() || width != 1 {
+        return None;
+    }
+    let mut key = DecodeGraphKey {
+        slots: [0; MAX_SLOTS],
+        bounds: [0; MAX_SLOTS],
+        count: slots.len(),
+        logits,
+    };
+    key.slots[..slots.len()].copy_from_slice(slots);
+    for (i, &position) in positions.iter().enumerate() {
+        let pos = usize::try_from(position).ok()?;
+        if pos >= context {
+            return None;
+        }
+        if pos >= 2048 {
+            if !sparse_enabled {
+                return None;
+            }
+            key.bounds[i] = ((pos + 1) / 4).next_multiple_of(256).min(context / 4);
+        }
+    }
+    Some(key)
+}
+
+struct DecodeGraph {
+    key: DecodeGraphKey,
     graph: Ptr,
     exec: Ptr,
 }
@@ -562,15 +672,16 @@ pub struct Model {
     head: Ptr,
     screen: Ptr,
     lexical: [Ptr; 11],
-    final_mix: [Ptr; 4],
+    final_mix: [Ptr; 5],
     work: DeviceBuf,
     handle: Ptr,
     stream: Ptr,
     positions: DeviceBuf,
     graph_enabled: bool,
+    sparse_graph_enabled: bool,
     graphs: Vec<DecodeGraph>,
-    graph_disabled: Vec<(Vec<usize>, bool)>,
-    warmed: [[bool; 2]; MAX_SLOTS],
+    graph_disabled: Vec<DecodeGraphKey>,
+    warmed: [[[bool; 2]; 2]; MAX_SLOTS],
     context: usize,
     sessions: Vec<Session>,
 }
@@ -686,9 +797,10 @@ impl Model {
             positions,
             graph_enabled: variant == Variant::Moe
                 && std::env::var_os("OKTIN_NO_CUDA_GRAPH").is_none(),
+            sparse_graph_enabled: std::env::var("OKTIN_Q4_SPARSE_GRAPH").is_ok_and(|v| v == "1"),
             graphs: Vec::new(),
             graph_disabled: Vec::new(),
-            warmed: [[false; 2]; MAX_SLOTS],
+            warmed: [[[false; 2]; 2]; MAX_SLOTS],
             context,
             sessions,
         };
@@ -895,8 +1007,18 @@ impl Model {
         };
         let a = self.work.as_ptr();
         let n = ids.len() as i32;
-        let graph_eligible =
-            self.graph_enabled && width == 1 && batch.starts[..count].iter().all(|&p| p < 2048);
+        let graph_key = if self.graph_enabled {
+            decode_graph_key(
+                slots,
+                &batch.starts[..count],
+                width,
+                self.context,
+                logits,
+                self.sparse_graph_enabled,
+            )
+        } else {
+            None
+        };
         let mut result = vec![
             0.;
             if logits && greedy.is_none() {
@@ -912,7 +1034,7 @@ impl Model {
                 (self.runtime.set_stream)(self.stream);
                 check("stage tokens", (self.runtime.stage)(a, ids.as_ptr(), n))?;
                 let mut exec = null_mut();
-                if graph_eligible {
+                if let Some(key) = graph_key {
                     check(
                         "stage positions",
                         cudaMemcpyAsync(
@@ -923,17 +1045,12 @@ impl Model {
                             self.stream,
                         ),
                     )?;
-                    if let Some(graph) = self
-                        .graphs
-                        .iter()
-                        .find(|g| g.slots.as_slice() == slots && g.logits == logits)
-                    {
+                    if let Some(graph) = self.graphs.iter().find(|g| g.key == key) {
                         exec = graph.exec;
-                    } else if self.warmed[count - 1][logits as usize]
-                        && !self
-                            .graph_disabled
-                            .iter()
-                            .any(|(s, l)| s.as_slice() == slots && *l == logits)
+                    } else if self.warmed[count - 1]
+                        [usize::from(key.bounds[..count].iter().any(|&bound| bound != 0))]
+                        [logits as usize]
+                        && !self.graph_disabled.contains(&key)
                     {
                         batch.positions = self.positions.as_ptr();
                         match self.capture_graph(&batch, logits) {
@@ -945,8 +1062,7 @@ impl Model {
                                     oktin_cuda_graph_destroy(old.graph, old.exec);
                                 }
                                 self.graphs.push(DecodeGraph {
-                                    slots: slots.to_vec(),
-                                    logits,
+                                    key,
                                     graph,
                                     exec: captured,
                                 });
@@ -956,7 +1072,7 @@ impl Model {
                                 eprintln!(
                                     "Qwen4: CUDA graph unavailable for this batch ({e}); using eager execution"
                                 );
-                                self.graph_disabled.push((slots.to_vec(), logits));
+                                self.graph_disabled.push(key);
                             }
                         }
                     }
@@ -999,7 +1115,8 @@ impl Model {
         dispatched?;
         synchronized?;
         if eager && width == 1 {
-            self.warmed[count - 1][logits as usize] = true;
+            let sparse = batch.starts[..count].iter().any(|&pos| pos >= 2048);
+            self.warmed[count - 1][usize::from(sparse)][logits as usize] = true;
         }
         for (i, &id) in slots.iter().enumerate() {
             if self.cpu_ple.is_some() {
@@ -1008,6 +1125,55 @@ impl Model {
             self.sessions[id].pos += width;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod graph_key_tests {
+    use super::*;
+
+    fn key(slots: &[usize], positions: &[i32], context: usize) -> DecodeGraphKey {
+        decode_graph_key(slots, positions, 1, context, true, true).unwrap()
+    }
+
+    #[test]
+    fn separates_dense_sparse_and_group_boundaries() {
+        let dense = key(&[2], &[2047], 4096);
+        let first = key(&[2], &[2048], 4096);
+        assert_ne!(dense, first);
+        assert_eq!(first, key(&[2], &[2050], 4096));
+        assert_ne!(first, key(&[2], &[2051], 4096));
+        assert_eq!(key(&[2], &[2051], 4096), key(&[2], &[3074], 4096));
+        assert_ne!(key(&[2], &[3074], 4096), key(&[2], &[3075], 4096));
+    }
+
+    #[test]
+    fn keys_each_slot_and_clips_at_context_end() {
+        let mixed = key(&[3, 0], &[2048, 2051], 2060);
+        assert_eq!(mixed.bounds, [512, 515, 0, 0]);
+        assert_eq!(mixed, key(&[3, 0], &[2050, 2059], 2060));
+        assert_ne!(mixed, key(&[0, 3], &[2050, 2059], 2060));
+        assert_ne!(mixed, key(&[3, 0], &[2051, 2050], 2060));
+    }
+
+    #[test]
+    fn capture_is_single_token_and_sparse_is_opt_in() {
+        assert!(decode_graph_key(&[0], &[2048], 1, 4096, true, false).is_none());
+        assert!(decode_graph_key(&[0], &[2047], 1, 4096, true, false).is_some());
+        assert!(decode_graph_key(&[0], &[2048], 2, 4096, true, true).is_none());
+        assert!(decode_graph_key(&[0], &[4096], 1, 4096, true, true).is_none());
+        assert!(decode_graph_key(&[0, 1], &[0], 1, 4096, true, true).is_none());
+        assert_ne!(
+            key(&[0], &[2048], 4096),
+            decode_graph_key(&[0], &[2048], 1, 4096, false, true).unwrap()
+        );
+    }
+
+    #[test]
+    fn preserves_separate_segments_across_long_context_boundaries() {
+        assert_eq!(key(&[0], &[16384], 32768).bounds[0], 4096);
+        assert_eq!(key(&[0], &[16387], 32768).bounds[0], 4352);
+        assert_ne!(key(&[0], &[16384], 32768), key(&[0], &[16387], 32768));
     }
 }
 
